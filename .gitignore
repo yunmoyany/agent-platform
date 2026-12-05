@@ -1,0 +1,34 @@
+# Environment & secrets
+.env
+.env.local
+*.local.yml
+
+# Java / Maven
+target/
+*.class
+*.jar
+*.war
+.mvn/timing.properties
+
+# Node / Vue
+node_modules/
+dist/
+dist-ssr/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Logs & runtime uploads
+*.log
+backend/data/kb/uploads/
+backend/data/kb/vector-store.json

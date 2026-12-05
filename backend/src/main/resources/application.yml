@@ -1,0 +1,59 @@
+server:
+  # 后端服务端口(前端 Vite 开发服务器把 /api 代理到这里)
+  port: 8083
+
+spring:
+  application:
+    # 应用名(日志/监控中用于标识本服务)
+    name: agent-platform
+  datasource:
+    # MySQL 8 驱动
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    # 本地 agent_platform 库:utf8 编码、上海时区、关闭 SSL(本地开发)
+    url: jdbc:mysql://localhost:3306/agent_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    # 数据库账号密码支持通过环境变量注入（避免明文写进仓库）
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:}
+  servlet:
+    multipart:
+      # 知识库文档上传:单文件上限 5MB,单请求上限 10MB
+      max-file-size: 5MB
+      max-request-size: 10MB
+  ai:
+    # 智谱 AI:OpenAI 兼容协议
+    openai:
+      # 智谱 v4 端点(注意:实际请求路径由 AgentConfig 里的 /chat/completions 修正)
+      base-url: https://open.bigmodel.cn/api/paas/v4
+      # API Key 从环境变量 GLM_API_KEY 读取;未设置时默认为空字符串(启动不报错,调用模型时才失败)
+      api-key: ${GLM_API_KEY:}
+      chat:
+        options:
+          # 对话模型:glm-4-flash(免费档)
+          model: glm-4-flash
+          # 采样温度:0.7,兼顾稳定性与表达多样性
+          temperature: 0.7
+
+# 知识库(RAG)配置
+kb:
+  upload-dir: ./data/kb/uploads          # 上传文档保存目录
+  vector-store-path: ./data/kb/vector-store.json  # 向量库持久化文件
+  chunk-size: 300                         # 每个片段目标字数
+  chunk-overlap: 50                       # 片段重叠字数(保语义不丢)
+  embedding-service-url: http://localhost:8601/embed  # 本地 embedding 微服务
+  top-k: 3                                # 检索返回片段数
+
+mybatis-plus:
+  configuration:
+    # 表字段下划线自动映射驼峰:created_time → createdTime
+    map-underscore-to-camel-case: true
+    # 执行的 SQL 打印到控制台(开发期排查用)
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+  global-config:
+    db-config:
+      # 主键自增策略(与实体类 @TableId(type = IdType.AUTO) 对应)
+      id-type: auto
+
+logging:
+  level:
+    # 本项目包开 debug:对话流程、携带历史条数、检索结果等都会打日志
+    com.agent.platform: debug

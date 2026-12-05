@@ -1,0 +1,31 @@
+Java 集合框架之 ArrayList 详解
+
+ArrayList 是 Java 中常用的动态数组实现,底层是一个 Object 数组。它的默认初始容量是 10,当元素数量超过当前容量时,会自动扩容为原来的 1.5 倍。
+
+ArrayList 支持随机访问,通过 get(index) 可以在 O(1) 时间内访问任意位置的元素,这是它和 LinkedList 最大的区别。LinkedList 是双向链表,随机访问需要 O(n),但在头部插入删除是 O(1)。实际开发中,大多数场景 ArrayList 都是首选,因为内存连续、缓存友好。
+
+ArrayList 的扩容过程:当 add 时发现数组已满,会创建新数组,容量为旧容量的 1.5 倍,然后把旧数组的元素全部拷贝过去。因此频繁扩容会有性能开销,如果预先知道数据量,可以在构造时指定初始容量 new ArrayList<>(1000) 避免反复扩容。
+
+ArrayList 不是线程安全的,多线程环境下并发修改会出现并发修改异常(ConcurrentModificationException)。如果需要在多线程中使用,可以用 Collections.synchronizedList 包装,或者使用 CopyOnWriteArrayList。
+
+HashMap 与 ConcurrentHashMap 对比
+
+HashMap 基于数组加链表加红黑树实现。JDK 8 中,当链表长度超过 8 且数组长度超过 64 时,链表会转成红黑树,把查找性能从 O(n) 提升到 O(log n)。HashMap 的默认初始容量是 16,负载因子是 0.75,超过阈值就会扩容为原来的 2 倍。
+
+HashMap 不是线程安全的,多线程并发 put 可能导致数据丢失,甚至死循环。ConcurrentHashMap 通过 CAS 加 synchronized 保证线程安全,JDK 8 的实现采用了数组加链表加红黑树的结构,锁的粒度是单个桶而不是整个表,因此并发性能远高于在 HashMap 外部加同步锁。
+
+MySQL 索引原理
+
+MySQL 的 InnoDB 引擎使用 B+ 树索引。B+ 树相比二叉搜索树,每个节点可以存储多个索引项,树的高度很低,一般三层 B+ 树就可以容纳几百万条数据,这意味着查询最多只需要三次磁盘 IO。
+
+InnoDB 是聚簇索引,主键索引的叶子节点直接存储整行数据,所以根据主键查询是最快的。二级索引的叶子节点存储的是主键值,用二级索引查询时需要先找到主键,再回表查询数据。这也是为什么建议使用自增主键而不是 UUID 作为主键:UUID 插入时随机,会导致频繁的页分裂,而自增主键顺序插入对 B+ 树更友好。
+
+索引也不是越多越好,因为每次插入和更新都需要维护索引,写操作会变慢。最左前缀原则也是面试常考:联合索引 (a, b, c) 可以匹配 (a)、(a,b)、(a,b,c) 的查询,但匹配不了 (b,c) 这样的查询。
+
+Spring 事务原理
+
+Spring 的事务管理基于 AOP 实现,核心注解是 @Transactional。当方法被 @Transactional 修饰时,Spring 会在调用时生成代理对象,在方法执行前开启事务,执行成功后提交,执行过程中抛出异常则回滚。
+
+@Transactional 默认只对 RuntimeException 和 Error 回滚,对受检异常(checked exception)不会回滚,可以通过 rollbackFor 属性指定。默认的传播行为是 REQUIRED,意思是加入当前已有的事务,如果没有事务就新建一个。还有 REQUIRES_NEW,它会挂起当前事务,新建一个独立的事务执行。
+
+事务失效的经典场景:同一个类内部方法自调用不会走代理,事务失效;方法不是 public 时,事务也失效。这些是面试常考点,Hibernate 和 MyBatis 的集成中,Spring 通过 DataSourceTransactionManager 管理事务,MyBatis 与 Spring 的整合原理是:SqlSession 与事务绑定,同一事务内共用同一个 SqlSession。
