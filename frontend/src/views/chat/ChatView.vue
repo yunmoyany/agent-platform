@@ -1,200 +1,206 @@
 <template>
-  <div class="chat-page" @click="handleCodeCopy">
-    <!-- Left: Agent Selector + Session List -->
-    <aside class="session-panel">
-      <div class="agent-picker">
-        <div class="picker-label">当前智能体</div>
-        <el-select v-model="selectedAgentId" placeholder="选择智能体" style="width: 100%" size="default">
-          <el-option v-for="a in agents" :key="a.id" :label="a.name" :value="a.id">
+  <div class="chat-workspace" @click="handleCodeCopy">
+    <!-- Slim 44px Linear Top Header -->
+    <header class="chat-toolbar">
+      <div class="toolbar-left">
+        <span class="agent-dot" />
+        <el-select
+          v-model="chatStore.selectedAgentId"
+          placeholder="选择智能体"
+          size="small"
+          class="agent-inline-select"
+        >
+          <el-option v-for="a in chatStore.agents" :key="a.id" :label="a.name" :value="a.id">
             <div class="agent-opt">
               <span>{{ a.name }}</span>
-              <el-tag size="small" effect="plain">{{ a.modelName }}</el-tag>
+              <span class="opt-model">{{ a.modelName || '默认模型' }}</span>
             </div>
           </el-option>
         </el-select>
+
+        <span class="toolbar-sep">/</span>
+        <span class="model-badge">{{ currentModelDisplay }}</span>
+
+        <span v-if="activeAgent?.kbIds?.length" class="meta-pill green">
+          KB · {{ activeAgent.kbIds.length }}
+        </span>
+        <span v-if="activeAgent?.mcpServerIds?.length" class="meta-pill amber">
+          MCP · {{ activeAgent.mcpServerIds.length }}
+        </span>
       </div>
 
-      <button class="new-btn" :disabled="loading" @click="newSession">
-        <el-icon><Plus /></el-icon>
-        <span>新建对话</span>
-      </button>
-
-      <div class="session-list">
-        <div
-          v-for="s in sessions"
-          :key="s.id"
-          class="session-item"
-          :class="{ active: s.id === currentId }"
-          @click="switchSession(s.id)"
+      <div class="toolbar-right">
+        <el-select
+          v-if="modelOptions.length"
+          v-model="overrideModelKey"
+          clearable
+          size="small"
+          placeholder="临时切换模型"
+          style="width: 172px"
         >
-          <el-icon class="session-ico"><ChatLineRound /></el-icon>
-          <span class="title">{{ s.title }}</span>
-          <el-icon class="act-btn" title="重命名" @click.stop="renameSession(s)"><Edit /></el-icon>
-          <el-icon class="del-btn" title="删除" @click.stop="removeSession(s.id)"><Delete /></el-icon>
-        </div>
-        <el-empty v-if="!sessions.length" description="暂无会话" :image-size="56" />
+          <el-option v-for="opt in modelOptions" :key="opt.key" :label="opt.label" :value="opt.key" />
+        </el-select>
+        <button v-else class="ghost-pill accent" @click="router.push('/settings')">
+          <el-icon :size="12"><Plus /></el-icon>
+          <span>添加 API 模型</span>
+        </button>
+
+        <button class="ghost-pill" :disabled="!messages.length" @click="exportChatMarkdown">
+          <el-icon :size="13"><Download /></el-icon>
+          <span>导出</span>
+        </button>
+        <button class="ghost-pill" @click="router.push('/agents')">
+          <el-icon :size="13"><Setting /></el-icon>
+          <span>配置</span>
+        </button>
       </div>
-    </aside>
+    </header>
 
-    <!-- Right: Chat Stream Workspace -->
-    <section class="chat-panel">
-      <header class="chat-head">
-        <div class="chat-title">
-          <span class="dot" />
-          <span class="agent-name-txt">{{ activeAgent?.name || '智能体对话' }}</span>
-          <el-tag size="small" effect="plain" round>{{ currentModelDisplay }}</el-tag>
-          <el-tag v-if="activeAgent?.kbIds?.length" size="small" type="success" effect="light" round>
-            知识库 ×{{ activeAgent.kbIds.length }}
-          </el-tag>
-          <el-tag v-if="activeAgent?.mcpServerIds?.length" size="small" type="warning" effect="light" round>
-            MCP ×{{ activeAgent.mcpServerIds.length }}
-          </el-tag>
-        </div>
-        <div class="head-actions">
-          <el-select
-            v-if="modelOptions.length"
-            v-model="overrideModelKey"
-            clearable
-            size="small"
-            placeholder="切换 API 模型"
-            style="width: 180px"
-          >
-            <el-option v-for="opt in modelOptions" :key="opt.key" :label="opt.label" :value="opt.key" />
-          </el-select>
-          <el-button v-else size="small" type="primary" plain @click="router.push('/settings')">
-            + 添加 API 模型
-          </el-button>
-          <el-button size="small" text :disabled="!messages.length" @click="exportChatMarkdown">
-            <el-icon><Download /></el-icon> 导出
-          </el-button>
-          <el-button size="small" text type="primary" @click="router.push('/agents')">
-            <el-icon><Setting /></el-icon> Agent
-          </el-button>
-        </div>
-      </header>
+    <!-- Subtle Amber Hairline Notice when Chat API Key is not configured yet -->
+    <div v-if="missingChatKey" class="notice-strip">
+      <span class="notice-text">
+        <span class="notice-dot" />
+        尚未配置对话大模型 API Key（千问 v4 向量检索与精排已就绪）
+      </span>
+      <button class="notice-link" @click="router.push('/settings')">前往添加自定义 API 模型 →</button>
+    </div>
 
-      <div v-if="missingChatKey" class="key-banner">
-        <span>尚未添加可用的对话大模型 API Key（千问 v4 向量检索与精排已就绪）。</span>
-        <el-button size="small" type="primary" link @click="router.push('/settings')">立即添加自定义 API 模型 →</el-button>
+    <!-- Centered Reading Stream -->
+    <div class="stream-scroll" ref="msgListRef">
+      <!-- Linear Minimal Welcome State -->
+      <div v-if="!messages.length" class="welcome-wrap">
+        <div class="welcome-mark">
+          <svg width="24" height="24" viewBox="0 0 16 16" fill="none">
+            <rect width="16" height="16" rx="4" fill="#5E6AD2" fill-opacity="0.18" />
+            <path d="M4.2 10.8L10.8 4.2M4.2 7.5L7.5 4.2M7.5 11.8L11.8 7.5" stroke="#8C96EA" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </div>
+        <h1 class="welcome-title">{{ activeAgent?.name || 'Agent Platform' }}</h1>
+        <p class="welcome-desc">
+          {{ activeAgent?.description || '支持多轮上下文记忆、ReAct 工具调用、HITL 人工审批、MCP 协议扩展与两阶段混合 RAG。' }}
+        </p>
+
+        <div class="prompt-grid">
+          <button v-for="q in quickPrompts" :key="q.title" class="prompt-card" @click="useQuickPrompt(q.text)">
+            <div class="prompt-top">
+              <span class="prompt-kicker">{{ q.tag }}</span>
+              <span class="prompt-arrow">↗</span>
+            </div>
+            <div class="prompt-text">{{ q.text }}</div>
+          </button>
+        </div>
       </div>
 
-      <div class="msg-list" ref="msgListRef">
-        <div v-if="!messages.length" class="welcome-box">
-          <h2>你好，我是 {{ activeAgent?.name || 'AI 智能体' }}</h2>
-          <p>{{ activeAgent?.description || '支持多轮上下文记忆、实时工具调用、MCP 扩展与混合 RAG 知识库问答。' }}</p>
-          <div class="quick-prompts">
-            <button v-for="q in quickPrompts" :key="q" class="quick-chip" @click="useQuickPrompt(q)">
-              {{ q }}
-            </button>
-          </div>
-        </div>
-
-        <div v-for="(m, idx) in messages" :key="idx" class="msg" :class="m.role">
-          <div class="avatar" :class="m.role">
-            <el-icon v-if="m.role === 'user'"><User /></el-icon>
-            <el-icon v-else><MagicStick /></el-icon>
+      <!-- Messages -->
+      <div v-else class="msg-column">
+        <div v-for="(m, idx) in messages" :key="idx" class="msg-row" :class="m.role">
+          <div class="msg-avatar" :class="m.role">
+            <el-icon v-if="m.role === 'user'" :size="13"><User /></el-icon>
+            <svg v-else width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <path d="M3.5 11.5L11.5 3.5M3.5 7.5L7.5 3.5M7.5 12.5L12.5 7.5" stroke="#8C96EA" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
           </div>
 
-          <div class="msg-body">
-            <!-- Live / Persisted Tool Execution Cards -->
-            <div v-if="m.toolCalls && m.toolCalls.length" class="tool-cards">
-              <div v-for="tc in m.toolCalls" :key="tc.callId" class="tool-card" :class="tc.status">
-                <div class="tool-card-head" @click="tc.expanded = !tc.expanded">
-                  <el-icon v-if="tc.status === 'RUNNING'" class="is-loading"><Loading /></el-icon>
-                  <el-icon v-else-if="tc.status === 'SUCCESS'" color="#16a34a"><CircleCheck /></el-icon>
-                  <el-icon v-else color="#dc2626"><CircleClose /></el-icon>
+          <div class="msg-content-col">
+            <!-- Live / Persisted Tool Execution Accordion -->
+            <div v-if="m.toolCalls && m.toolCalls.length" class="tool-stack">
+              <div v-for="tc in m.toolCalls" :key="tc.callId" class="tool-item" :class="tc.status">
+                <div class="tool-head" @click="tc.expanded = !tc.expanded">
+                  <el-icon v-if="tc.status === 'RUNNING'" class="is-loading" :size="13"><Loading /></el-icon>
+                  <el-icon v-else-if="tc.status === 'SUCCESS'" color="#4ade80" :size="13"><CircleCheck /></el-icon>
+                  <el-icon v-else color="#f87171" :size="13"><CircleClose /></el-icon>
                   <span class="tc-name">{{ tc.toolName }}</span>
-                  <el-tag size="small" :type="tc.source === 'RAG' ? 'success' : tc.source === 'MCP' ? 'warning' : 'info'" effect="plain">
-                    {{ tc.source }}
-                  </el-tag>
+                  <span class="tc-source">{{ tc.source }}</span>
                   <span v-if="tc.costTimeMs != null" class="tc-cost">{{ tc.costTimeMs }} ms</span>
-                  <el-icon class="tc-arrow"><ArrowDown v-if="!tc.expanded" /><ArrowUp v-else /></el-icon>
+                  <el-icon class="tc-arrow" :size="12"><ArrowDown v-if="!tc.expanded" /><ArrowUp v-else /></el-icon>
                 </div>
-                <div v-if="tc.expanded" class="tool-card-detail">
-                  <div class="tc-row"><strong>入参：</strong><code>{{ tc.params || '{}' }}</code></div>
-                  <div v-if="tc.resultPreview" class="tc-row"><strong>返回：</strong><pre>{{ tc.resultPreview }}</pre></div>
-                  <div v-if="tc.errorMessage" class="tc-row err"><strong>错误：</strong>{{ tc.errorMessage }}</div>
+                <div v-if="tc.expanded" class="tool-detail">
+                  <div class="tc-row"><span class="tc-key">IN</span><code>{{ tc.params || '{}' }}</code></div>
+                  <div v-if="tc.resultPreview" class="tc-row"><span class="tc-key">OUT</span><pre>{{ tc.resultPreview }}</pre></div>
+                  <div v-if="tc.errorMessage" class="tc-row err"><span class="tc-key">ERR</span>{{ tc.errorMessage }}</div>
                 </div>
               </div>
             </div>
 
-            <!-- Interactive HITL High-Risk Tool Approval Cards -->
-            <div v-if="m.approvals && m.approvals.length" class="approval-cards">
+            <!-- Interactive HITL High-Risk Tool Approval Card -->
+            <div v-if="m.approvals && m.approvals.length" class="approval-stack">
               <div v-for="apr in m.approvals" :key="apr.approvalId" class="approval-card" :class="apr.status">
                 <div class="apr-head">
-                  <el-icon color="#d97706"><WarningFilled /></el-icon>
-                  <span class="apr-title">高危工具人工审批（HITL）· <code>{{ apr.toolName }}</code></span>
-                  <el-tag size="small" :type="apr.status === 'PENDING' ? 'warning' : apr.status === 'APPROVED' ? 'success' : 'danger'">
-                    {{ apr.status === 'PENDING' ? '等待确认' : apr.status === 'APPROVED' ? '已同意执行' : apr.status }}
-                  </el-tag>
+                  <el-icon color="#fbbf24" :size="14"><WarningFilled /></el-icon>
+                  <span class="apr-title">HITL 高危工具审批 · <code>{{ apr.toolName }}</code></span>
+                  <span class="apr-status" :class="apr.status">
+                    {{ apr.status === 'PENDING' ? '待确认' : apr.status === 'APPROVED' ? '已放行' : apr.status }}
+                  </span>
                 </div>
                 <pre class="apr-params">{{ apr.params }}</pre>
                 <div v-if="apr.status === 'PENDING'" class="apr-actions">
-                  <el-button size="small" type="success" :loading="apr.submitting" @click="decideApproval(apr, true)">
+                  <el-button size="small" type="primary" :loading="apr.submitting" @click="decideApproval(apr, true)">
                     同意执行
                   </el-button>
-                  <el-button size="small" type="danger" plain :loading="apr.submitting" @click="decideApproval(apr, false)">
-                    拒绝执行
+                  <el-button size="small" :loading="apr.submitting" @click="decideApproval(apr, false)">
+                    拒绝
                   </el-button>
                 </div>
               </div>
             </div>
 
-            <!-- Message Bubble -->
-            <div class="bubble" :class="{ typing: m.typing && !m.content }">
+            <!-- Message Body -->
+            <div class="msg-bubble" :class="[m.role, { typing: m.typing && !m.content }]">
               <div v-if="m.role === 'user'" class="plain-text">{{ m.content }}</div>
-              <div v-else class="md-body" v-html="renderMarkdown(m.content || (m.typing ? '正在思考中…' : ''))" />
+              <div v-else class="md-body" v-html="renderMarkdown(m.content || (m.typing ? '正在思考…' : ''))" />
             </div>
 
             <!-- RAG Citation Chips -->
             <div v-if="m.citations && m.citations.length" class="citations">
-              <span class="cite-label">引用来源：</span>
+              <span class="cite-label">引用</span>
               <button
                 v-for="(c, ci) in m.citations"
                 :key="ci"
                 class="cite-chip"
                 @click="openCitation(c)"
               >
-                [{{ ci + 1 }}] {{ c.filename }} #{{ c.chunkIndex }} ({{ Math.round((c.score || 0) * 100) }}%)
+                [{{ ci + 1 }}] {{ c.filename }} #{{ c.chunkIndex }} · {{ Math.round((c.score || 0) * 100) }}%
               </button>
             </div>
 
-            <!-- Token & Latency Footer -->
+            <!-- Metadata & Actions -->
             <div v-if="m.role === 'assistant' && !m.typing" class="msg-meta">
-              <span v-if="m.latencyMs">耗时 {{ (m.latencyMs / 1000).toFixed(2) }}s</span>
-              <span v-if="m.totalTokens">Tokens: {{ m.totalTokens }} (in {{ m.promptTokens }} / out {{ m.completionTokens }})</span>
-              <button v-if="m.content" class="copy-reply-btn" @click="copyReply(m.content)">复制回答</button>
-              <button v-if="idx === messages.length - 1 && !loading" class="copy-reply-btn" @click="regenerateLast">重新生成</button>
+              <span v-if="m.latencyMs">{{ (m.latencyMs / 1000).toFixed(2) }}s</span>
+              <span v-if="m.totalTokens">{{ m.totalTokens }} tok ({{ m.promptTokens }}/{{ m.completionTokens }})</span>
+              <button v-if="m.content" class="meta-btn" @click="copyReply(m.content)">复制</button>
+              <button v-if="idx === messages.length - 1 && !loading" class="meta-btn" @click="regenerateLast">重新生成</button>
             </div>
           </div>
         </div>
       </div>
+    </div>
 
-      <!-- Input Area -->
-      <div class="input-area">
-        <div class="input-card">
-          <textarea
-            v-model="inputText"
-            class="input-box"
-            rows="3"
-            placeholder="输入问题，Enter 发送，Shift+Enter 换行（可试试查天气、算数、查城市库或问知识库文档）"
-            :disabled="loading"
-            @keydown.enter.exact.prevent="send"
-          />
-          <div class="input-tools">
-            <span class="hint">已开启全链路工具审计 · RAG 引用自动溯源</span>
-            <div class="btn-group">
-              <button v-if="loading" class="stop-btn" @click="stopStream">
-                <el-icon><VideoPause /></el-icon> 停止生成
-              </button>
-              <button v-else class="send-btn" :disabled="!inputText.trim()" @click="send">
-                发送
-              </button>
-            </div>
+    <!-- Bottom Linear Composer -->
+    <div class="composer-wrap">
+      <div class="composer-box">
+        <textarea
+          v-model="inputText"
+          class="composer-input"
+          rows="2"
+          placeholder="输入消息，Enter 发送，Shift+Enter 换行…（支持工具调用、Text-to-SQL、知识库问答）"
+          :disabled="loading"
+          @keydown.enter.exact.prevent="send"
+        />
+        <div class="composer-bar">
+          <span class="composer-hint">ReAct 审计 · RAG 溯源 · 按 <kbd>Ctrl+K</kbd> 唤起命令面板</span>
+          <div class="composer-actions">
+            <button v-if="loading" class="stop-btn" @click="stopStream">
+              <el-icon :size="13"><VideoPause /></el-icon>
+              <span>停止</span>
+            </button>
+            <button v-else class="send-btn" :disabled="!inputText.trim()" @click="send">
+              <span>发送</span>
+              <span class="send-kbd">↵</span>
+            </button>
           </div>
         </div>
       </div>
-    </section>
+    </div>
 
     <!-- Citation Detail Drawer -->
     <el-drawer v-model="citeDrawerVisible" title="知识库引用溯源" size="460px">
@@ -202,7 +208,7 @@
         <div class="cite-meta-row">
           <el-tag type="primary">{{ activeCitation.filename }}</el-tag>
           <el-tag type="info">片段 #{{ activeCitation.chunkIndex }}</el-tag>
-          <el-tag type="success">综合相关度 {{ ((activeCitation.score || 0) * 100).toFixed(1) }}%</el-tag>
+          <el-tag type="success">相关度 {{ ((activeCitation.score || 0) * 100).toFixed(1) }}%</el-tag>
           <el-tag v-if="activeCitation.source" type="warning">{{ activeCitation.source }}</el-tag>
         </div>
         <div class="cite-content">{{ activeCitation.content }}</div>
@@ -212,19 +218,17 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import request, { getToken } from '../../api/request'
 import { renderMarkdown } from '../../utils/markdown'
+import { useChatStore } from '../../stores/chat'
 
 const router = useRouter()
-const agents = ref([])
-const providers = ref([])
-const selectedAgentId = ref(null)
+const chatStore = useChatStore()
+
 const overrideModelKey = ref('')
-const sessions = ref([])
-const currentId = ref(null)
 const messages = ref([])
 const inputText = ref('')
 const loading = ref(false)
@@ -234,16 +238,27 @@ const activeCitation = ref(null)
 let abortController = null
 
 const quickPrompts = [
-  '帮我用 Text-to-SQL 统计 demo_city 表里人口最多的前 5 个城市（触发 HITL 人工审批）',
-  '联网搜索一下 Spring AI 1.1 最近有哪些重要特性',
-  '请检索知识库，总结已上传文档的核心要点',
+  {
+    tag: 'Text-to-SQL · HITL',
+    text: '帮我用 Text-to-SQL 统计 demo_city 表里人口最多的前 5 个城市（触发 HITL 人工审批）',
+  },
+  {
+    tag: '联网搜索',
+    text: '联网搜索一下 Spring AI 1.1 最近有哪些重要特性',
+  },
+  {
+    tag: '两阶段 RAG',
+    text: '请检索知识库，总结已上传文档的核心要点',
+  },
 ]
 
-const activeAgent = computed(() => agents.value.find((a) => a.id === selectedAgentId.value) || agents.value[0])
-const missingChatKey = computed(() => !providers.value.some((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA')))
+const activeAgent = computed(() => chatStore.activeAgent)
+const missingChatKey = computed(
+  () => !chatStore.providers.some((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA'))
+)
 const modelOptions = computed(() => {
   const opts = []
-  for (const p of providers.value) {
+  for (const p of chatStore.providers) {
     if (!p.enabled) continue
     for (const m of p.models || [p.defaultModel]) {
       if (m) opts.push({ key: `${p.id}::${m}`, providerId: p.id, modelName: m, label: `${p.name} · ${m}` })
@@ -255,48 +270,39 @@ const currentModelDisplay = computed(() => {
   const override = modelOptions.value.find((o) => o.key === overrideModelKey.value)
   if (override) return override.modelName
   if (activeAgent.value?.modelName) return activeAgent.value.modelName
-  const ready = providers.value.find((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA'))
-  return ready?.defaultModel || '跟随默认 API 模型'
+  const ready = chatStore.providers.find((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA'))
+  return ready?.defaultModel || '跟随默认模型'
 })
 
 onMounted(async () => {
-  await Promise.all([loadAgents(), loadSessions(), loadProviders()])
-  if (sessions.value.length > 0) {
-    // Fix v1 bug: automatically select & load the most recent session on mount
-    await switchSession(sessions.value[0].id)
+  await chatStore.bootstrap()
+  if (chatStore.currentSessionId && chatStore.sessions.some((s) => s.id === chatStore.currentSessionId)) {
+    await loadMessages(chatStore.currentSessionId)
+  } else if (chatStore.sessions.length > 0) {
+    chatStore.currentSessionId = chatStore.sessions[0].id
   } else {
-    await newSession()
+    await chatStore.createSession()
   }
 })
 
-async function loadProviders() {
-  try {
-    providers.value = (await request.get('/providers')) || []
-  } catch {
-    providers.value = []
+watch(
+  () => chatStore.currentSessionId,
+  async (newId, oldId) => {
+    if (!newId) {
+      messages.value = []
+      return
+    }
+    if (newId === oldId && messages.value.length) return
+    const found = chatStore.sessions.find((s) => s.id === newId)
+    if (found?.agentId && chatStore.agents.some((a) => a.id === found.agentId)) {
+      chatStore.selectedAgentId = found.agentId
+    }
+    await loadMessages(newId)
   }
-}
+)
 
-async function loadAgents() {
-  const list = await request.get('/agents')
-  agents.value = list || []
-  if (agents.value.length && !selectedAgentId.value) {
-    selectedAgentId.value = agents.value[0].id
-  }
-}
-
-async function loadSessions() {
-  const list = await request.get('/session/list')
-  sessions.value = list || []
-}
-
-async function switchSession(id) {
-  currentId.value = id
-  const found = sessions.value.find((s) => s.id === id)
-  if (found?.agentId && agents.value.some((a) => a.id === found.agentId)) {
-    selectedAgentId.value = found.agentId
-  }
-  const list = await request.get(`/session/${id}/messages`)
+async function loadMessages(sessionId) {
+  const list = await request.get(`/session/${sessionId}/messages`)
   messages.value = (list || []).map((m) => ({
     role: m.role,
     content: m.content || '',
@@ -311,33 +317,8 @@ async function switchSession(id) {
   scrollToBottom()
 }
 
-async function newSession() {
-  const s = await request.post('/session/create', {
-    agentId: selectedAgentId.value,
-    modelName: activeAgent.value?.modelName,
-  })
-  currentId.value = s.id
-  sessions.value = [s, ...sessions.value]
-  messages.value = []
-}
-
-async function renameSession(session) {
-  try {
-    const { value } = await ElMessageBox.prompt('请输入新的会话标题', '重命名会话', {
-      inputValue: session.title,
-      inputPattern: /\S+/,
-      inputErrorMessage: '标题不能为空',
-    })
-    const updated = await request.put(`/session/${session.id}/title`, { title: value })
-    session.title = updated.title
-    ElMessage.success('已重命名')
-  } catch {
-    // user cancelled
-  }
-}
-
 function copyReply(text) {
-  navigator.clipboard?.writeText(text).then(() => ElMessage.success('已复制到剪贴板'))
+  navigator.clipboard?.writeText(text).then(() => ElMessage.success('已复制'))
 }
 
 function regenerateLast() {
@@ -369,22 +350,10 @@ function exportChatMarkdown() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `chat-session-${currentId.value || 'export'}.md`
+  a.download = `chat-session-${chatStore.currentSessionId || 'export'}.md`
   a.click()
   URL.revokeObjectURL(url)
-  ElMessage.success('已导出 Markdown 对话记录')
-}
-
-async function removeSession(id) {
-  await request.delete(`/session/${id}`)
-  sessions.value = sessions.value.filter((s) => s.id !== id)
-  if (currentId.value === id) {
-    if (sessions.value.length) {
-      await switchSession(sessions.value[0].id)
-    } else {
-      await newSession()
-    }
-  }
+  ElMessage.success('已导出 Markdown')
 }
 
 function useQuickPrompt(q) {
@@ -402,6 +371,10 @@ function stopStream() {
 async function send() {
   const text = inputText.value.trim()
   if (!text || loading.value) return
+
+  if (!chatStore.currentSessionId) {
+    await chatStore.createSession()
+  }
 
   messages.value.push({ role: 'user', content: text })
   const aiMsg = {
@@ -435,8 +408,8 @@ async function send() {
       },
       body: JSON.stringify({
         message: text,
-        sessionId: currentId.value,
-        agentId: selectedAgentId.value,
+        sessionId: chatStore.currentSessionId,
+        agentId: chatStore.selectedAgentId,
         providerId: overrideOpt?.providerId,
         modelName: overrideOpt?.modelName,
       }),
@@ -463,7 +436,6 @@ async function send() {
         if (rawLine.startsWith('event:')) {
           eventName = rawLine.slice(6).trim()
         } else if (rawLine.startsWith('data:')) {
-          // Preserve exact payload characters (do NOT trim leading whitespace of code tokens!)
           let val = rawLine.slice(5)
           if (val.startsWith(' ')) val = val.slice(1)
           dataLines.push(val)
@@ -477,7 +449,7 @@ async function send() {
       } catch {}
 
       if (eventName === 'meta' && data?.sessionId) {
-        currentId.value = data.sessionId
+        chatStore.currentSessionId = data.sessionId
       } else if (eventName === 'tool_start' && data) {
         reactiveAiMsg.toolCalls.push({
           callId: data.callId,
@@ -516,7 +488,7 @@ async function send() {
       } else if (eventName === 'token') {
         reactiveAiMsg.content += typeof data === 'object' ? (data.content ?? '') : String(data)
       } else if (eventName === 'done' && data) {
-        if (data.sessionId) currentId.value = data.sessionId
+        if (data.sessionId) chatStore.currentSessionId = data.sessionId
         reactiveAiMsg.promptTokens = data.promptTokens || 0
         reactiveAiMsg.completionTokens = data.completionTokens || 0
         reactiveAiMsg.totalTokens = data.totalTokens || 0
@@ -553,7 +525,7 @@ async function send() {
     loading.value = false
     abortController = null
     scrollToBottom()
-    await loadSessions()
+    await chatStore.loadSessions()
   }
 }
 
@@ -605,409 +577,694 @@ function scrollToBottom() {
 </script>
 
 <style scoped>
-.chat-page {
+.chat-workspace {
   display: flex;
+  flex-direction: column;
   height: 100%;
-}
-
-.session-panel {
-  width: 236px;
-  background: #fff;
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  padding: 14px 12px;
-  flex-shrink: 0;
-}
-
-.agent-picker {
-  margin-bottom: 12px;
-}
-.picker-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-sub);
-  margin-bottom: 6px;
-}
-.agent-opt {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.new-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  height: 38px;
-  border: none;
-  border-radius: 10px;
-  background: var(--primary-grad);
-  color: #fff;
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
-  margin-bottom: 12px;
-  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.28);
-}
-.new-btn:disabled { opacity: 0.6; cursor: not-allowed; }
-
-.session-list {
-  flex: 1;
-  overflow-y: auto;
-}
-.session-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 10px;
-  border-radius: 9px;
-  cursor: pointer;
-  font-size: 13px;
-  margin-bottom: 3px;
-  color: var(--text-main);
-}
-.session-item:hover { background: #f1f5f9; }
-.session-item.active {
-  background: var(--primary-light);
-  color: var(--primary);
-  font-weight: 600;
-}
-.session-item .title {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.session-item .act-btn,
-.session-item .del-btn {
-  visibility: hidden;
-  color: #94a3b8;
-}
-.session-item:hover .act-btn,
-.session-item:hover .del-btn { visibility: visible; }
-.session-item .act-btn:hover { color: var(--primary); }
-.session-item .del-btn:hover { color: #ef4444; }
-
-.key-banner {
-  background: #fffbeb;
-  border-bottom: 1px solid #fde68a;
-  padding: 8px 22px;
-  font-size: 12.5px;
-  color: #92400e;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.copy-reply-btn {
-  background: transparent;
-  border: none;
-  color: #94a3b8;
-  font-size: 11.5px;
-  cursor: pointer;
-  padding: 0 4px;
-}
-.copy-reply-btn:hover { color: var(--primary); }
-
-.chat-panel {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
   min-width: 0;
+  background: var(--bg-canvas);
 }
 
-.chat-head {
-  min-height: 54px;
-  padding: 10px 20px;
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(8px);
+/* Slim 44px Linear Top Toolbar */
+.chat-toolbar {
+  height: 44px;
+  padding: 0 18px;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.chat-title {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 14.5px;
-  font-weight: 700;
-}
-.agent-name-txt {
-  white-space: nowrap;
-}
-.chat-title .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #22c55e;
-}
-.head-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.msg-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 24px 28px;
-}
-.msg {
-  max-width: 840px;
-  margin: 0 auto 22px;
-  display: flex;
   gap: 12px;
-}
-
-.welcome-box {
-  max-width: 680px;
-  margin: 48px auto;
-  text-align: center;
-}
-.welcome-box h2 {
-  font-size: 22px;
-  font-weight: 700;
-  margin-bottom: 8px;
-}
-.welcome-box p {
-  color: var(--text-sub);
-  font-size: 13.5px;
-  margin-bottom: 22px;
-}
-.quick-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  justify-content: center;
-}
-.quick-chip {
-  background: #fff;
-  border: 1px solid var(--border);
-  padding: 10px 14px;
-  border-radius: 12px;
-  font-size: 13px;
-  color: var(--text-main);
-  cursor: pointer;
-  transition: all 0.16s;
-  box-shadow: var(--shadow-card);
-}
-.quick-chip:hover {
-  border-color: var(--primary);
-  color: var(--primary);
-  transform: translateY(-1px);
-}
-
-.msg {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 22px;
-}
-.msg.user { flex-direction: row-reverse; }
-
-.avatar {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   flex-shrink: 0;
 }
-.avatar.user { background: var(--primary-grad); color: #fff; }
-.avatar.assistant { background: #fff; color: var(--primary); border: 1px solid var(--border); }
 
-.msg-body {
-  max-width: 78%;
+.toolbar-left {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  flex-shrink: 0;
+}
+
+.agent-inline-select {
+  width: 158px;
+}
+.agent-inline-select :deep(.el-select__wrapper) {
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 6px !important;
+}
+.agent-inline-select :deep(.el-select__wrapper:hover) {
+  background: var(--bg-hover) !important;
+}
+.agent-inline-select :deep(.el-select__selected-item) {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-main) !important;
+}
+
+.agent-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.opt-model {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+
+.toolbar-sep {
+  color: var(--text-muted);
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.model-badge {
+  font-size: 12px;
+  color: var(--text-sub);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  white-space: nowrap;
+}
+
+.meta-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.meta-pill.green {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.meta-pill.amber {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ghost-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.ghost-pill:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-main);
+  border-color: var(--border-strong);
+}
+.ghost-pill:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.ghost-pill.accent {
+  background: var(--primary-light);
+  border-color: var(--primary-border);
+  color: #a5b0ff;
+}
+.ghost-pill.accent:hover {
+  background: rgba(94, 106, 210, 0.25);
+  color: #fff;
+}
+
+/* Subtle Hairline Notice Bar */
+.notice-strip {
+  padding: 7px 18px;
+  background: rgba(251, 191, 36, 0.05);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.15);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: #d6b66f;
+  flex-shrink: 0;
+}
+.notice-text {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
 }
-.msg.user .msg-body { align-items: flex-end; }
+.notice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.notice-link {
+  border: none;
+  background: transparent;
+  color: #a5b0ff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.notice-link:hover {
+  color: #fff;
+  text-decoration: underline;
+}
 
-.tool-cards {
+/* Stream Scroll Area */
+.stream-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 28px 24px 20px;
+}
+
+/* Welcome State */
+.welcome-wrap {
+  max-width: 720px;
+  margin: 72px auto 24px;
+}
+.welcome-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14px;
+}
+.welcome-title {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--text-main);
+  margin-bottom: 6px;
+}
+.welcome-desc {
+  font-size: 13.5px;
+  color: var(--text-sub);
+  margin-bottom: 24px;
+  max-width: 560px;
+}
+
+.prompt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.prompt-card {
+  text-align: left;
+  padding: 13px 14px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.tool-card {
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow: hidden;
-  font-size: 12.5px;
+.prompt-card:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
 }
-.tool-card.RUNNING { border-color: #a5b4fc; background: #eef2ff; }
-.tool-card.ERROR { border-color: #fecaca; background: #fef2f2; }
-.tool-card-head {
+.prompt-top {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  cursor: pointer;
+  justify-content: space-between;
 }
-.tc-name { font-weight: 600; font-family: monospace; }
-.tc-cost { color: var(--text-sub); margin-left: auto; font-size: 11.5px; }
-.tc-arrow { color: var(--text-sub); }
-.tool-card-detail {
-  padding: 8px 12px;
-  border-top: 1px dashed var(--border);
-  background: #f8fafc;
+.prompt-kicker {
+  font-size: 11px;
+  font-weight: 500;
+  color: #8c96ea;
+  letter-spacing: 0.01em;
 }
-.tc-row { margin-bottom: 6px; }
-.tc-row:last-child { margin-bottom: 0; }
-.tc-row pre {
-  margin-top: 4px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 12px;
-  max-height: 180px;
-  overflow-y: auto;
-  background: #fff;
-  padding: 6px 8px;
+.prompt-arrow {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.prompt-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #d0d3d8;
+}
+
+/* Conversation Column */
+.msg-column {
+  max-width: 760px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.msg-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.msg-avatar {
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
   border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-sub);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 2px;
 }
-.tc-row.err { color: #dc2626; }
+.msg-avatar.user {
+  background: var(--primary-light);
+  border-color: var(--primary-border);
+  color: #a5b0ff;
+}
 
-.bubble {
-  padding: 12px 16px;
-  border-radius: 14px;
-  box-shadow: var(--shadow-card);
+.msg-content-col {
+  flex: 1;
+  min-width: 0;
 }
-.msg.user .bubble {
-  background: var(--primary-grad);
-  color: #fff;
-  border-bottom-right-radius: 4px;
-}
-.msg.assistant .bubble {
-  background: #fff;
+
+.msg-bubble.user {
+  background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-bottom-left-radius: 4px;
+  border-radius: 8px;
+  padding: 10px 14px;
+  color: var(--text-main);
 }
+.msg-bubble.assistant {
+  padding: 2px 0;
+  color: #e2e4e9;
+}
+.msg-bubble.typing {
+  color: var(--text-muted);
+}
+
 .plain-text {
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.65;
 }
 
+/* Tool Cards */
+.tool-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.tool-item {
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+  font-size: 12px;
+}
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  cursor: pointer;
+}
+.tool-head:hover {
+  background: var(--bg-hover);
+}
+.tc-name {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-weight: 500;
+  color: var(--text-main);
+}
+.tc-source {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-sub);
+}
+.tc-cost {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.tc-arrow {
+  color: var(--text-muted);
+}
+.tool-detail {
+  padding: 8px 11px;
+  border-top: 1px solid var(--border-subtle);
+  background: #0d0e10;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tc-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.tc-key {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 10px;
+  color: var(--text-muted);
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+.tc-row code,
+.tc-row pre {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11.5px;
+  color: #c8ccd4;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.tc-row.err {
+  color: var(--red);
+}
+
+/* HITL Approval Card */
+.approval-stack {
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.approval-card {
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: rgba(251, 191, 36, 0.05);
+  padding: 10px 12px;
+}
+.apr-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+}
+.apr-title {
+  font-weight: 500;
+  color: var(--text-main);
+}
+.apr-title code {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  color: var(--amber);
+}
+.apr-status {
+  margin-left: auto;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.apr-status.APPROVED {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.apr-status.REJECTED {
+  background: var(--red-soft);
+  color: var(--red);
+}
+.apr-params {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #0d0e10;
+  border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11.5px;
+  color: #d0d3d8;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.apr-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* Markdown Styling (Linear Dark) */
+.md-body {
+  font-size: 13.5px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+.md-body :deep(p) {
+  margin: 0 0 10px;
+}
+.md-body :deep(p:last-child) {
+  margin-bottom: 0;
+}
+.md-body :deep(ul),
+.md-body :deep(ol) {
+  padding-left: 20px;
+  margin: 6px 0 10px;
+}
+.md-body :deep(blockquote) {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--primary);
+  background: rgba(94, 106, 210, 0.08);
+  border-radius: 0 6px 6px 0;
+  color: #d0d3d8;
+}
+.md-body :deep(code:not(.hljs code)) {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--border-subtle);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 12px;
+  color: #a5b4fc;
+}
+.md-body :deep(.code-block-wrap) {
+  margin: 10px 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #0b0c0e;
+}
+.md-body :deep(.code-block-head) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: #141519;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.md-body :deep(.code-copy-btn) {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-sub);
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.md-body :deep(.code-copy-btn:hover) {
+  color: var(--text-main);
+  border-color: var(--border-strong);
+}
+.md-body :deep(pre.hljs) {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.6;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Citations & Meta */
 .citations {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  margin-top: 10px;
 }
 .cite-label {
-  font-size: 12px;
-  color: var(--text-sub);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 .cite-chip {
-  background: #eef2ff;
-  color: var(--primary);
-  border: 1px solid #c7d2fe;
-  border-radius: 999px;
-  padding: 3px 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: #a5b0ff;
+  border-radius: 5px;
+  padding: 2px 8px;
   font-size: 11.5px;
   cursor: pointer;
 }
-.cite-chip:hover { background: #e0e7ff; }
+.cite-chip:hover {
+  border-color: var(--primary-border);
+  background: var(--primary-light);
+}
 
 .msg-meta {
   display: flex;
+  align-items: center;
   gap: 12px;
+  margin-top: 8px;
   font-size: 11.5px;
-  color: #94a3b8;
-  padding-left: 4px;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+.meta-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0;
+  font-family: inherit;
+}
+.meta-btn:hover {
+  color: var(--text-main);
 }
 
-.input-area {
-  padding: 12px 24px 18px;
+/* Bottom Linear Composer */
+.composer-wrap {
+  padding: 10px 24px 18px;
+  flex-shrink: 0;
 }
-.input-card {
-  max-width: 840px;
+.composer-box {
+  max-width: 760px;
   margin: 0 auto;
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 12px 14px 10px;
-  box-shadow: var(--shadow-float);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 10px 12px 8px;
+  transition: border-color 0.14s, box-shadow 0.14s;
 }
-.input-box {
+.composer-box:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(94, 106, 210, 0.14);
+}
+.composer-input {
   width: 100%;
   border: none;
   outline: none;
   resize: none;
-  font-size: 14px;
-  line-height: 1.6;
+  background: transparent;
+  color: var(--text-main);
   font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.55;
 }
-.input-tools {
+.composer-input::placeholder {
+  color: var(--text-muted);
+}
+
+.composer-bar {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
   margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
-.hint { font-size: 12px; color: #94a3b8; }
-.send-btn, .stop-btn {
+.composer-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.composer-hint kbd {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 10.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-sub);
+}
+
+.send-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: none;
+  background: var(--primary);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  transition: background 0.12s, opacity 0.12s;
+}
+.send-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+.send-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.send-kbd {
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.stop-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: 12px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 34px;
-  padding: 0 18px;
-  border: none;
-  border-radius: 9px;
-  font-size: 13.5px;
-  font-weight: 600;
   cursor: pointer;
 }
-.send-btn { background: var(--primary-grad); color: #fff; }
-.send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.stop-btn { background: #fee2e2; color: #dc2626; }
 
+/* Citation Drawer */
 .cite-meta-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 16px;
+  gap: 6px;
+  margin-bottom: 14px;
 }
 .cite-content {
   white-space: pre-wrap;
-  line-height: 1.8;
-  font-size: 13.5px;
-  background: #f8fafc;
+  line-height: 1.7;
+  font-size: 13px;
+  color: #d0d3d8;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
   padding: 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
 }
-
-.approval-cards { display: flex; flex-direction: column; gap: 8px; }
-.approval-card {
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
-  border-radius: 11px;
-  padding: 12px 14px;
-}
-.approval-card.APPROVED { background: #f0fdf4; border-color: #86efac; }
-.approval-card.REJECTED, .approval-card.TIMEOUT { background: #fef2f2; border-color: #fca5a5; }
-.apr-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; font-weight: 700; }
-.apr-title { flex: 1; }
-.apr-params {
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 8px 10px;
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  margin-bottom: 10px;
-}
-.apr-actions { display: flex; gap: 8px; }
 </style>

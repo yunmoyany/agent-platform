@@ -283,60 +283,94 @@ async function remove(agent) {
   height: 100%;
   padding: 22px 26px;
   overflow-y: auto;
+  background: var(--bg-canvas);
 }
 .page-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
 }
-.page-header h2 { font-size: 20px; font-weight: 700; }
-.page-header p { font-size: 13px; color: var(--text-sub); margin-top: 4px; }
+.page-header h2 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-main);
+}
+.page-header p {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  margin-top: 3px;
+}
 
 .agent-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 12px;
 }
 .agent-card {
-  background: #fff;
+  background: var(--bg-surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 18px;
-  box-shadow: var(--shadow-card);
+  border-radius: 8px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  transition: border-color 0.14s, background 0.14s;
 }
-.card-top { display: flex; gap: 12px; align-items: center; }
+.agent-card:hover {
+  border-color: var(--border-strong);
+  background: #18191d;
+}
+.card-top {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+}
 .card-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
   background: var(--primary-light);
-  color: var(--primary);
+  border: 1px solid var(--primary-border);
+  color: #a5b0ff;
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
 }
-.card-name { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 15px; }
-.card-model { font-size: 12px; color: var(--text-sub); margin-top: 2px; }
+.card-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--text-main);
+}
+.card-model {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
 .card-desc {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-sub);
   line-height: 1.6;
-  min-height: 40px;
+  min-height: 38px;
 }
 .card-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
 }
 .card-actions {
   margin-top: auto;
   padding-top: 10px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-subtle);
   display: flex;
-  gap: 8px;
+  gap: 7px;
 }
 </style>
