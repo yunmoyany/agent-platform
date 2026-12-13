@@ -29,7 +29,7 @@ import java.util.stream.Collectors;
  *   - Multi-KB grouping with user isolation
  *   - Async document ingestion pipeline (PENDING -> PROCESSING -> COMPLETED/FAILED)
  *   - Multi-format parsing (TXT / MD / PDF / DOCX)
- *   - Qwen text-embedding-v3 (1024d) + Qdrant HNSW + MySQL Lexical Hybrid Search (RRF)
+ *   - Qwen text-embedding-v4 (1024d) + Qdrant HNSW + MySQL Lexical RRF + gte-rerank-v2 Two-Stage RAG
  *   - Clean cascading deletion (Qdrant vectors + MySQL chunks/doc + disk file)
  */
 @Slf4j

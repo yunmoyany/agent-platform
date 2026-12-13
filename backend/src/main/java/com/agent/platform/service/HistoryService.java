@@ -200,9 +200,9 @@ public class HistoryService {
 
     private List<Map<String, String>> readCache(Long sessionId, int limit) {
         try {
-            String raw = redisTemplate.opsForValue().get(CACHE_PREFIX + sessionId + ":" + limit);
-            if (raw != null && !raw.isBlank()) {
-                return objectMapper.readValue(raw, new TypeReference<>() {});
+            Object raw = redisTemplate.opsForHash().get(CACHE_PREFIX + sessionId, String.valueOf(limit));
+            if (raw instanceof String s && !s.isBlank()) {
+                return objectMapper.readValue(s, new TypeReference<>() {});
             }
         } catch (Exception ignored) {
         }
@@ -211,20 +211,16 @@ public class HistoryService {
 
     private void writeCache(Long sessionId, int limit, List<Map<String, String>> pairs) {
         try {
-            redisTemplate.opsForValue().set(
-                    CACHE_PREFIX + sessionId + ":" + limit,
-                    objectMapper.writeValueAsString(pairs),
-                    Duration.ofMinutes(30));
+            String key = CACHE_PREFIX + sessionId;
+            redisTemplate.opsForHash().put(key, String.valueOf(limit), objectMapper.writeValueAsString(pairs));
+            redisTemplate.expire(key, Duration.ofMinutes(30));
         } catch (Exception ignored) {
         }
     }
 
     private void evictCache(Long sessionId) {
         try {
-            Set<String> keys = redisTemplate.keys(CACHE_PREFIX + sessionId + ":*");
-            if (keys != null && !keys.isEmpty()) {
-                redisTemplate.delete(keys);
-            }
+            redisTemplate.delete(CACHE_PREFIX + sessionId);
         } catch (Exception ignored) {
         }
     }

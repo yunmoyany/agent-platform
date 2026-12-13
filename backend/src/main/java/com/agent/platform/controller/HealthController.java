@@ -4,6 +4,7 @@ import com.agent.platform.common.Result;
 import com.agent.platform.service.QdrantClientService;
 import com.agent.platform.service.QwenEmbeddingService;
 import com.agent.platform.service.QwenRerankService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -22,6 +23,9 @@ public class HealthController {
     private final QdrantClientService qdrantClient;
     private final QwenEmbeddingService embeddingService;
     private final QwenRerankService rerankService;
+
+    @Value("${app.version:2.8.0}")
+    private String appVersion;
 
     public HealthController(JdbcTemplate jdbcTemplate,
                             StringRedisTemplate redisTemplate,
@@ -58,7 +62,7 @@ public class HealthController {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("status", (mysqlOk && qdrantOk) ? "UP" : "DEGRADED");
         data.put("app", "agent-platform");
-        data.put("version", "2.5.0");
+        data.put("version", appVersion);
         data.put("components", components);
         data.put("time", System.currentTimeMillis());
         return Result.ok(data);

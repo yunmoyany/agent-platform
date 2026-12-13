@@ -44,6 +44,7 @@ spring:
       base-url: https://open.bigmodel.cn/api/paas/v4
 
 app:
+  version: 2.8.0
   security:
     jwt-secret: ${JWT_SECRET:AgentPlatformJwtSecretKeyForHS256SignatureAtLeast64BytesLong2026!}
     jwt-expiration-seconds: ${JWT_EXPIRATION_SECONDS:86400}

@@ -308,7 +308,7 @@ public class McpClientService {
                     "params", Map.of(
                             "protocolVersion", "2024-11-05",
                             "capabilities", Map.of(),
-                            "clientInfo", Map.of("name", "agent-platform", "version", "2.0.0")
+                            "clientInfo", Map.of("name", "agent-platform", "version", "2.8.0")
                     )));
             // 2. notifications/initialized
             postJsonRpc(postEndpoint, headers, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"));

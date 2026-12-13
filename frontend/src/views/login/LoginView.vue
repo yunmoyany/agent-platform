@@ -42,7 +42,7 @@
     </div>
 
     <div class="auth-foot">
-      <span>v2.7 · OpenAI Compatible · Two-Stage RAG · HITL</span>
+      <span>v2.8 · OpenAI Compatible · Two-Stage RAG · HITL</span>
     </div>
   </div>
 </template>

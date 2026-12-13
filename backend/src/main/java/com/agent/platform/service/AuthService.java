@@ -14,6 +14,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.util.Map;
@@ -40,6 +41,7 @@ public class AuthService {
         this.redisTemplate = redisTemplate;
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> register(String username, String password, String nickname) {
         String cleanUsername = username.trim().toLowerCase();
         SysUser existing = userMapper.selectOne(

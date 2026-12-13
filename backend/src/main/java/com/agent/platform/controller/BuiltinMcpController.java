@@ -44,7 +44,7 @@ public class BuiltinMcpController {
             case "initialize" -> Map.of(
                     "protocolVersion", "2024-11-05",
                     "capabilities", Map.of("tools", Map.of()),
-                    "serverInfo", Map.of("name", "agent-platform-ops-mcp", "version", "2.1.0")
+                    "serverInfo", Map.of("name", "agent-platform-ops-mcp", "version", "2.8.0")
             );
             case "tools/list" -> Map.of("tools", List.of(
                     Map.of(
