@@ -87,7 +87,7 @@
                   <div><div class="m-label">MRR@{{ latestRun.topK }}</div><div class="m-num">{{ latestRun.vectorMrr }}</div></div>
                   <div><div class="m-label">平均耗时</div><div class="m-num">{{ latestRun.vectorAvgMs }}<small>ms</small></div></div>
                 </div>
-                <el-progress :percentage="Math.round((latestRun.vectorMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#6366f1" class="m-bar" />
+                <el-progress :percentage="Math.round((latestRun.vectorMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#52525b" class="m-bar" />
               </div>
 
               <div class="metric-card">
@@ -113,7 +113,7 @@
                   <div><div class="m-label">MRR@{{ latestRun.topK }}</div><div class="m-num primary">{{ latestRun.hybridMrr }}</div></div>
                   <div><div class="m-label">平均耗时</div><div class="m-num">{{ latestRun.hybridAvgMs }}<small>ms</small></div></div>
                 </div>
-                <el-progress :percentage="Math.round((latestRun.hybridMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#4f46e5" class="m-bar" />
+                <el-progress :percentage="Math.round((latestRun.hybridMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#18181b" class="m-bar" />
               </div>
             </div>
 
@@ -512,7 +512,8 @@ async function runEval() {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-bottom: 12px;
 }
 .m-title {

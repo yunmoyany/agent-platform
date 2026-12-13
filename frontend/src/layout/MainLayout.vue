@@ -159,7 +159,7 @@ const cmdInputRef = ref(null)
 const navItems = [
   { path: '/chat', label: '对话', icon: 'ChatDotRound' },
   { path: '/agents', label: '智能体', icon: 'Cpu' },
-  { path: '/kb', label: '知识库', icon: 'Collection' },
+  { path: '/knowledge', label: '知识库', icon: 'Collection' },
   { path: '/eval', label: 'RAG 评测', icon: 'DataLine' },
   { path: '/logs', label: '审计日志', icon: 'Monitor' },
   { path: '/settings', label: '模型与 MCP', icon: 'Setting' },
