@@ -325,10 +325,10 @@ async function handleSearch() {
   height: 100%;
 }
 .kb-sidebar {
-  width: 260px;
+  width: 236px;
   background: #fff;
   border-right: 1px solid var(--border);
-  padding: 16px 14px;
+  padding: 16px 12px;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -393,8 +393,13 @@ async function handleSearch() {
 
 .search-controls {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   margin-bottom: 14px;
+}
+.search-controls .el-input {
+  flex: 1;
+  min-width: 220px;
 }
 .hit-list { display: flex; flex-direction: column; gap: 10px; }
 .hit-item {

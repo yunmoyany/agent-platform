@@ -87,6 +87,7 @@
                   <div><div class="m-label">MRR@{{ latestRun.topK }}</div><div class="m-num">{{ latestRun.vectorMrr }}</div></div>
                   <div><div class="m-label">平均耗时</div><div class="m-num">{{ latestRun.vectorAvgMs }}<small>ms</small></div></div>
                 </div>
+                <el-progress :percentage="Math.round((latestRun.vectorMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#6366f1" class="m-bar" />
               </div>
 
               <div class="metric-card">
@@ -99,11 +100,12 @@
                   <div><div class="m-label">MRR@{{ latestRun.topK }}</div><div class="m-num">{{ latestRun.keywordMrr }}</div></div>
                   <div><div class="m-label">平均耗时</div><div class="m-num">{{ latestRun.keywordAvgMs }}<small>ms</small></div></div>
                 </div>
+                <el-progress :percentage="Math.round((latestRun.keywordMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#f59e0b" class="m-bar" />
               </div>
 
               <div class="metric-card highlight">
                 <div class="m-head">
-                  <span class="m-title">RRF 混合检索 (Hybrid)</span>
+                  <span class="m-title">Hybrid + 精排 (Two-Stage)</span>
                   <el-tag size="small" type="success">交替冷启动公平评测</el-tag>
                 </div>
                 <div class="m-row">
@@ -111,6 +113,7 @@
                   <div><div class="m-label">MRR@{{ latestRun.topK }}</div><div class="m-num primary">{{ latestRun.hybridMrr }}</div></div>
                   <div><div class="m-label">平均耗时</div><div class="m-num">{{ latestRun.hybridAvgMs }}<small>ms</small></div></div>
                 </div>
+                <el-progress :percentage="Math.round((latestRun.hybridMrr || 0) * 100)" :show-text="false" :stroke-width="6" color="#4f46e5" class="m-bar" />
               </div>
             </div>
 
@@ -358,10 +361,10 @@ async function runEval() {
 <style scoped>
 .eval-layout { display: flex; height: 100%; }
 .eval-sidebar {
-  width: 280px;
+  width: 244px;
   background: #fff;
   border-right: 1px solid var(--border);
-  padding: 16px 14px;
+  padding: 16px 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -413,10 +416,11 @@ async function runEval() {
 
 .compare-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 14px;
   margin-bottom: 16px;
 }
+.m-bar { margin-top: 12px; }
 .metric-card {
   background: #fff;
   border: 1px solid var(--border);

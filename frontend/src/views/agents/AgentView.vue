@@ -21,7 +21,7 @@
               <span>{{ a.name }}</span>
               <el-tag v-if="a.builtin" size="small" type="info" effect="plain">内置</el-tag>
             </div>
-            <div class="card-model">{{ a.modelName }} · T={{ a.temperature }}</div>
+            <div class="card-model">{{ a.modelName || '跟随默认 API 模型' }} · T={{ a.temperature }}</div>
           </div>
         </div>
 
@@ -62,7 +62,17 @@
           </el-col>
           <el-col :span="12">
             <el-form-item label="模型名称">
-              <el-input v-model="form.modelName" placeholder="如 glm-4-flash / deepseek-chat" />
+              <el-select
+                v-model="form.modelName"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                placeholder="留空则跟随所选供应商默认模型"
+                style="width: 100%"
+              >
+                <el-option v-for="m in activeProviderModels" :key="m" :label="m" :value="m" />
+              </el-select>
             </el-form-item>
           </el-col>
         </el-row>
@@ -125,7 +135,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
@@ -145,7 +155,7 @@ const form = reactive({
   description: '',
   systemPrompt: '',
   providerId: null,
-  modelName: 'glm-4-flash',
+  modelName: '',
   temperature: 0.7,
   maxHistory: 20,
   enabledTools: ['getCurrentTime', 'calculate', 'webSearch', 'inspectAnalyticsTables', 'executeReadOnlySql', 'getWeather', 'searchKnowledgeBase'],
@@ -154,6 +164,12 @@ const form = reactive({
   mcpServerIds: [],
   ragTopK: 5,
   ragThreshold: 0.35,
+})
+
+const activeProviderModels = computed(() => {
+  const p = providers.value.find((x) => x.id === form.providerId) || providers.value[0]
+  if (!p) return []
+  return p.models?.length ? p.models : (p.defaultModel ? [p.defaultModel] : [])
 })
 
 onMounted(loadAll)
@@ -181,7 +197,7 @@ function openEditor(agent) {
       description: agent.description || '',
       systemPrompt: agent.systemPrompt || '',
       providerId: agent.providerId,
-      modelName: agent.modelName || 'glm-4-flash',
+      modelName: agent.modelName || '',
       temperature: agent.temperature ?? 0.7,
       maxHistory: agent.maxHistory ?? 20,
       enabledTools: [...(agent.enabledTools || [])],
@@ -198,7 +214,7 @@ function openEditor(agent) {
       description: agent.description || '',
       systemPrompt: agent.systemPrompt || '',
       providerId: agent.providerId,
-      modelName: agent.modelName || 'glm-4-flash',
+      modelName: agent.modelName || '',
       temperature: agent.temperature ?? 0.7,
       maxHistory: agent.maxHistory ?? 20,
       enabledTools: [...(agent.enabledTools || [])],
@@ -215,7 +231,7 @@ function openEditor(agent) {
       description: '',
       systemPrompt: '你是一个专业、严谨的 AI 智能体助手。',
       providerId: providers.value[0]?.id || null,
-      modelName: providers.value[0]?.defaultModel || 'glm-4-flash',
+      modelName: providers.value[0]?.defaultModel || '',
       temperature: 0.7,
       maxHistory: 20,
       enabledTools: ['getCurrentTime', 'calculate', 'webSearch', 'inspectAnalyticsTables', 'executeReadOnlySql', 'getWeather', 'searchKnowledgeBase'],

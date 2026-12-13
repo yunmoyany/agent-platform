@@ -39,6 +39,11 @@ public class ModelProviderController {
         return Result.ok(providerService.update(SecurityUtils.currentUserId(), id, req));
     }
 
+    @PostMapping("/fetch-models")
+    public Result<List<String>> fetchModels(@RequestBody Map<String, String> req) {
+        return Result.ok(providerService.fetchRemoteModels(req.get("baseUrl"), req.get("apiKey")));
+    }
+
     @PostMapping("/{id}/test")
     public Result<Map<String, Object>> test(@PathVariable Long id) {
         return Result.ok(providerService.testConnectivity(SecurityUtils.currentUserId(), id));

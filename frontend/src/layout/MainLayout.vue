@@ -1,49 +1,57 @@
 <template>
   <div class="app-shell">
-    <aside class="sidebar">
+    <aside class="sidebar" :class="{ collapsed }">
       <div class="brand">
         <div class="brand-icon">
-          <el-icon :size="20"><Cpu /></el-icon>
+          <el-icon :size="18"><Cpu /></el-icon>
         </div>
-        <div class="brand-meta">
+        <div v-if="!collapsed" class="brand-meta">
           <div class="brand-name">Agent Platform</div>
-          <div class="brand-sub">v2.4 · Two-Stage RAG</div>
+          <div class="brand-sub">v2.5 · Enterprise AI</div>
         </div>
+        <button class="collapse-btn" :title="collapsed ? '展开侧栏' : '收起侧栏'" @click="collapsed = !collapsed">
+          <el-icon :size="14"><Expand v-if="collapsed" /><Fold v-else /></el-icon>
+        </button>
       </div>
 
-      <nav class="nav-list">
-        <router-link
-          v-for="item in navItems"
-          :key="item.path"
-          :to="item.path"
-          class="nav-item"
-          :class="{ active: route.path === item.path }"
-        >
-          <el-icon :size="18"><component :is="item.icon" /></el-icon>
-          <span>{{ item.label }}</span>
-        </router-link>
+      <nav class="nav-scroll">
+        <div v-for="group in navGroups" :key="group.title" class="nav-group">
+          <div v-if="!collapsed" class="nav-group-title">{{ group.title }}</div>
+          <router-link
+            v-for="item in group.items"
+            :key="item.path"
+            :to="item.path"
+            class="nav-item"
+            :class="{ active: route.path === item.path }"
+            :title="collapsed ? item.label : ''"
+          >
+            <el-icon :size="17"><component :is="item.icon" /></el-icon>
+            <span v-if="!collapsed" class="nav-label">{{ item.label }}</span>
+          </router-link>
+        </div>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="dev-links">
-          <a href="/swagger-ui/index.html" target="_blank" rel="noreferrer">OpenAPI 文档</a>
+        <div v-if="!collapsed" class="dev-links">
+          <a href="/swagger-ui/index.html" target="_blank" rel="noreferrer">OpenAPI</a>
           <span>·</span>
           <a href="/actuator/prometheus" target="_blank" rel="noreferrer">Prometheus</a>
         </div>
-        <div class="health-pill" :class="healthStatus === 'UP' ? 'ok' : 'warn'">
+
+        <div class="health-pill" :class="healthStatus === 'UP' ? 'ok' : 'warn'" :title="healthText">
           <span class="dot" />
-          <span>{{ healthText }}</span>
+          <span v-if="!collapsed" class="health-txt">{{ healthText }}</span>
         </div>
 
         <div class="user-card">
           <div class="user-avatar">{{ userInitial }}</div>
-          <div class="user-info">
+          <div v-if="!collapsed" class="user-info">
             <div class="user-name">{{ authStore.user?.nickname || authStore.user?.username || '用户' }}</div>
             <div class="user-role">{{ authStore.user?.role || 'USER' }}</div>
           </div>
-          <el-tooltip content="退出登录" placement="top">
+          <el-tooltip content="退出登录" placement="right">
             <button class="logout-btn" @click="handleLogout">
-              <el-icon><SwitchButton /></el-icon>
+              <el-icon :size="15"><SwitchButton /></el-icon>
             </button>
           </el-tooltip>
         </div>
@@ -66,16 +74,32 @@ const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 
+const collapsed = ref(window.innerWidth < 1080)
 const healthStatus = ref('UP')
-const healthText = ref('MySQL · Redis · Qdrant')
+const healthText = ref('服务正常')
 
-const navItems = [
-  { path: '/chat', label: '对话工作台', icon: 'ChatDotRound' },
-  { path: '/agents', label: 'Agent 工坊', icon: 'MagicStick' },
-  { path: '/knowledge', label: '知识库 RAG', icon: 'Collection' },
-  { path: '/eval', label: 'RAG 评测台', icon: 'TrendCharts' },
-  { path: '/logs', label: '可观测审计', icon: 'DataAnalysis' },
-  { path: '/settings', label: '模型与 MCP', icon: 'Setting' },
+const navGroups = [
+  {
+    title: '智能体工作台',
+    items: [
+      { path: '/chat', label: '对话工作台', icon: 'ChatDotRound' },
+      { path: '/agents', label: 'Agent 工坊', icon: 'MagicStick' },
+    ],
+  },
+  {
+    title: '知识与评测',
+    items: [
+      { path: '/knowledge', label: '知识库 RAG', icon: 'Collection' },
+      { path: '/eval', label: 'RAG 评测台', icon: 'TrendCharts' },
+    ],
+  },
+  {
+    title: '平台治理',
+    items: [
+      { path: '/logs', label: '可观测审计', icon: 'DataAnalysis' },
+      { path: '/settings', label: 'API 模型与 MCP', icon: 'Setting' },
+    ],
+  },
 ]
 
 const userInitial = computed(() => {
@@ -89,10 +113,10 @@ onMounted(async () => {
     const h = await request.get('/health')
     healthStatus.value = h?.status || 'UP'
     const emb = h?.components?.embedding?.model || 'text-embedding-v4'
-    healthText.value = `${h?.status === 'UP' ? '服务正常' : '部分降级'} · ${emb}`
+    healthText.value = `${h?.status === 'UP' ? '在线' : '降级'} · ${emb}`
   } catch {
     healthStatus.value = 'WARN'
-    healthText.value = '状态检测失败'
+    healthText.value = '检测异常'
   }
 })
 
@@ -111,112 +135,138 @@ async function handleLogout() {
 }
 
 .sidebar {
-  width: 224px;
-  background: #0f172a;
-  color: #e2e8f0;
+  width: 212px;
+  background: #0b1120;
+  color: #cbd5e1;
   display: flex;
   flex-direction: column;
-  padding: 18px 14px;
+  padding: 14px 12px;
   flex-shrink: 0;
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  transition: width 0.2s ease;
+}
+.sidebar.collapsed {
+  width: 68px;
+  padding: 14px 10px;
 }
 
 .brand {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 6px 20px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  margin-bottom: 14px;
+  padding: 4px 4px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  margin-bottom: 12px;
 }
-
 .brand-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 11px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
   background: var(--primary-grad);
   display: flex;
   align-items: center;
   justify-content: center;
   color: #fff;
-  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.45);
+  flex-shrink: 0;
 }
+.brand-meta { flex: 1; min-width: 0; }
+.brand-name { font-size: 14px; font-weight: 700; color: #f8fafc; letter-spacing: -0.01em; }
+.brand-sub { font-size: 10.5px; color: #64748b; margin-top: 1px; }
 
-.brand-name {
-  font-size: 15px;
-  font-weight: 700;
-  color: #fff;
+.collapse-btn {
+  background: transparent;
+  border: none;
+  color: #64748b;
+  cursor: pointer;
+  padding: 5px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
+.collapse-btn:hover { background: rgba(255, 255, 255, 0.08); color: #e2e8f0; }
 
-.brand-sub {
-  font-size: 11px;
-  color: #94a3b8;
-  margin-top: 2px;
-}
-
-.nav-list {
+.nav-scroll {
   flex: 1;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 14px;
+}
+.nav-group { display: flex; flex-direction: column; gap: 2px; }
+.nav-group-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #475569;
+  padding: 0 10px 4px;
 }
 
 .nav-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 11px 12px;
-  border-radius: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
   color: #94a3b8;
   text-decoration: none;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 500;
-  transition: all 0.16s ease;
+  transition: all 0.14s ease;
 }
-
+.sidebar.collapsed .nav-item {
+  justify-content: center;
+  padding: 10px 0;
+}
 .nav-item:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.05);
+  color: #f1f5f9;
 }
-
 .nav-item.active {
-  background: var(--primary-grad);
-  color: #fff;
-  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.35);
+  background: rgba(99, 102, 241, 0.18);
+  color: #ffffff;
+  font-weight: 600;
+}
+.nav-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: #818cf8;
 }
 
 .sidebar-footer {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
-
 .dev-links {
   display: flex;
   justify-content: center;
   gap: 8px;
-  font-size: 11.5px;
-  color: #64748b;
+  font-size: 11px;
+  color: #475569;
 }
-.dev-links a {
-  color: #94a3b8;
-  text-decoration: none;
-}
-.dev-links a:hover {
-  color: #e2e8f0;
-  text-decoration: underline;
-}
+.dev-links a { color: #94a3b8; text-decoration: none; }
+.dev-links a:hover { color: #e2e8f0; }
 
 .health-pill {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
-  font-size: 11.5px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.05);
-  color: #cbd5e1;
+  font-size: 11px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #94a3b8;
 }
 .health-pill .dot {
   width: 7px;
@@ -225,61 +275,47 @@ async function handleLogout() {
   background: #22c55e;
   flex-shrink: 0;
 }
-.health-pill.warn .dot {
-  background: #f59e0b;
-}
+.health-pill.warn .dot { background: #f59e0b; }
+.health-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .user-card {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.06);
-}
-
-.user-avatar {
-  width: 32px;
-  height: 32px;
+  gap: 8px;
+  padding: 7px 8px;
   border-radius: 9px;
-  background: #334155;
-  color: #fff;
+  background: rgba(255, 255, 255, 0.04);
+}
+.sidebar.collapsed .user-card {
+  flex-direction: column;
+  padding: 6px 4px;
+}
+.user-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   display: flex;
   align-items: center;
   justify-content: center;
   font-weight: 700;
-  font-size: 13px;
+  font-size: 12.5px;
+  flex-shrink: 0;
 }
-
-.user-info {
-  flex: 1;
-  min-width: 0;
-}
-.user-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: #f8fafc;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.user-role {
-  font-size: 11px;
-  color: #94a3b8;
-}
-
+.user-info { flex: 1; min-width: 0; }
+.user-name { font-size: 12.5px; font-weight: 600; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-role { font-size: 10.5px; color: #64748b; }
 .logout-btn {
   background: transparent;
   border: none;
-  color: #94a3b8;
+  color: #64748b;
   cursor: pointer;
-  padding: 6px;
+  padding: 5px;
   border-radius: 6px;
 }
-.logout-btn:hover {
-  background: rgba(239, 68, 68, 0.16);
-  color: #f87171;
-}
+.logout-btn:hover { background: rgba(239, 68, 68, 0.14); color: #f87171; }
 
 .main-content {
   flex: 1;

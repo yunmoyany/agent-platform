@@ -93,28 +93,29 @@ public class BootstrapDataInitializer implements ApplicationRunner {
     }
 
     private AiModelProvider ensureDefaultProviders(Long adminId) {
-        AiModelProvider primary = upsertSystemProvider(adminId, "智谱 GLM", "ZHIPU",
-                "https://open.bigmodel.cn/api/paas/v4", "/chat/completions",
-                glmApiKey, "glm-4-flash", "[\"glm-4-flash\",\"glm-4-plus\",\"glm-4-air\"]");
-
+        AiModelProvider primary = null;
+        if (glmApiKey != null && !glmApiKey.isBlank()) {
+            primary = upsertSystemProvider(adminId, "智谱 GLM", "ZHIPU",
+                    "https://open.bigmodel.cn/api/paas/v4", "/chat/completions",
+                    glmApiKey, "glm-4-flash", "[\"glm-4-flash\",\"glm-4-plus\",\"glm-4-air\"]");
+        }
         if (deepseekApiKey != null && !deepseekApiKey.isBlank()) {
             AiModelProvider ds = upsertSystemProvider(adminId, "DeepSeek", "DEEPSEEK",
                     "https://api.deepseek.com", "/v1/chat/completions",
                     deepseekApiKey, "deepseek-chat", "[\"deepseek-chat\",\"deepseek-reasoner\"]");
-            if (glmApiKey == null || glmApiKey.isBlank()) primary = ds;
+            if (primary == null) primary = ds;
         }
         if (dashscopeChatApiKey != null && !dashscopeChatApiKey.isBlank()) {
             AiModelProvider qw = upsertSystemProvider(adminId, "通义千问 (DashScope)", "DASHSCOPE",
                     "https://dashscope.aliyuncs.com/compatible-mode/v1", "/chat/completions",
                     dashscopeChatApiKey, "qwen-plus", "[\"qwen-turbo\",\"qwen-plus\",\"qwen-max\"]");
-            if ((glmApiKey == null || glmApiKey.isBlank()) && (deepseekApiKey == null || deepseekApiKey.isBlank())) {
-                primary = qw;
-            }
+            if (primary == null) primary = qw;
         }
         if (openaiApiKey != null && !openaiApiKey.isBlank()) {
-            upsertSystemProvider(adminId, "OpenAI", "OPENAI",
+            AiModelProvider oa = upsertSystemProvider(adminId, "OpenAI", "OPENAI",
                     "https://api.openai.com", "/v1/chat/completions",
                     openaiApiKey, "gpt-4o-mini", "[\"gpt-4o-mini\",\"gpt-4o\"]");
+            if (primary == null) primary = oa;
         }
         return primary;
     }
@@ -195,7 +196,7 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         if (cnt != null && cnt > 0) return;
 
         Long providerId = provider == null ? null : provider.getId();
-        String defaultModel = provider == null ? "glm-4-flash" : provider.getDefaultModel();
+        String defaultModel = provider == null ? "" : provider.getDefaultModel();
         String kbJson = defaultKb == null ? "[]" : "[" + defaultKb.getId() + "]";
         String mcpJson = builtinMcp == null ? "[]" : "[" + builtinMcp.getId() + "]";
 

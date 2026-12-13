@@ -119,7 +119,7 @@ public class AgentService {
         a.setSystemPrompt(req.getSystemPrompt() == null || req.getSystemPrompt().isBlank()
                 ? "你是一个专业、可靠的 AI 智能体助手。" : req.getSystemPrompt().trim());
         a.setProviderId(req.getProviderId());
-        a.setModelName(req.getModelName() == null || req.getModelName().isBlank() ? "glm-4-flash" : req.getModelName().trim());
+        a.setModelName(req.getModelName() == null ? "" : req.getModelName().trim());
         a.setTemperature(req.getTemperature() == null ? 0.7 : Math.max(0.0, Math.min(2.0, req.getTemperature())));
         a.setMaxHistory(req.getMaxHistory() == null ? 20 : Math.max(2, Math.min(60, req.getMaxHistory())));
         a.setRagTopK(req.getRagTopK() == null ? 5 : Math.max(1, Math.min(15, req.getRagTopK())));

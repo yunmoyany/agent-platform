@@ -58,7 +58,7 @@ public class HealthController {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("status", (mysqlOk && qdrantOk) ? "UP" : "DEGRADED");
         data.put("app", "agent-platform");
-        data.put("version", "2.4.0");
+        data.put("version", "2.5.0");
         data.put("components", components);
         data.put("time", System.currentTimeMillis());
         return Result.ok(data);

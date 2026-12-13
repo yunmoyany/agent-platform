@@ -41,13 +41,13 @@
       <header class="chat-head">
         <div class="chat-title">
           <span class="dot" />
-          <span>{{ activeAgent?.name || '智能体对话' }}</span>
-          <el-tag size="small" effect="plain" round>{{ activeAgent?.modelName || 'glm-4-flash' }}</el-tag>
+          <span class="agent-name-txt">{{ activeAgent?.name || '智能体对话' }}</span>
+          <el-tag size="small" effect="plain" round>{{ currentModelDisplay }}</el-tag>
           <el-tag v-if="activeAgent?.kbIds?.length" size="small" type="success" effect="light" round>
-            已挂 {{ activeAgent.kbIds.length }} 个知识库
+            知识库 ×{{ activeAgent.kbIds.length }}
           </el-tag>
           <el-tag v-if="activeAgent?.mcpServerIds?.length" size="small" type="warning" effect="light" round>
-            已挂 {{ activeAgent.mcpServerIds.length }} 个 MCP
+            MCP ×{{ activeAgent.mcpServerIds.length }}
           </el-tag>
         </div>
         <div class="head-actions">
@@ -56,23 +56,26 @@
             v-model="overrideModelKey"
             clearable
             size="small"
-            placeholder="默认模型"
-            style="width: 190px"
+            placeholder="切换 API 模型"
+            style="width: 180px"
           >
             <el-option v-for="opt in modelOptions" :key="opt.key" :label="opt.label" :value="opt.key" />
           </el-select>
+          <el-button v-else size="small" type="primary" plain @click="router.push('/settings')">
+            + 添加 API 模型
+          </el-button>
           <el-button size="small" text :disabled="!messages.length" @click="exportChatMarkdown">
-            <el-icon><Download /></el-icon> 导出对话
+            <el-icon><Download /></el-icon> 导出
           </el-button>
           <el-button size="small" text type="primary" @click="router.push('/agents')">
-            <el-icon><Setting /></el-icon> 配置 Agent
+            <el-icon><Setting /></el-icon> Agent
           </el-button>
         </div>
       </header>
 
       <div v-if="missingChatKey" class="key-banner">
-        <span>当前尚未配置可用的对话大模型 API Key（向量检索已就绪）。</span>
-        <el-button size="small" type="primary" link @click="router.push('/settings')">前往「模型与 MCP」配置 Key →</el-button>
+        <span>尚未添加可用的对话大模型 API Key（千问 v4 向量检索与精排已就绪）。</span>
+        <el-button size="small" type="primary" link @click="router.push('/settings')">立即添加自定义 API 模型 →</el-button>
       </div>
 
       <div class="msg-list" ref="msgListRef">
@@ -237,16 +240,23 @@ const quickPrompts = [
 ]
 
 const activeAgent = computed(() => agents.value.find((a) => a.id === selectedAgentId.value) || agents.value[0])
-const missingChatKey = computed(() => providers.value.length > 0 && !providers.value.some((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA')))
+const missingChatKey = computed(() => !providers.value.some((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA')))
 const modelOptions = computed(() => {
   const opts = []
   for (const p of providers.value) {
     if (!p.enabled) continue
     for (const m of p.models || [p.defaultModel]) {
-      opts.push({ key: `${p.id}::${m}`, providerId: p.id, modelName: m, label: `${p.name} · ${m}` })
+      if (m) opts.push({ key: `${p.id}::${m}`, providerId: p.id, modelName: m, label: `${p.name} · ${m}` })
     }
   }
   return opts
+})
+const currentModelDisplay = computed(() => {
+  const override = modelOptions.value.find((o) => o.key === overrideModelKey.value)
+  if (override) return override.modelName
+  if (activeAgent.value?.modelName) return activeAgent.value.modelName
+  const ready = providers.value.find((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA'))
+  return ready?.defaultModel || '跟随默认 API 模型'
 })
 
 onMounted(async () => {
@@ -601,12 +611,12 @@ function scrollToBottom() {
 }
 
 .session-panel {
-  width: 260px;
+  width: 236px;
   background: #fff;
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 14px;
+  padding: 14px 12px;
   flex-shrink: 0;
 }
 
@@ -711,21 +721,27 @@ function scrollToBottom() {
 }
 
 .chat-head {
-  height: 54px;
-  padding: 0 22px;
-  background: rgba(255, 255, 255, 0.88);
+  min-height: 54px;
+  padding: 10px 20px;
+  background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 .chat-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 14.5px;
   font-weight: 700;
+}
+.agent-name-txt {
+  white-space: nowrap;
 }
 .chat-title .dot {
   width: 8px;
@@ -742,7 +758,13 @@ function scrollToBottom() {
 .msg-list {
   flex: 1;
   overflow-y: auto;
-  padding: 24px;
+  padding: 24px 28px;
+}
+.msg {
+  max-width: 840px;
+  margin: 0 auto 22px;
+  display: flex;
+  gap: 12px;
 }
 
 .welcome-box {
@@ -910,6 +932,8 @@ function scrollToBottom() {
   padding: 12px 24px 18px;
 }
 .input-card {
+  max-width: 840px;
+  margin: 0 auto;
   background: #fff;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);

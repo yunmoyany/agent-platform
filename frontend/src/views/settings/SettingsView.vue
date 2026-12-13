@@ -2,112 +2,206 @@
   <div class="settings-page">
     <div class="page-header">
       <div>
-        <h2>模型供应商与 MCP 扩展</h2>
-        <p>统一管理多模型 OpenAI 兼容端点（AES-256-GCM 加密存储）与外部 MCP 工具服务器</p>
+        <h2>API 模型与 MCP 扩展</h2>
+        <p>自由添加任意 OpenAI 兼容大模型 API（DeepSeek / 通义千问 / OpenAI / 硅基流动 / 中转站 / Ollama），密钥经 AES-256-GCM 加密存储</p>
       </div>
     </div>
 
     <el-tabs v-model="activeTab">
-      <!-- Tab 1: Model Providers -->
-      <el-tab-pane label="多模型供应商 (LLM)" name="providers">
-        <div class="tab-toolbar">
-          <div class="preset-bar">
-            <span class="preset-label">快捷预设：</span>
-            <el-button v-for="pr in presets" :key="pr.providerType" size="small" plain @click="openProviderFromPreset(pr)">
+      <!-- Tab 1: Flexible Custom API Model Providers -->
+      <el-tab-pane :label="`API 模型供应商 (${providers.length})`" name="providers">
+        <div class="preset-strip">
+          <div class="preset-left">
+            <span class="strip-label">快捷添加模板：</span>
+            <button
+              v-for="pr in presets"
+              :key="pr.providerType"
+              class="preset-chip"
+              @click="openProviderFromPreset(pr)"
+            >
               + {{ pr.name }}
-            </el-button>
+            </button>
           </div>
-          <el-button type="primary" @click="openProviderModal()">新增自定义供应商</el-button>
+          <el-button type="primary" @click="openProviderModal()">
+            <el-icon><Plus /></el-icon> 自定义 API 模型
+          </el-button>
         </div>
 
-        <el-table :data="providers" stripe class="card-table">
-          <el-table-column prop="name" label="名称" width="180" />
-          <el-table-column prop="providerType" label="类型" width="120">
-            <template #default="{ row }"><el-tag size="small">{{ row.providerType }}</el-tag></template>
-          </el-table-column>
-          <el-table-column prop="baseUrl" label="Base URL" min-width="240" show-overflow-tooltip />
-          <el-table-column prop="defaultModel" label="默认模型" width="160" />
-          <el-table-column label="API Key 状态" width="160">
-            <template #default="{ row }">
-              <el-tag v-if="row.hasApiKey" type="success" size="small">{{ row.apiKeyMasked }}</el-tag>
-              <el-tag v-else type="warning" size="small">未填写 Key</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="210" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="success" size="small" :loading="testingId === row.id" @click="testProvider(row)">
-                测试连通
+        <div v-if="providers.length" class="provider-grid">
+          <div v-for="p in providers" :key="p.id" class="provider-card">
+            <div class="p-head">
+              <div class="p-badge">{{ (p.providerType || 'API').slice(0, 3) }}</div>
+              <div class="p-meta">
+                <div class="p-name">
+                  <span>{{ p.name }}</span>
+                  <el-tag size="small" :type="p.hasApiKey || p.providerType === 'OLLAMA' ? 'success' : 'warning'" effect="light">
+                    {{ p.hasApiKey ? p.apiKeyMasked : p.providerType === 'OLLAMA' ? '免 Key 本地' : '待填写 Key' }}
+                  </el-tag>
+                </div>
+                <div class="p-url">{{ p.baseUrl }}{{ p.completionsPath }}</div>
+              </div>
+            </div>
+
+            <div class="p-models">
+              <div class="models-title">可用模型（共 {{ p.models?.length || 1 }} 个 · 默认高亮）</div>
+              <div class="model-chips">
+                <el-tag
+                  v-for="m in (p.models && p.models.length ? p.models : [p.defaultModel])"
+                  :key="m"
+                  size="small"
+                  :type="m === p.defaultModel ? 'primary' : 'info'"
+                  :effect="m === p.defaultModel ? 'dark' : 'plain'"
+                >
+                  {{ m }}
+                </el-tag>
+              </div>
+            </div>
+
+            <div class="p-actions">
+              <el-button size="small" type="success" plain :loading="testingId === p.id" @click="testProvider(p)">
+                <el-icon><Connection /></el-icon> 测试连通
               </el-button>
-              <el-button link type="primary" size="small" @click="openProviderModal(row)">编辑</el-button>
-              <el-button link type="danger" size="small" @click="deleteProvider(row)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+              <el-button size="small" plain @click="openProviderModal(p)">编辑 / 管理模型</el-button>
+              <el-button size="small" type="danger" plain @click="deleteProvider(p)">删除</el-button>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="empty-card">
+          <el-empty description="尚未添加任何对话大模型 API，点击上方模板或「自定义 API 模型」30 秒接入">
+            <el-button type="primary" @click="openProviderModal()">立即添加第一个 API 模型</el-button>
+          </el-empty>
+        </div>
       </el-tab-pane>
 
       <!-- Tab 2: MCP Servers -->
-      <el-tab-pane label="MCP 工具服务器" name="mcp">
-        <div class="tab-toolbar">
-          <span class="preset-label">支持标准 MCP SSE 与 Streamable HTTP 协议，点击「发现工具」后即可在 Agent 工坊挂载</span>
-          <el-button type="primary" @click="openMcpModal()">注册 MCP Server</el-button>
+      <el-tab-pane :label="`MCP 工具服务器 (${mcpServers.length})`" name="mcp">
+        <div class="preset-strip">
+          <span class="strip-label">支持标准 MCP SSE 与 Streamable HTTP 协议，点击「发现工具」后即可在 Agent 工坊挂载</span>
+          <el-button type="primary" @click="openMcpModal()">
+            <el-icon><Plus /></el-icon> 注册 MCP Server
+          </el-button>
         </div>
 
-        <el-table :data="mcpServers" stripe class="card-table">
-          <el-table-column prop="name" label="服务名" width="160" />
-          <el-table-column prop="transportType" label="协议" width="130">
-            <template #default="{ row }"><el-tag size="small" type="warning">{{ row.transportType }}</el-tag></template>
-          </el-table-column>
-          <el-table-column prop="endpointUrl" label="端点地址" min-width="240" show-overflow-tooltip />
-          <el-table-column label="已发现工具" width="120">
-            <template #default="{ row }">
-              <el-tag size="small" type="success">{{ row.tools?.length || 0 }} 个</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="同步状态" width="120">
-            <template #default="{ row }">
-              <el-tooltip v-if="row.lastSyncError" :content="row.lastSyncError" placement="top">
-                <el-tag type="danger" size="small">FAILED</el-tag>
-              </el-tooltip>
-              <el-tag v-else :type="row.lastSyncStatus === 'OK' ? 'success' : 'info'" size="small">
-                {{ row.lastSyncStatus || 'UNCHECKED' }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="210" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="success" size="small" :loading="syncingId === row.id" @click="syncMcp(row)">
-                发现工具
+        <div class="provider-grid">
+          <div v-for="m in mcpServers" :key="m.id" class="provider-card">
+            <div class="p-head">
+              <div class="p-badge mcp">MCP</div>
+              <div class="p-meta">
+                <div class="p-name">
+                  <span>{{ m.name }}</span>
+                  <el-tag size="small" type="warning" effect="plain">{{ m.transportType }}</el-tag>
+                  <el-tag size="small" :type="m.lastSyncStatus === 'OK' ? 'success' : m.lastSyncStatus === 'FAILED' ? 'danger' : 'info'" effect="light">
+                    {{ m.lastSyncStatus || 'UNCHECKED' }}
+                  </el-tag>
+                </div>
+                <div class="p-url">{{ m.endpointUrl }}</div>
+              </div>
+            </div>
+
+            <div class="p-models">
+              <div class="models-title">已发现工具（{{ m.tools?.length || 0 }} 个）</div>
+              <div v-if="m.tools?.length" class="model-chips">
+                <el-tooltip v-for="t in m.tools" :key="t.name" :content="t.description || t.name" placement="top">
+                  <el-tag size="small" type="success" effect="plain">{{ t.name }}</el-tag>
+                </el-tooltip>
+              </div>
+              <div v-else class="empty-tip">{{ m.lastSyncError || '点击下方「发现工具」同步该 MCP 服务提供的工具清单' }}</div>
+            </div>
+
+            <div class="p-actions">
+              <el-button size="small" type="primary" plain :loading="syncingId === m.id" @click="syncMcp(m)">
+                <el-icon><Refresh /></el-icon> 发现工具
               </el-button>
-              <el-button link type="primary" size="small" @click="openMcpModal(row)">编辑</el-button>
-              <el-button link type="danger" size="small" @click="deleteMcp(row)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+              <el-button size="small" plain @click="openMcpModal(m)">编辑</el-button>
+              <el-button size="small" type="danger" plain @click="deleteMcp(m)">删除</el-button>
+            </div>
+          </div>
+        </div>
       </el-tab-pane>
     </el-tabs>
 
-    <!-- Provider Modal -->
-    <el-dialog v-model="pDialog" :title="pEditId ? '编辑模型供应商' : '新增模型供应商'" width="540px">
-      <el-form :model="pForm" label-width="120px">
-        <el-form-item label="供应商名称" required><el-input v-model="pForm.name" /></el-form-item>
-        <el-form-item label="类型"><el-input v-model="pForm.providerType" placeholder="ZHIPU / DEEPSEEK / DASHSCOPE / OPENAI / OLLAMA" /></el-form-item>
-        <el-form-item label="Base URL" required><el-input v-model="pForm.baseUrl" placeholder="如 https://api.deepseek.com" /></el-form-item>
-        <el-form-item label="Completions 路径"><el-input v-model="pForm.completionsPath" placeholder="/v1/chat/completions 或 /chat/completions" /></el-form-item>
-        <el-form-item label="API Key">
-          <el-input v-model="pForm.apiKey" type="password" show-password :placeholder="pEditId ? '留空表示保持原有密钥不变' : 'sk-...'" />
+    <!-- Custom API Provider Modal -->
+    <el-dialog v-model="pDialog" :title="pEditId ? '编辑 API 模型供应商' : '添加自定义 API 模型'" width="600px">
+      <el-form :model="pForm" label-position="top">
+        <el-row :gutter="14">
+          <el-col :span="14">
+            <el-form-item label="供应商名称" required>
+              <el-input v-model="pForm.name" placeholder="例如：我的 DeepSeek / 公司中转站" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="10">
+            <el-form-item label="标识类型">
+              <el-input v-model="pForm.providerType" placeholder="DEEPSEEK / OPENAI / CUSTOM" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-row :gutter="14">
+          <el-col :span="16">
+            <el-form-item label="API Base URL" required>
+              <el-input v-model="pForm.baseUrl" placeholder="例如 https://api.deepseek.com 或 https://xxx.com/v1" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="8">
+            <el-form-item label="Completions 路径">
+              <el-input v-model="pForm.completionsPath" placeholder="/v1/chat/completions" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-form-item label="API Key（AES-256-GCM 加密保存）">
+          <el-input
+            v-model="pForm.apiKey"
+            type="password"
+            show-password
+            :placeholder="pEditId ? '留空表示保持原有密钥不变' : 'sk-...（本地 Ollama 可留空）'"
+          />
         </el-form-item>
-        <el-form-item label="默认模型" required><el-input v-model="pForm.defaultModel" placeholder="如 glm-4-flash / deepseek-chat" /></el-form-item>
+
+        <!-- Multi-Model Manager + Remote Auto-Fetch -->
+        <el-form-item label="模型列表（可手动添加任意模型 ID，或直接从远程 /models 拉取）" required>
+          <div class="model-editor">
+            <div class="model-add-row">
+              <el-input
+                v-model="newModelInput"
+                placeholder="输入任意模型名回车添加，如 deepseek-chat / gpt-4o / qwen-max"
+                @keydown.enter.prevent="addCustomModel"
+              />
+              <el-button @click="addCustomModel">添加</el-button>
+              <el-button type="primary" plain :loading="fetchingModels" @click="fetchRemoteModels">
+                自动拉取 /models
+              </el-button>
+            </div>
+            <div class="editable-chips">
+              <el-tag
+                v-for="m in pForm.models"
+                :key="m"
+                closable
+                :type="m === pForm.defaultModel ? 'primary' : 'info'"
+                :effect="m === pForm.defaultModel ? 'dark' : 'plain'"
+                class="click-chip"
+                @click="pForm.defaultModel = m"
+                @close="removeModel(m)"
+              >
+                {{ m }} {{ m === pForm.defaultModel ? '★' : '' }}
+              </el-tag>
+              <span v-if="!pForm.models.length" class="empty-tip">暂无模型，请在上方输入添加或点击自动拉取</span>
+            </div>
+            <div class="chip-hint">提示：点击任意模型标签可将其设为该供应商的默认模型（带 ★ 标记）</div>
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="pDialog = false">取消</el-button>
-        <el-button type="primary" @click="saveProvider">保存</el-button>
+        <el-button type="primary" @click="saveProvider">保存配置</el-button>
       </template>
     </el-dialog>
 
     <!-- MCP Modal -->
     <el-dialog v-model="mDialog" :title="mEditId ? '编辑 MCP Server' : '注册 MCP Server'" width="540px">
-      <el-form :model="mForm" label-width="110px">
-        <el-form-item label="名称" required><el-input v-model="mForm.name" placeholder="例如：GitHub / 高德地图 MCP" /></el-form-item>
+      <el-form :model="mForm" label-position="top">
+        <el-form-item label="服务名称" required><el-input v-model="mForm.name" placeholder="例如：高德地图 / GitHub MCP" /></el-form-item>
         <el-form-item label="描述"><el-input v-model="mForm.description" /></el-form-item>
         <el-form-item label="传输协议">
           <el-select v-model="mForm.transportType" style="width: 100%">
@@ -138,16 +232,19 @@ const presets = ref([])
 const mcpServers = ref([])
 const syncingId = ref(null)
 const testingId = ref(null)
+const fetchingModels = ref(false)
+const newModelInput = ref('')
 
 const pDialog = ref(false)
 const pEditId = ref(null)
 const pForm = reactive({
   name: '',
-  providerType: 'OPENAI_COMPATIBLE',
+  providerType: 'CUSTOM',
   baseUrl: '',
   completionsPath: '/v1/chat/completions',
   apiKey: '',
   defaultModel: '',
+  models: [],
   enabled: true,
 })
 
@@ -176,6 +273,8 @@ async function loadAll() {
 
 function openProviderFromPreset(pr) {
   pEditId.value = null
+  newModelInput.value = ''
+  const models = Array.isArray(pr.models) && pr.models.length ? [...pr.models] : [pr.defaultModel]
   Object.assign(pForm, {
     name: pr.name,
     providerType: pr.providerType,
@@ -183,46 +282,96 @@ function openProviderFromPreset(pr) {
     completionsPath: pr.completionsPath,
     apiKey: '',
     defaultModel: pr.defaultModel,
+    models,
     enabled: true,
   })
   pDialog.value = true
 }
 
 function openProviderModal(row) {
+  newModelInput.value = ''
   if (row) {
     pEditId.value = row.id
+    const list = row.models?.length ? [...row.models] : (row.defaultModel ? [row.defaultModel] : [])
     Object.assign(pForm, {
       name: row.name,
       providerType: row.providerType,
       baseUrl: row.baseUrl,
       completionsPath: row.completionsPath,
       apiKey: '',
-      defaultModel: row.defaultModel,
+      defaultModel: row.defaultModel || list[0] || '',
+      models: list,
       enabled: row.enabled,
     })
   } else {
     pEditId.value = null
     Object.assign(pForm, {
       name: '',
-      providerType: 'OPENAI_COMPATIBLE',
+      providerType: 'CUSTOM',
       baseUrl: '',
       completionsPath: '/v1/chat/completions',
       apiKey: '',
       defaultModel: '',
+      models: [],
       enabled: true,
     })
   }
   pDialog.value = true
 }
 
-async function saveProvider() {
-  if (!pForm.name.trim() || !pForm.baseUrl.trim() || !pForm.defaultModel.trim()) {
-    ElMessage.warning('请填写名称、Base URL 和默认模型')
+function addCustomModel() {
+  const val = newModelInput.value.trim()
+  if (!val) return
+  if (!pForm.models.includes(val)) {
+    pForm.models.push(val)
+  }
+  if (!pForm.defaultModel) {
+    pForm.defaultModel = val
+  }
+  newModelInput.value = ''
+}
+
+function removeModel(m) {
+  pForm.models = pForm.models.filter((x) => x !== m)
+  if (pForm.defaultModel === m) {
+    pForm.defaultModel = pForm.models[0] || ''
+  }
+}
+
+async function fetchRemoteModels() {
+  if (!pForm.baseUrl.trim()) {
+    ElMessage.warning('请先填写 Base URL')
     return
   }
+  fetchingModels.value = true
+  try {
+    const ids = await request.post('/providers/fetch-models', {
+      baseUrl: pForm.baseUrl.trim(),
+      apiKey: pForm.apiKey.trim(),
+    })
+    if (!ids?.length) {
+      ElMessage.warning('远程 /models 返回为空，请手动添加模型名')
+      return
+    }
+    const merged = Array.from(new Set([...pForm.models, ...ids.slice(0, 15)]))
+    pForm.models = merged
+    if (!pForm.defaultModel) pForm.defaultModel = merged[0]
+    ElMessage.success(`拉取成功！已加入 ${Math.min(ids.length, 15)} 个模型（共发现 ${ids.length} 个）`)
+  } finally {
+    fetchingModels.value = false
+  }
+}
+
+async function saveProvider() {
+  if (newModelInput.value.trim()) addCustomModel()
+  if (!pForm.name.trim() || !pForm.baseUrl.trim() || !pForm.models.length) {
+    ElMessage.warning('请填写名称、Base URL，并至少添加一个模型 ID')
+    return
+  }
+  if (!pForm.defaultModel) pForm.defaultModel = pForm.models[0]
   if (pEditId.value) await request.put(`/providers/${pEditId.value}`, pForm)
   else await request.post('/providers', pForm)
-  ElMessage.success('模型配置已保存')
+  ElMessage.success('API 模型配置已保存')
   pDialog.value = false
   await loadAll()
 }
@@ -256,13 +405,7 @@ function openMcpModal(row) {
     })
   } else {
     mEditId.value = null
-    Object.assign(mForm, {
-      name: '',
-      description: '',
-      transportType: 'SSE',
-      endpointUrl: '',
-      enabled: true,
-    })
+    Object.assign(mForm, { name: '', description: '', transportType: 'SSE', endpointUrl: '', enabled: true })
   }
   mDialog.value = true
 }
@@ -301,26 +444,119 @@ async function deleteMcp(row) {
 <style scoped>
 .settings-page {
   height: 100%;
-  padding: 22px 26px;
+  padding: 24px 28px;
   overflow-y: auto;
 }
-.page-header { margin-bottom: 16px; }
-.page-header h2 { font-size: 20px; font-weight: 700; }
+.page-header { margin-bottom: 18px; }
+.page-header h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
 .page-header p { font-size: 13px; color: var(--text-sub); margin-top: 4px; }
 
-.tab-toolbar {
+.preset-strip {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 14px;
   gap: 12px;
   flex-wrap: wrap;
-}
-.preset-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.preset-label { font-size: 13px; color: var(--text-sub); }
-.card-table {
-  border-radius: var(--radius-lg);
-  overflow: hidden;
+  margin-bottom: 18px;
+  padding: 12px 16px;
+  background: #fff;
   border: 1px solid var(--border);
+  border-radius: var(--radius-md);
 }
+.preset-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.strip-label { font-size: 12.5px; color: var(--text-sub); font-weight: 500; }
+.preset-chip {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.preset-chip:hover {
+  background: var(--primary-light);
+  border-color: #c7d2fe;
+  color: var(--primary);
+}
+
+.provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 16px;
+}
+.provider-card {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.provider-card:hover {
+  border-color: #cbd5e1;
+  box-shadow: var(--shadow-float);
+}
+.p-head { display: flex; gap: 12px; align-items: flex-start; }
+.p-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--primary-light);
+  color: var(--primary);
+  font-weight: 800;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.p-badge.mcp { background: #fef3c7; color: #b45309; }
+.p-meta { flex: 1; min-width: 0; }
+.p-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 15px; font-weight: 700; }
+.p-url { font-size: 12px; color: var(--text-sub); margin-top: 3px; word-break: break-all; font-family: monospace; }
+
+.p-models {
+  background: #f8fafc;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.models-title { font-size: 11.5px; font-weight: 600; color: var(--text-sub); margin-bottom: 8px; }
+.model-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.empty-tip { font-size: 12px; color: var(--text-muted); }
+
+.p-actions {
+  margin-top: auto;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.empty-card {
+  background: #fff;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  padding: 36px;
+}
+
+.model-editor { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+.model-add-row { display: flex; gap: 8px; }
+.editable-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  min-height: 44px;
+  align-items: center;
+}
+.click-chip { cursor: pointer; }
+.chip-hint { font-size: 11.5px; color: var(--text-sub); }
 </style>

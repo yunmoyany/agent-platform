@@ -136,11 +136,6 @@ public class ModelProviderService {
 
     public List<Map<String, Object>> presets() {
         return List.of(
-                Map.of("name", "智谱 GLM", "providerType", "ZHIPU",
-                        "baseUrl", "https://open.bigmodel.cn/api/paas/v4",
-                        "completionsPath", "/chat/completions",
-                        "defaultModel", "glm-4-flash",
-                        "models", List.of("glm-4-flash", "glm-4-plus", "glm-4-air")),
                 Map.of("name", "DeepSeek", "providerType", "DEEPSEEK",
                         "baseUrl", "https://api.deepseek.com",
                         "completionsPath", "/v1/chat/completions",
@@ -150,18 +145,78 @@ public class ModelProviderService {
                         "baseUrl", "https://dashscope.aliyuncs.com/compatible-mode/v1",
                         "completionsPath", "/chat/completions",
                         "defaultModel", "qwen-plus",
-                        "models", List.of("qwen-turbo", "qwen-plus", "qwen-max")),
+                        "models", List.of("qwen-plus", "qwen-max", "qwen-turbo", "qwen3-32b")),
                 Map.of("name", "OpenAI", "providerType", "OPENAI",
                         "baseUrl", "https://api.openai.com",
                         "completionsPath", "/v1/chat/completions",
                         "defaultModel", "gpt-4o-mini",
-                        "models", List.of("gpt-4o-mini", "gpt-4o")),
+                        "models", List.of("gpt-4o-mini", "gpt-4o", "o3-mini")),
+                Map.of("name", "SiliconFlow (硅基流动)", "providerType", "SILICONFLOW",
+                        "baseUrl", "https://api.siliconflow.cn/v1",
+                        "completionsPath", "/chat/completions",
+                        "defaultModel", "deepseek-ai/DeepSeek-V3",
+                        "models", List.of("deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-72B-Instruct")),
+                Map.of("name", "智谱 GLM", "providerType", "ZHIPU",
+                        "baseUrl", "https://open.bigmodel.cn/api/paas/v4",
+                        "completionsPath", "/chat/completions",
+                        "defaultModel", "glm-4-flash",
+                        "models", List.of("glm-4-flash", "glm-4-plus", "glm-4-air")),
                 Map.of("name", "本地 Ollama", "providerType", "OLLAMA",
                         "baseUrl", "http://host.docker.internal:11434",
                         "completionsPath", "/v1/chat/completions",
                         "defaultModel", "qwen2.5:7b",
-                        "models", List.of("qwen2.5:7b", "deepseek-r1:7b", "llama3.1:8b"))
+                        "models", List.of("qwen2.5:7b", "deepseek-r1:7b", "llama3.1:8b")),
+                Map.of("name", "自定义 OpenAI 兼容 / OneAPI 中转", "providerType", "CUSTOM",
+                        "baseUrl", "https://your-api-host/v1",
+                        "completionsPath", "/chat/completions",
+                        "defaultModel", "gpt-4o-mini",
+                        "models", List.of("gpt-4o-mini"))
         );
+    }
+
+    /**
+     * Auto-discovers available model IDs from any OpenAI-compatible `/models` endpoint.
+     */
+    public List<String> fetchRemoteModels(String baseUrl, String apiKey) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "请先填写 Base URL");
+        }
+        String cleanBase = baseUrl.trim().replaceAll("/+$", "");
+        List<String> candidateUrls = cleanBase.endsWith("/v1") || cleanBase.endsWith("/v4")
+                ? List.of(cleanBase + "/models")
+                : List.of(cleanBase + "/v1/models", cleanBase + "/models");
+
+        SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
+        f.setConnectTimeout(6_000);
+        f.setReadTimeout(12_000);
+        RestClient client = RestClient.builder().requestFactory(f).build();
+
+        Exception lastErr = null;
+        for (String url : candidateUrls) {
+            try {
+                var req = client.get().uri(url);
+                if (apiKey != null && !apiKey.isBlank()) {
+                    req.header("Authorization", "Bearer " + apiKey.trim());
+                }
+                String body = req.retrieve().body(String.class);
+                var root = objectMapper.readTree(body);
+                var data = root.path("data");
+                if (data.isArray()) {
+                    List<String> ids = new java.util.ArrayList<>();
+                    for (var n : data) {
+                        String id = n.path("id").asText("");
+                        if (!id.isBlank()) ids.add(id);
+                    }
+                    ids.sort(String::compareToIgnoreCase);
+                    return ids.stream().limit(100).toList();
+                }
+            } catch (Exception e) {
+                lastErr = e;
+            }
+        }
+        throw new BusinessException(ErrorCode.MODEL_ERROR,
+                "未能从 /models 自动拉取模型列表（部分供应商不支持该接口，可手动输入模型名）: "
+                        + (lastErr == null ? "无响应" : lastErr.getMessage()));
     }
 
     private AiModelProvider requireAccessible(Long userId, Long id, boolean write) {

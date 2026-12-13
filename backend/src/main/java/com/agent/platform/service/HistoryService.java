@@ -50,7 +50,7 @@ public class HistoryService {
         session.setUserId(userId);
         session.setAgentId(agentId);
         session.setTitle("新对话");
-        session.setModelName((modelName == null || modelName.isBlank()) ? "glm-4-flash" : modelName);
+        session.setModelName((modelName == null || modelName.isBlank()) ? "auto" : modelName);
         session.setMessageCount(0);
         sessionMapper.insert(session);
         return session;
