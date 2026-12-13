@@ -327,7 +327,7 @@ async function handleSearch() {
 }
 .kb-sidebar {
   width: 228px;
-  background: #0d0e11;
+  background: var(--bg-surface);
   border-right: 1px solid var(--border);
   padding: 14px 10px;
   display: flex;
@@ -459,7 +459,7 @@ async function handleSearch() {
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 11px 13px;
-  background: #101114;
+  background: #ffffff;
 }
 .hit-top {
   display: flex;
@@ -468,9 +468,9 @@ async function handleSearch() {
   margin-bottom: 6px;
 }
 .rank {
-  background: var(--primary-light);
-  border: 1px solid var(--primary-border);
-  color: #a5b0ff;
+  background: var(--primary);
+  border: 1px solid var(--primary);
+  color: #ffffff;
   border-radius: 5px;
   padding: 1px 7px;
   font-size: 11px;
@@ -486,7 +486,7 @@ async function handleSearch() {
 .hit-body {
   font-size: 13px;
   line-height: 1.65;
-  color: #d0d3d8;
+  color: var(--text-main);
   white-space: pre-wrap;
 }
 
@@ -513,6 +513,6 @@ async function handleSearch() {
   white-space: pre-wrap;
   font-size: 12.5px;
   line-height: 1.65;
-  color: #d0d3d8;
+  color: var(--text-main);
 }
 </style>

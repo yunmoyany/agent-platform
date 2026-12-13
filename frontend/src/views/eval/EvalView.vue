@@ -366,7 +366,7 @@ async function runEval() {
 }
 .eval-sidebar {
   width: 236px;
-  background: #0d0e11;
+  background: var(--bg-surface);
   border-right: 1px solid var(--border);
   padding: 14px 10px;
   display: flex;
@@ -505,18 +505,21 @@ async function runEval() {
 }
 .metric-card.highlight {
   border-color: var(--primary-border);
-  background: linear-gradient(180deg, rgba(94, 106, 210, 0.1) 0%, var(--bg-surface) 100%);
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 .m-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 12px;
 }
 .m-title {
   font-weight: 600;
   font-size: 13px;
   color: var(--text-main);
+  white-space: nowrap;
 }
 .m-row {
   display: grid;
@@ -535,12 +538,12 @@ async function runEval() {
   color: var(--text-main);
 }
 .m-num.primary {
-  color: #8c96ea;
+  color: var(--text-main);
 }
 .m-num small {
   font-size: 11px;
   font-weight: 500;
-  color: var(--text-muted);
+  color: var(--text-sub);
 }
 
 .card {

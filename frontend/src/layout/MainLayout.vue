@@ -7,7 +7,7 @@
         <button class="ws-brand" @click="router.push('/chat')" title="Agent Platform">
           <span class="ws-logo" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-              <rect width="16" height="16" rx="4" fill="#5E6AD2" />
+              <rect width="16" height="16" rx="4" fill="#18181B" />
               <path d="M4.2 10.8L10.8 4.2M4.2 7.5L7.5 4.2M7.5 11.8L11.8 7.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round" />
             </svg>
           </span>
@@ -399,13 +399,14 @@ onUnmounted(() => {
   color: var(--text-main);
 }
 .compose-btn {
-  background: #16171b;
-  border-color: var(--border);
+  background: #ffffff;
+  border-color: var(--border-strong);
   color: var(--text-main);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 .compose-btn:hover {
-  background: #1e2026;
-  border-color: var(--border-strong);
+  background: #f8f9fb;
+  border-color: rgba(0, 0, 0, 0.22);
 }
 
 /* Primary Nav */
@@ -449,7 +450,7 @@ onUnmounted(() => {
 }
 .nav-row.active .nav-ico {
   opacity: 1;
-  color: #8c96ea;
+  color: var(--text-main);
 }
 
 /* Integrated Recent Conversations */
@@ -564,7 +565,7 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .op-ico:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.06);
   color: var(--text-main);
 }
 .op-ico.danger:hover {
@@ -605,7 +606,7 @@ onUnmounted(() => {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: #22242c;
+  background: #ffffff;
   border: 1px solid var(--border-strong);
   color: var(--text-main);
   font-size: 11px;
@@ -658,6 +659,7 @@ onUnmounted(() => {
   background: var(--bg-canvas);
   border: 1px solid var(--border);
   border-radius: 10px;
+  box-shadow: var(--shadow-canvas);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -667,8 +669,8 @@ onUnmounted(() => {
 .cmd-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.58);
-  backdrop-filter: blur(4px);
+  background: rgba(15, 17, 21, 0.28);
+  backdrop-filter: blur(3px);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -679,7 +681,7 @@ onUnmounted(() => {
 .cmd-dialog {
   width: 540px;
   max-width: calc(100vw - 32px);
-  background: #16171b;
+  background: #ffffff;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   box-shadow: var(--shadow-modal);

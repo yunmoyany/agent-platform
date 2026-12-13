@@ -490,9 +490,9 @@ async function deleteMcp(row) {
   margin-right: 4px;
 }
 .preset-chip {
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid var(--border);
-  color: #d0d3d8;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  color: var(--text-main);
   padding: 4px 10px;
   border-radius: 6px;
   font-size: 12px;
@@ -501,9 +501,9 @@ async function deleteMcp(row) {
   transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .preset-chip:hover {
-  background: var(--primary-light);
-  border-color: var(--primary-border);
-  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
 }
 
 .provider-grid {
@@ -523,7 +523,8 @@ async function deleteMcp(row) {
 }
 .provider-card:hover {
   border-color: var(--border-strong);
-  background: #18191d;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 .p-head {
   display: flex;
@@ -535,8 +536,8 @@ async function deleteMcp(row) {
   height: 34px;
   border-radius: 7px;
   background: var(--primary-light);
-  border: 1px solid var(--primary-border);
-  color: #a5b0ff;
+  border: 1px solid var(--border);
+  color: var(--text-main);
   font-weight: 700;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, monospace;
@@ -572,8 +573,8 @@ async function deleteMcp(row) {
 }
 
 .p-models {
-  background: #101114;
-  border: 1px solid var(--border-subtle);
+  background: #ffffff;
+  border: 1px solid var(--border);
   border-radius: 7px;
   padding: 9px 11px;
 }
@@ -624,7 +625,7 @@ async function deleteMcp(row) {
   gap: 6px;
   padding: 9px 10px;
   border-radius: 7px;
-  background: #101114;
+  background: var(--bg-surface);
   border: 1px solid var(--border);
   min-height: 42px;
   align-items: center;

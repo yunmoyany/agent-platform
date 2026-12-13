@@ -258,7 +258,7 @@ function openDetail(row) {
   color: var(--green);
 }
 .kpi-val.primary {
-  color: #8c96ea;
+  color: var(--text-main);
 }
 .kpi-val small {
   font-size: 12px;
@@ -307,9 +307,9 @@ function openDetail(row) {
   color: var(--text-sub);
 }
 .json-pre {
-  background: #0b0c0e;
+  background: var(--bg-surface);
   border: 1px solid var(--border);
-  color: #d0d3d8;
+  color: var(--text-main);
   padding: 12px;
   border-radius: 7px;
   white-space: pre-wrap;

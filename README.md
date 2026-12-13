@@ -1,4 +1,4 @@
-# Agent Platform v2.6 · 全栈可观测 AI 智能体平台
+# Agent Platform v2.7 · 全栈可观测 AI 智能体平台
 
 [![CI](https://github.com/yunmoyany/agent-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/agent-platform/actions/workflows/ci.yml)
 
@@ -42,8 +42,8 @@ flowchart TB
 | Stage-1 Hybrid RRF (v2.2 原始 → v2.3 停用词调优) | 100.0% | 0.9167 → 0.9306 | 79 ms |
 | **Two-Stage Hybrid RRF + `gte-rerank-v2` 精排 (v2.4)** | **100.0%** | **0.9792 (+0.0625)** | **168 ms** |
 
-4. **Linear 风格暗黑工作台、自由多模型接入与全栈可观测 (v2.6)**
-   - **Linear 风格彻底重构前端 UI**：采用纯正 Linear.app 极简暗黑设计系统（`#08090a` 曜石黑外框 + 悬浮圆角内嵌画布 `#101113` + `1px` 极细边框 + `#5E6AD2` 克制紫蓝主色），**彻底消除双侧边栏割裂感**——将导航与「最近对话」融合为统一单侧边栏，并内置全局 **`Ctrl+K` / `⌘K` 命令面板**。
+4. **Linear Light 浅白极简工作台、自由多模型接入与全栈可观测 (v2.7)**
+   - **Linear Light 浅白极简设计系统**：采用柔和浅灰外框（`#F4F5F7`）+ 纯白悬浮圆角内嵌画布（`#FFFFFF`）+ `1px` 极细边框 + 克制极简石墨黑主色（`#18181B`），**彻底消除暗黑压抑感、廉价亮紫/默认蓝及双侧边栏割裂感**——将导航与「最近对话」融合为统一单侧边栏，并内置全局 **`Ctrl+K` / `⌘K` 命令面板**。
    - **完全自由的自定义 API 模型管理**：彻底移除固定模型绑定，支持接入**任意 OpenAI 兼容协议接口**（DeepSeek / 阿里云百炼 / OpenAI / 硅基流动 / 智谱 / 本地 Ollama / OneAPI / NewAPI 等），支持**一键拉取远端 `/models` 模型列表**、多模型标签自由增删与设为默认、单模型连通性检测，Agent 与聊天框动态联动所配模型。
    - **OpenAPI 3 & Prometheus**：内置 Swagger UI（`/swagger-ui/index.html`，支持 Bearer JWT 调试）与 Actuator Prometheus 指标端点（`/actuator/prometheus`，暴露 `agent_rag_search_duration_seconds`、`agent_tool_calls_total` 自定义指标）。
    - **多租户与完整工作流**：Spring Security + JWT（新用户自动建库、内置 Agent 严格按 `user_id` 隔离）、会话重命名、对话 Markdown 导出、一键重新生成、聊天内模型热切换、失败文档一键重试、HITL 审批审计视图与 `message_id` 回填。

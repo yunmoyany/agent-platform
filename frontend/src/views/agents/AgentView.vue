@@ -322,7 +322,8 @@ async function remove(agent) {
 }
 .agent-card:hover {
   border-color: var(--border-strong);
-  background: #18191d;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 .card-top {
   display: flex;
@@ -334,8 +335,8 @@ async function remove(agent) {
   height: 34px;
   border-radius: 7px;
   background: var(--primary-light);
-  border: 1px solid var(--primary-border);
-  color: #a5b0ff;
+  border: 1px solid var(--border);
+  color: var(--text-main);
   display: flex;
   align-items: center;
   justify-content: center;

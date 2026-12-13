@@ -71,8 +71,8 @@
       <div v-if="!messages.length" class="welcome-wrap">
         <div class="welcome-mark">
           <svg width="24" height="24" viewBox="0 0 16 16" fill="none">
-            <rect width="16" height="16" rx="4" fill="#5E6AD2" fill-opacity="0.18" />
-            <path d="M4.2 10.8L10.8 4.2M4.2 7.5L7.5 4.2M7.5 11.8L11.8 7.5" stroke="#8C96EA" stroke-width="1.4" stroke-linecap="round" />
+            <rect width="16" height="16" rx="4" fill="#18181B" />
+            <path d="M4.2 10.8L10.8 4.2M4.2 7.5L7.5 4.2M7.5 11.8L11.8 7.5" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" />
           </svg>
         </div>
         <h1 class="welcome-title">{{ activeAgent?.name || 'Agent Platform' }}</h1>
@@ -97,7 +97,7 @@
           <div class="msg-avatar" :class="m.role">
             <el-icon v-if="m.role === 'user'" :size="13"><User /></el-icon>
             <svg v-else width="13" height="13" viewBox="0 0 16 16" fill="none">
-              <path d="M3.5 11.5L11.5 3.5M3.5 7.5L7.5 3.5M7.5 12.5L12.5 7.5" stroke="#8C96EA" stroke-width="1.6" stroke-linecap="round" />
+              <path d="M3.5 11.5L11.5 3.5M3.5 7.5L7.5 3.5M7.5 12.5L12.5 7.5" stroke="#18181B" stroke-width="1.6" stroke-linecap="round" />
             </svg>
           </div>
 
@@ -650,7 +650,7 @@ function scrollToBottom() {
 .model-badge {
   font-size: 12px;
   color: var(--text-sub);
-  background: rgba(255, 255, 255, 0.045);
+  background: var(--bg-surface);
   border: 1px solid var(--border);
   padding: 2px 8px;
   border-radius: 5px;
@@ -706,26 +706,27 @@ function scrollToBottom() {
   cursor: not-allowed;
 }
 .ghost-pill.accent {
-  background: var(--primary-light);
-  border-color: var(--primary-border);
-  color: #a5b0ff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
 }
 .ghost-pill.accent:hover {
-  background: rgba(94, 106, 210, 0.25);
-  color: #fff;
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: #ffffff;
 }
 
 /* Subtle Hairline Notice Bar */
 .notice-strip {
   padding: 7px 18px;
-  background: rgba(251, 191, 36, 0.05);
-  border-bottom: 1px solid rgba(251, 191, 36, 0.15);
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   font-size: 12px;
-  color: #d6b66f;
+  color: #92400e;
   flex-shrink: 0;
 }
 .notice-text {
@@ -737,18 +738,17 @@ function scrollToBottom() {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--amber);
+  background: #d97706;
 }
 .notice-link {
   border: none;
   background: transparent;
-  color: #a5b0ff;
+  color: var(--text-main);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
 }
 .notice-link:hover {
-  color: #fff;
   text-decoration: underline;
 }
 
@@ -818,8 +818,8 @@ function scrollToBottom() {
 }
 .prompt-kicker {
   font-size: 11px;
-  font-weight: 500;
-  color: #8c96ea;
+  font-weight: 600;
+  color: var(--text-sub);
   letter-spacing: 0.01em;
 }
 .prompt-arrow {
@@ -829,7 +829,7 @@ function scrollToBottom() {
 .prompt-text {
   font-size: 12.5px;
   line-height: 1.5;
-  color: #d0d3d8;
+  color: var(--text-main);
 }
 
 /* Conversation Column */
@@ -861,9 +861,9 @@ function scrollToBottom() {
   margin-top: 2px;
 }
 .msg-avatar.user {
-  background: var(--primary-light);
-  border-color: var(--primary-border);
-  color: #a5b0ff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
 }
 
 .msg-content-col {
@@ -880,7 +880,7 @@ function scrollToBottom() {
 }
 .msg-bubble.assistant {
   padding: 2px 0;
-  color: #e2e4e9;
+  color: var(--text-main);
 }
 .msg-bubble.typing {
   color: var(--text-muted);
@@ -926,7 +926,7 @@ function scrollToBottom() {
   font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--bg-elevated);
   color: var(--text-sub);
 }
 .tc-cost {
@@ -941,7 +941,7 @@ function scrollToBottom() {
 .tool-detail {
   padding: 8px 11px;
   border-top: 1px solid var(--border-subtle);
-  background: #0d0e10;
+  background: #ffffff;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -963,7 +963,7 @@ function scrollToBottom() {
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, monospace;
   font-size: 11.5px;
-  color: #c8ccd4;
+  color: var(--text-main);
   white-space: pre-wrap;
   word-break: break-all;
 }
@@ -1019,11 +1019,11 @@ function scrollToBottom() {
   margin: 0 0 10px;
   padding: 8px 10px;
   border-radius: 6px;
-  background: #0d0e10;
+  background: #ffffff;
   border: 1px solid var(--border);
   font-family: ui-monospace, SFMono-Regular, monospace;
   font-size: 11.5px;
-  color: #d0d3d8;
+  color: var(--text-main);
   white-space: pre-wrap;
   word-break: break-all;
 }
@@ -1053,35 +1053,35 @@ function scrollToBottom() {
   margin: 8px 0;
   padding: 8px 12px;
   border-left: 2px solid var(--primary);
-  background: rgba(94, 106, 210, 0.08);
+  background: var(--bg-surface);
   border-radius: 0 6px 6px 0;
-  color: #d0d3d8;
+  color: var(--text-sub);
 }
 .md-body :deep(code:not(.hljs code)) {
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   padding: 1px 5px;
   border-radius: 4px;
   font-family: ui-monospace, SFMono-Regular, monospace;
   font-size: 12px;
-  color: #a5b4fc;
+  color: var(--text-main);
 }
 .md-body :deep(.code-block-wrap) {
   margin: 10px 0;
   border-radius: 8px;
   overflow: hidden;
   border: 1px solid var(--border);
-  background: #0b0c0e;
+  background: #f8f9fb;
 }
 .md-body :deep(.code-block-head) {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 6px 12px;
-  background: #141519;
+  background: #f1f2f5;
   border-bottom: 1px solid var(--border-subtle);
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-sub);
 }
 .md-body :deep(.code-copy-btn) {
   border: 1px solid var(--border);
@@ -1120,15 +1120,15 @@ function scrollToBottom() {
 .cite-chip {
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  color: #a5b0ff;
+  color: var(--text-main);
   border-radius: 5px;
   padding: 2px 8px;
   font-size: 11.5px;
   cursor: pointer;
 }
 .cite-chip:hover {
-  border-color: var(--primary-border);
-  background: var(--primary-light);
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
 }
 
 .msg-meta {
@@ -1161,15 +1161,16 @@ function scrollToBottom() {
 .composer-box {
   max-width: 760px;
   margin: 0 auto;
-  background: var(--bg-surface);
+  background: #ffffff;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   padding: 10px 12px 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03);
   transition: border-color 0.14s, box-shadow 0.14s;
 }
 .composer-box:focus-within {
   border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(94, 106, 210, 0.14);
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.07);
 }
 .composer-input {
   width: 100%;
@@ -1204,7 +1205,7 @@ function scrollToBottom() {
   padding: 1px 4px;
   border-radius: 4px;
   border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--bg-surface);
   color: var(--text-sub);
 }
 
@@ -1221,7 +1222,6 @@ function scrollToBottom() {
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
   transition: background 0.12s, opacity 0.12s;
 }
 .send-btn:hover:not(:disabled) {
@@ -1261,7 +1261,7 @@ function scrollToBottom() {
   white-space: pre-wrap;
   line-height: 1.7;
   font-size: 13px;
-  color: #d0d3d8;
+  color: var(--text-main);
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 8px;

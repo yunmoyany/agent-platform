@@ -6,7 +6,7 @@
       <div class="brand-head">
         <div class="brand-mark" aria-hidden="true">
           <svg width="22" height="22" viewBox="0 0 16 16" fill="none">
-            <rect width="16" height="16" rx="4" fill="#5E6AD2" />
+            <rect width="16" height="16" rx="4" fill="#18181B" />
             <path d="M4.2 10.8L10.8 4.2M4.2 7.5L7.5 4.2M7.5 11.8L11.8 7.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round" />
           </svg>
         </div>
@@ -42,7 +42,7 @@
     </div>
 
     <div class="auth-foot">
-      <span>v2.6 · OpenAI Compatible · Two-Stage RAG · HITL</span>
+      <span>v2.7 · OpenAI Compatible · Two-Stage RAG · HITL</span>
     </div>
   </div>
 </template>
@@ -107,7 +107,7 @@ function fillDemo() {
   transform: translateX(-50%);
   width: 680px;
   height: 360px;
-  background: radial-gradient(ellipse at center, rgba(94, 106, 210, 0.18), transparent 70%);
+  background: radial-gradient(ellipse at center, rgba(24, 24, 27, 0.05), transparent 70%);
   pointer-events: none;
 }
 
@@ -119,7 +119,7 @@ function fillDemo() {
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   padding: 28px 26px 24px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.06);
 }
 
 .brand-head {
@@ -147,7 +147,7 @@ function fillDemo() {
   grid-template-columns: 1fr 1fr;
   gap: 4px;
   padding: 3px;
-  background: #0b0c0e;
+  background: var(--bg-app);
   border: 1px solid var(--border);
   border-radius: 7px;
   margin-bottom: 18px;
@@ -164,8 +164,9 @@ function fillDemo() {
   transition: background 0.12s, color 0.12s;
 }
 .seg-btn.active {
-  background: var(--bg-elevated);
+  background: #ffffff;
   color: var(--text-main);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
 .submit-btn {
@@ -188,20 +189,20 @@ function fillDemo() {
 .demo-row code {
   font-family: ui-monospace, SFMono-Regular, monospace;
   color: var(--text-main);
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--bg-elevated);
   padding: 1px 6px;
   border-radius: 4px;
 }
 .demo-link {
   border: none;
   background: transparent;
-  color: #8c96ea;
+  color: var(--text-main);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
 }
 .demo-link:hover {
-  color: #fff;
+  text-decoration: underline;
 }
 
 .auth-foot {
