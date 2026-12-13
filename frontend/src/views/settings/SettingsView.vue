@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h2>API 模型与 MCP 扩展</h2>
-        <p>自由添加任意 OpenAI 兼容大模型 API（DeepSeek / 通义千问 / OpenAI / 硅基流动 / 中转站 / Ollama），密钥经 AES-256-GCM 加密存储</p>
+        <p>选择常见大模型厂商或自由接入任意 OpenAI 兼容接口 / 中转站，密钥经 AES-256-GCM 加密存储</p>
       </div>
     </div>
 
@@ -12,25 +12,29 @@
       <el-tab-pane :label="`API 模型供应商 (${providers.length})`" name="providers">
         <div class="preset-strip">
           <div class="preset-left">
-            <span class="strip-label">快捷添加模板：</span>
+            <span class="strip-label">常用厂商：</span>
             <button
-              v-for="pr in presets"
+              v-for="pr in featuredPresets"
               :key="pr.providerType"
               class="preset-chip"
-              @click="openProviderFromPreset(pr)"
+              @click="selectPresetAndConfigure(pr)"
             >
-              + {{ pr.name }}
+              <ProviderIcon :type="pr.providerType" :size="18" class="chip-ico" />
+              <span>{{ pr.name }}</span>
+            </button>
+            <button class="preset-chip more-chip" @click="openVendorPicker">
+              <span>全部 {{ presets.length }} 个厂商 / 自定义…</span>
             </button>
           </div>
-          <el-button type="primary" @click="openProviderModal()">
-            <el-icon><Plus /></el-icon> 自定义 API 模型
+          <el-button type="primary" @click="openVendorPicker">
+            <el-icon><Plus /></el-icon> 添加供应商
           </el-button>
         </div>
 
         <div v-if="providers.length" class="provider-grid">
           <div v-for="p in providers" :key="p.id" class="provider-card">
             <div class="p-head">
-              <div class="p-badge">{{ (p.providerType || 'API').slice(0, 3) }}</div>
+              <ProviderIcon :type="p.providerType" :base-url="p.baseUrl" :name="p.name" :size="38" />
               <div class="p-meta">
                 <div class="p-name">
                   <span>{{ p.name }}</span>
@@ -58,18 +62,18 @@
             </div>
 
             <div class="p-actions">
-              <el-button size="small" type="success" plain :loading="testingId === p.id" @click="testProvider(p)">
+              <el-button size="small" plain :loading="testingId === p.id" @click="testProvider(p)">
                 <el-icon><Connection /></el-icon> 测试连通
               </el-button>
-              <el-button size="small" plain @click="openProviderModal(p)">编辑 / 管理模型</el-button>
+              <el-button size="small" plain @click="openEditProvider(p)">编辑 / 管理模型</el-button>
               <el-button size="small" type="danger" plain @click="deleteProvider(p)">删除</el-button>
             </div>
           </div>
         </div>
 
         <div v-else class="empty-card">
-          <el-empty description="尚未添加任何对话大模型 API，点击上方模板或「自定义 API 模型」30 秒接入">
-            <el-button type="primary" @click="openProviderModal()">立即添加第一个 API 模型</el-button>
+          <el-empty description="尚未添加任何对话大模型 API，选择常见厂商或自定义 OpenAI 兼容接口 30 秒接入">
+            <el-button type="primary" @click="openVendorPicker">选择模型供应商</el-button>
           </el-empty>
         </div>
       </el-tab-pane>
@@ -110,7 +114,7 @@
             </div>
 
             <div class="p-actions">
-              <el-button size="small" type="primary" plain :loading="syncingId === m.id" @click="syncMcp(m)">
+              <el-button size="small" plain :loading="syncingId === m.id" @click="syncMcp(m)">
                 <el-icon><Refresh /></el-icon> 发现工具
               </el-button>
               <el-button size="small" plain @click="openMcpModal(m)">编辑</el-button>
@@ -121,78 +125,145 @@
       </el-tab-pane>
     </el-tabs>
 
-    <!-- Custom API Provider Modal -->
-    <el-dialog v-model="pDialog" :title="pEditId ? '编辑 API 模型供应商' : '添加自定义 API 模型'" width="600px">
-      <el-form :model="pForm" label-position="top">
-        <el-row :gutter="14">
-          <el-col :span="14">
-            <el-form-item label="供应商名称" required>
-              <el-input v-model="pForm.name" placeholder="例如：我的 DeepSeek / 公司中转站" />
-            </el-form-item>
-          </el-col>
-          <el-col :span="10">
-            <el-form-item label="标识类型">
-              <el-input v-model="pForm.providerType" placeholder="DEEPSEEK / OPENAI / CUSTOM" />
-            </el-form-item>
-          </el-col>
-        </el-row>
+    <!-- 2-Step Provider Modal: Step 1 Icon Vendor Picker -> Step 2 Configuration -->
+    <el-dialog
+      v-model="pDialog"
+      :title="dialogTitle"
+      :width="modalStep === 'pick' ? '680px' : '600px'"
+    >
+      <!-- STEP 1: Searchable Vendor Picker with Brand Icons -->
+      <div v-if="modalStep === 'pick'" class="vendor-picker">
+        <el-input
+          v-model="vendorQuery"
+          clearable
+          placeholder="搜索供应商名称或域名，例如 deepseek、kimi、千问、openai、openrouter…"
+          class="vendor-search"
+        >
+          <template #prefix>
+            <el-icon><Search /></el-icon>
+          </template>
+        </el-input>
 
-        <el-row :gutter="14">
-          <el-col :span="16">
-            <el-form-item label="API Base URL" required>
-              <el-input v-model="pForm.baseUrl" placeholder="例如 https://api.deepseek.com 或 https://xxx.com/v1" />
-            </el-form-item>
-          </el-col>
-          <el-col :span="8">
-            <el-form-item label="Completions 路径">
-              <el-input v-model="pForm.completionsPath" placeholder="/v1/chat/completions" />
-            </el-form-item>
-          </el-col>
-        </el-row>
+        <div class="cat-pills">
+          <button
+            v-for="c in categories"
+            :key="c.key"
+            class="cat-pill"
+            :class="{ active: activeCategory === c.key }"
+            @click="activeCategory = c.key"
+          >
+            <span>{{ c.label }}</span>
+            <span class="cat-cnt">{{ c.count }}</span>
+          </button>
+        </div>
 
-        <el-form-item label="API Key（AES-256-GCM 加密保存）">
-          <el-input
-            v-model="pForm.apiKey"
-            type="password"
-            show-password
-            :placeholder="pEditId ? '留空表示保持原有密钥不变' : 'sk-...（本地 Ollama 可留空）'"
-          />
-        </el-form-item>
-
-        <!-- Multi-Model Manager + Remote Auto-Fetch -->
-        <el-form-item label="模型列表（可手动添加任意模型 ID，或直接从远程 /models 拉取）" required>
-          <div class="model-editor">
-            <div class="model-add-row">
-              <el-input
-                v-model="newModelInput"
-                placeholder="输入任意模型名回车添加，如 deepseek-chat / gpt-4o / qwen-max"
-                @keydown.enter.prevent="addCustomModel"
-              />
-              <el-button @click="addCustomModel">添加</el-button>
-              <el-button type="primary" plain :loading="fetchingModels" @click="fetchRemoteModels">
-                自动拉取 /models
-              </el-button>
+        <div class="vendor-grid">
+          <button
+            v-for="pr in filteredPresets"
+            :key="pr.providerType"
+            class="vendor-card"
+            :class="{ custom: pr.providerType === 'CUSTOM' }"
+            @click="selectPresetAndConfigure(pr)"
+          >
+            <ProviderIcon :type="pr.providerType" :size="36" />
+            <div class="vendor-info">
+              <div class="vendor-title">{{ pr.name }}</div>
+              <div class="vendor-domain">{{ pr.domain || pr.baseUrl }}</div>
             </div>
-            <div class="editable-chips">
-              <el-tag
-                v-for="m in pForm.models"
-                :key="m"
-                closable
-                :type="m === pForm.defaultModel ? 'primary' : 'info'"
-                :effect="m === pForm.defaultModel ? 'dark' : 'plain'"
-                class="click-chip"
-                @click="pForm.defaultModel = m"
-                @close="removeModel(m)"
-              >
-                {{ m }} {{ m === pForm.defaultModel ? '★' : '' }}
-              </el-tag>
-              <span v-if="!pForm.models.length" class="empty-tip">暂无模型，请在上方输入添加或点击自动拉取</span>
-            </div>
-            <div class="chip-hint">提示：点击任意模型标签可将其设为该供应商的默认模型（带 ★ 标记）</div>
+            <el-icon class="vendor-arrow"><ArrowRight /></el-icon>
+          </button>
+        </div>
+
+        <div v-if="!filteredPresets.length" class="vendor-empty">
+          <span>未找到匹配的预置厂商，可直接添加</span>
+          <el-button size="small" type="primary" @click="startCustomVendor">自定义 OpenAI 兼容接口</el-button>
+        </div>
+      </div>
+
+      <!-- STEP 2: Configure Provider & Multi-Model Tags -->
+      <div v-else>
+        <div class="selected-banner">
+          <ProviderIcon :type="pForm.providerType" :base-url="pForm.baseUrl" :name="pForm.name" :size="34" />
+          <div class="selected-meta">
+            <div class="selected-name">{{ pForm.name || '自定义 OpenAI 兼容供应商' }}</div>
+            <div class="selected-sub">{{ pForm.providerType || 'CUSTOM' }} · OpenAI 兼容协议</div>
           </div>
-        </el-form-item>
-      </el-form>
-      <template #footer>
+          <el-button v-if="!pEditId" size="small" text @click="modalStep = 'pick'">
+            ← 更换厂商
+          </el-button>
+        </div>
+
+        <el-form :model="pForm" label-position="top">
+          <el-row :gutter="14">
+            <el-col :span="14">
+              <el-form-item label="供应商名称" required>
+                <el-input v-model="pForm.name" placeholder="例如：我的 DeepSeek / 公司中转站" />
+              </el-form-item>
+            </el-col>
+            <el-col :span="10">
+              <el-form-item label="标识类型">
+                <el-input v-model="pForm.providerType" placeholder="DEEPSEEK / OPENAI / CUSTOM" />
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="14">
+            <el-col :span="16">
+              <el-form-item label="API Base URL" required>
+                <el-input v-model="pForm.baseUrl" placeholder="例如 https://api.deepseek.com 或 https://xxx.com/v1" />
+              </el-form-item>
+            </el-col>
+            <el-col :span="8">
+              <el-form-item label="Completions 路径">
+                <el-input v-model="pForm.completionsPath" placeholder="/v1/chat/completions" />
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-form-item label="API Key（AES-256-GCM 加密保存）">
+            <el-input
+              v-model="pForm.apiKey"
+              type="password"
+              show-password
+              :placeholder="pEditId ? '留空表示保持原有密钥不变' : 'sk-...（本地 Ollama 可留空）'"
+            />
+          </el-form-item>
+
+          <el-form-item label="模型列表（可手动添加任意模型 ID，或直接从远程 /models 拉取）" required>
+            <div class="model-editor">
+              <div class="model-add-row">
+                <el-input
+                  v-model="newModelInput"
+                  placeholder="输入任意模型名回车添加，如 deepseek-chat / gpt-4o / qwen-max"
+                  @keydown.enter.prevent="addCustomModel"
+                />
+                <el-button @click="addCustomModel">添加</el-button>
+                <el-button type="primary" plain :loading="fetchingModels" @click="fetchRemoteModels">
+                  自动拉取 /models
+                </el-button>
+              </div>
+              <div class="editable-chips">
+                <el-tag
+                  v-for="m in pForm.models"
+                  :key="m"
+                  closable
+                  :type="m === pForm.defaultModel ? 'primary' : 'info'"
+                  :effect="m === pForm.defaultModel ? 'dark' : 'plain'"
+                  class="click-chip"
+                  @click="pForm.defaultModel = m"
+                  @close="removeModel(m)"
+                >
+                  {{ m }} {{ m === pForm.defaultModel ? '★' : '' }}
+                </el-tag>
+                <span v-if="!pForm.models.length" class="empty-tip">暂无模型，请在上方输入添加或点击自动拉取</span>
+              </div>
+              <div class="chip-hint">提示：点击任意模型标签可将其设为该供应商的默认模型（带 ★ 标记）</div>
+            </div>
+          </el-form-item>
+        </el-form>
+      </div>
+
+      <template #footer v-if="modalStep === 'form'">
         <el-button @click="pDialog = false">取消</el-button>
         <el-button type="primary" @click="saveProvider">保存配置</el-button>
       </template>
@@ -222,9 +293,10 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
+import ProviderIcon from '../../components/ProviderIcon.vue'
 
 const activeTab = ref('providers')
 const providers = ref([])
@@ -236,7 +308,11 @@ const fetchingModels = ref(false)
 const newModelInput = ref('')
 
 const pDialog = ref(false)
+const modalStep = ref('pick')
+const vendorQuery = ref('')
+const activeCategory = ref('ALL')
 const pEditId = ref(null)
+
 const pForm = reactive({
   name: '',
   providerType: 'CUSTOM',
@@ -258,75 +334,122 @@ const mForm = reactive({
   enabled: true,
 })
 
+const FEATURED_TYPES = ['DEEPSEEK', 'DASHSCOPE', 'MOONSHOT', 'OPENAI', 'OLLAMA']
+
+const featuredPresets = computed(() => {
+  const byType = new Map(presets.value.map((p) => [p.providerType, p]))
+  const picked = FEATURED_TYPES.map((t) => byType.get(t)).filter(Boolean)
+  return picked.length ? picked : presets.value.slice(0, 5)
+})
+
+const categories = computed(() => {
+  const all = presets.value
+  const countOf = (cat) => all.filter((p) => (p.category || 'CUSTOM') === cat).length
+  return [
+    { key: 'ALL', label: '全部', count: all.length },
+    { key: 'CN', label: '国内厂商', count: countOf('CN') },
+    { key: 'GLOBAL', label: '国际厂商', count: countOf('GLOBAL') },
+    { key: 'PLATFORM', label: '聚合与本地', count: countOf('PLATFORM') },
+    { key: 'CUSTOM', label: '自定义', count: countOf('CUSTOM') },
+  ]
+})
+
+const filteredPresets = computed(() => {
+  const q = vendorQuery.value.trim().toLowerCase()
+  return presets.value.filter((pr) => {
+    const catOk = activeCategory.value === 'ALL' || (pr.category || 'CUSTOM') === activeCategory.value
+    if (!catOk) return false
+    if (!q) return true
+    const hay = `${pr.name || ''} ${pr.providerType || ''} ${pr.domain || ''} ${pr.baseUrl || ''}`.toLowerCase()
+    return hay.includes(q)
+  })
+})
+
+const dialogTitle = computed(() => {
+  if (pEditId.value) return '编辑 API 模型供应商'
+  return modalStep.value === 'pick' ? '选择模型供应商' : '配置 API 模型供应商'
+})
+
 onMounted(loadAll)
 
 async function loadAll() {
-  const [p, pr, m] = await Promise.all([
+  const [pList, prList, mList] = await Promise.all([
     request.get('/providers'),
     request.get('/providers/presets'),
     request.get('/mcp'),
   ])
-  providers.value = p || []
-  presets.value = pr || []
-  mcpServers.value = m || []
+  providers.value = pList || []
+  presets.value = prList || []
+  mcpServers.value = mList || []
 }
 
-function openProviderFromPreset(pr) {
+function openVendorPicker() {
   pEditId.value = null
-  newModelInput.value = ''
-  const models = Array.isArray(pr.models) && pr.models.length ? [...pr.models] : [pr.defaultModel]
-  Object.assign(pForm, {
-    name: pr.name,
-    providerType: pr.providerType,
-    baseUrl: pr.baseUrl,
-    completionsPath: pr.completionsPath,
-    apiKey: '',
-    defaultModel: pr.defaultModel,
-    models,
-    enabled: true,
-  })
+  vendorQuery.value = ''
+  activeCategory.value = 'ALL'
+  modalStep.value = 'pick'
   pDialog.value = true
 }
 
-function openProviderModal(row) {
+function selectPresetAndConfigure(preset) {
+  pEditId.value = null
   newModelInput.value = ''
-  if (row) {
-    pEditId.value = row.id
-    const list = row.models?.length ? [...row.models] : (row.defaultModel ? [row.defaultModel] : [])
-    Object.assign(pForm, {
-      name: row.name,
-      providerType: row.providerType,
-      baseUrl: row.baseUrl,
-      completionsPath: row.completionsPath,
-      apiKey: '',
-      defaultModel: row.defaultModel || list[0] || '',
-      models: list,
-      enabled: row.enabled,
-    })
-  } else {
-    pEditId.value = null
-    Object.assign(pForm, {
-      name: '',
-      providerType: 'CUSTOM',
-      baseUrl: '',
-      completionsPath: '/v1/chat/completions',
-      apiKey: '',
-      defaultModel: '',
-      models: [],
-      enabled: true,
-    })
+  const models = Array.isArray(preset.models) ? [...preset.models] : preset.defaultModel ? [preset.defaultModel] : []
+  Object.assign(pForm, {
+    name: preset.providerType === 'CUSTOM' ? '' : preset.name,
+    providerType: preset.providerType || 'CUSTOM',
+    baseUrl: preset.providerType === 'CUSTOM' ? '' : preset.baseUrl,
+    completionsPath: preset.completionsPath || '/v1/chat/completions',
+    apiKey: '',
+    defaultModel: preset.defaultModel || models[0] || '',
+    models,
+    enabled: true,
+  })
+  modalStep.value = 'form'
+  pDialog.value = true
+}
+
+function startCustomVendor() {
+  const customPreset = presets.value.find((p) => p.providerType === 'CUSTOM') || {
+    name: '',
+    providerType: 'CUSTOM',
+    baseUrl: '',
+    completionsPath: '/v1/chat/completions',
+    defaultModel: '',
+    models: [],
   }
+  selectPresetAndConfigure(customPreset)
+}
+
+function openEditProvider(row) {
+  pEditId.value = row.id
+  newModelInput.value = ''
+  const models = Array.isArray(row.models) && row.models.length ? [...row.models] : row.defaultModel ? [row.defaultModel] : []
+  Object.assign(pForm, {
+    name: row.name,
+    providerType: row.providerType || 'CUSTOM',
+    baseUrl: row.baseUrl,
+    completionsPath: row.completionsPath || '/v1/chat/completions',
+    apiKey: '',
+    defaultModel: row.defaultModel || models[0] || '',
+    models,
+    enabled: row.enabled,
+  })
+  modalStep.value = 'form'
   pDialog.value = true
 }
 
 function addCustomModel() {
-  const val = newModelInput.value.trim()
-  if (!val) return
-  if (!pForm.models.includes(val)) {
-    pForm.models.push(val)
+  const raw = newModelInput.value.trim()
+  if (!raw) return
+  const parts = raw.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean)
+  for (const m of parts) {
+    if (!pForm.models.includes(m)) {
+      pForm.models.push(m)
+    }
   }
-  if (!pForm.defaultModel) {
-    pForm.defaultModel = val
+  if (!pForm.defaultModel && pForm.models.length) {
+    pForm.defaultModel = pForm.models[0]
   }
   newModelInput.value = ''
 }
@@ -340,23 +463,23 @@ function removeModel(m) {
 
 async function fetchRemoteModels() {
   if (!pForm.baseUrl.trim()) {
-    ElMessage.warning('请先填写 Base URL')
+    ElMessage.warning('请先填写 API Base URL')
     return
   }
   fetchingModels.value = true
   try {
-    const ids = await request.post('/providers/fetch-models', {
+    const list = (await request.post('/providers/fetch-models', {
       baseUrl: pForm.baseUrl.trim(),
       apiKey: pForm.apiKey.trim(),
-    })
-    if (!ids?.length) {
-      ElMessage.warning('远程 /models 返回为空，请手动添加模型名')
+    })) || []
+    if (!list.length) {
+      ElMessage.warning('远端未返回可用模型，请手动输入模型 ID')
       return
     }
-    const merged = Array.from(new Set([...pForm.models, ...ids.slice(0, 15)]))
+    const merged = Array.from(new Set([...pForm.models, ...list]))
     pForm.models = merged
     if (!pForm.defaultModel) pForm.defaultModel = merged[0]
-    ElMessage.success(`拉取成功！已加入 ${Math.min(ids.length, 15)} 个模型（共发现 ${ids.length} 个）`)
+    ElMessage.success(`成功拉取 ${list.length} 个模型，已合并到模型列表`)
   } finally {
     fetchingModels.value = false
   }
@@ -364,14 +487,30 @@ async function fetchRemoteModels() {
 
 async function saveProvider() {
   if (newModelInput.value.trim()) addCustomModel()
-  if (!pForm.name.trim() || !pForm.baseUrl.trim() || !pForm.models.length) {
-    ElMessage.warning('请填写名称、Base URL，并至少添加一个模型 ID')
+  if (!pForm.name.trim() || !pForm.baseUrl.trim()) {
+    ElMessage.warning('请填写供应商名称与 API Base URL')
     return
   }
-  if (!pForm.defaultModel) pForm.defaultModel = pForm.models[0]
-  if (pEditId.value) await request.put(`/providers/${pEditId.value}`, pForm)
-  else await request.post('/providers', pForm)
-  ElMessage.success('API 模型配置已保存')
+  if (!pForm.models.length) {
+    ElMessage.warning('请至少添加一个模型 ID（可手动输入或自动拉取）')
+    return
+  }
+  if (!pForm.defaultModel || !pForm.models.includes(pForm.defaultModel)) {
+    pForm.defaultModel = pForm.models[0]
+  }
+  const payload = {
+    name: pForm.name.trim(),
+    providerType: (pForm.providerType || 'CUSTOM').trim(),
+    baseUrl: pForm.baseUrl.trim(),
+    completionsPath: pForm.completionsPath.trim() || '/v1/chat/completions',
+    apiKey: pForm.apiKey,
+    defaultModel: pForm.defaultModel,
+    models: pForm.models,
+    enabled: pForm.enabled,
+  }
+  if (pEditId.value) await request.put(`/providers/${pEditId.value}`, payload)
+  else await request.post('/providers', payload)
+  ElMessage.success('API 模型供应商已保存')
   pDialog.value = false
   await loadAll()
 }
@@ -490,20 +629,37 @@ async function deleteMcp(row) {
   margin-right: 4px;
 }
 .preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   background: #ffffff;
   border: 1px solid var(--border-strong);
   color: var(--text-main);
-  padding: 4px 10px;
+  padding: 4px 10px 4px 6px;
   border-radius: 6px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.12s, border-color 0.12s, color 0.12s;
+  transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 .preset-chip:hover {
-  background: var(--primary);
   border-color: var(--primary);
-  color: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.chip-ico {
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+.more-chip {
+  padding: 4px 10px;
+  color: var(--text-sub);
+  background: var(--bg-elevated);
+  border-color: transparent;
+}
+.more-chip:hover {
+  color: var(--text-main);
+  border-color: var(--border-strong);
 }
 
 .provider-grid {
@@ -519,7 +675,7 @@ async function deleteMcp(row) {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  transition: border-color 0.14s, background 0.14s;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
 }
 .provider-card:hover {
   border-color: var(--border-strong);
@@ -531,13 +687,13 @@ async function deleteMcp(row) {
   gap: 11px;
   align-items: flex-start;
 }
-.p-badge {
-  width: 34px;
-  height: 34px;
-  border-radius: 7px;
-  background: var(--primary-light);
-  border: 1px solid var(--border);
-  color: var(--text-main);
+.p-badge.mcp {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  background: var(--amber-soft);
+  border: 1px solid rgba(180, 83, 9, 0.22);
+  color: var(--amber);
   font-weight: 700;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, monospace;
@@ -545,11 +701,6 @@ async function deleteMcp(row) {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-}
-.p-badge.mcp {
-  background: var(--amber-soft);
-  border-color: rgba(251, 191, 36, 0.28);
-  color: var(--amber);
 }
 .p-meta {
   flex: 1;
@@ -607,6 +758,149 @@ async function deleteMcp(row) {
   border: 1px dashed var(--border-strong);
   border-radius: 8px;
   padding: 36px;
+}
+
+/* ===== Step 1: Icon Vendor Picker ===== */
+.vendor-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cat-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-sub);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.cat-pill:hover {
+  color: var(--text-main);
+  border-color: var(--border-strong);
+}
+.cat-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+.cat-cnt {
+  font-size: 11px;
+  opacity: 0.72;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+
+.vendor-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+  max-height: 380px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+@media (max-width: 640px) {
+  .vendor-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.vendor-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+}
+.vendor-card:hover {
+  border-color: var(--primary);
+  background: var(--bg-surface);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
+}
+.vendor-card.custom {
+  border-style: dashed;
+  background: var(--bg-surface);
+}
+.vendor-info {
+  flex: 1;
+  min-width: 0;
+}
+.vendor-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vendor-domain {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+}
+.vendor-arrow {
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.12s, transform 0.12s;
+}
+.vendor-card:hover .vendor-arrow {
+  opacity: 1;
+  color: var(--text-main);
+  transform: translateX(2px);
+}
+.vendor-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 12px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+
+/* ===== Step 2: Selected Vendor Banner ===== */
+.selected-banner {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+.selected-meta {
+  flex: 1;
+  min-width: 0;
+}
+.selected-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.selected-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, monospace;
 }
 
 .model-editor {
