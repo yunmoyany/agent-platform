@@ -1,8 +1,7 @@
 {
-  "_comment": "AI 智能体平台前端工程(Vue3 + Vite + Element Plus + Pinia + Axios);scripts 中 dev=本地开发(5175 端口,代理 /api 到后端 8083)、build=生产构建、preview=本地预览构建产物。JSON 不支持注释,故用 _comment 字段说明,不影响 npm 使用。",
   "name": "agent-platform-frontend",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,7 +11,10 @@
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",
     "axios": "^1.7.9",
+    "dompurify": "^3.2.4",
     "element-plus": "^2.9.3",
+    "highlight.js": "^11.11.1",
+    "markdown-it": "^14.1.0",
     "pinia": "^2.3.1",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"

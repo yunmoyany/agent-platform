@@ -1,89 +1,74 @@
-# Agent Platform · AI 智能体平台
+# Agent Platform v2.0 · 全栈可观测 AI 智能体平台
 
-基于 **Java 21 + Spring Boot 3.5 + Spring AI 1.1 + Vue 3.5 + Python 本地 Embedding 微服务** 构建的全链路 AI 智能体平台，集成 **ReAct Function Calling 工具调用、RAG 本地知识库检索、SSE 流式对话与 MySQL 多会话持久化记忆**。
+基于 **Java 21 + Spring Boot 3.5 + Spring AI 1.1 + MySQL 8.0 + Redis 7 + Qdrant + 千问向量模型 (`text-embedding-v4`) + Vue 3.5** 构建的生产级 AI 智能体工作台，支持 **多模型路由、可配置 Agent、ReAct 工具调用、MCP 协议扩展、异步多格式混合 RAG、结构化 SSE 可观测审计与 JWT 多用户隔离**。
 
 ---
 
 ## 系统架构
 
 ```mermaid
-flowchart LR
-    FE["Vue 3.5 + Element Plus<br/>SSE 打字机对话 / 知识库管理"] -->|"HTTP / SSE (/api/*)"| BE["Spring Boot 3.5 + Spring AI 1.1<br/>ChatController / ChatService"]
-    BE -->|"OpenAI 兼容协议 (/paas/v4/chat/completions)"| LLM["智谱 GLM-4 (glm-4-flash)"]
-    BE -->|"ReAct @Tool 循环"| TOOLS["AgentTools (时间/计算/城市/天气)<br/>+ KnowledgeTools (RAG 检索)"]
-    BE -->|"最近 20 条上下文持久化"| DB[("MySQL 8<br/>ai_session / ai_message / city")]
-    BE -->|"HTTP /embed (支持 chunked)"| EMB["Python Embedding 微服务<br/>fastembed + bge-small-zh-v1.5"]
-    BE --> VS[("SimpleVectorStore<br/>本地向量索引")]
+flowchart TB
+    FE["Vue 3.5 + Pinia + Element Plus<br/>Nginx :8080 (SSE 无缓冲代理)"] -->|"REST + Typed SSE (/api/*)"| BE["Spring Boot 3.5 + Spring AI 1.1 (:8083)<br/>JWT Auth / Redis 限流 / TraceId MDC / Agent 编排"]
+    BE -->|"多模型动态路由 (OpenAI 兼容)"| LLM["智谱 GLM / DeepSeek / 通义千问 / OpenAI / Ollama"]
+    BE -->|"OpenAI 兼容 Embeddings (1024d)"| EMB["阿里云百炼 · 千问 text-embedding-v4"]
+    BE -->|"SSE / Streamable HTTP"| MCP["外部 MCP Tool Servers"]
+    BE --> MySQL[("MySQL 8.0 (Flyway)<br/>用户 / Agent / 会话 / 审计日志 / 切片文本")]
+    BE --> Redis[("Redis 7<br/>热会话缓存 / 限流 / JWT 吊销 / 查询向量缓存")]
+    BE --> Qdrant[("Qdrant 向量库<br/>1024 维 HNSW 余弦索引 + 多租户 Payload 过滤")]
 ```
 
 ---
 
 ## 核心工程亮点
 
-- **Function Calling（ReAct 工具调用循环）**：基于 Spring AI `@Tool` 注册时间、计算器、城市数据库、天气 4 个业务工具，并将知识库检索封装为 `KnowledgeTools` 工具，由大模型自主决策调用、框架执行并回填结果生成回答。
-- **RAG 文档切分与本地向量化服务**：支持 TXT / Markdown 文档上传入库，按段落聚合并对长段落执行 **300 字滑窗（50 字重叠）** 切分；独立基于 Python `fastembed` + `bge-small-zh-v1.5` 搭建轻量级本地 Embedding 微服务，向量化后存入 `SimpleVectorStore` 并检索 Top-3 片段。
-- **SSE 流式对话与多会话记忆**：后端通过 SSE 逐块推送回答，Vue 3 前端打字机式增量拼接；基于 `ai_session` / `ai_message` 双表持久化会话，按最近 20 条历史构造上下文，在连贯性与 Token 成本之间取得平衡。
-- **跨语言协议适配与传输层排错**：
-  - 自定义 `OpenAiApi` `completionsPath` 解决 Spring AI OpenAI 客户端默认拼接 `/v1/chat/completions` 与智谱 `/v4` 端点不兼容导致的 404；
-  - 排查并修复 Python 向量服务在跨 TCP 分包场景下单次 `read()` 截断以及 Java `RestClient` 发送 `Transfer-Encoding: chunked` 请求体的读取兼容问题（循环读满 + `chunked` 解码 + `ThreadingHTTPServer` 并发防阻塞）。
+1. **全链路可观测 ReAct 编排 & 结构化 SSE 协议**
+   - 自研 `ObservableToolCallback` 统一拦截内置工具、RAG 工具与 MCP 外部工具执行，实时推送 `meta / tool_start / tool_end / citation / token / done / error` 结构化 SSE 事件。
+   - 每次工具调用自动落库 `ai_tool_log`（含入参、返回、状态、耗时、TraceId），前端提供可观测审计大盘与 KPI 统计，消息历史完整回放工具卡片与引用溯源。
+2. **异步多格式 Hybrid RAG（千问 1024d + Qdrant HNSW + MySQL RRF 混合检索）**
+   - 支持 `.txt / .md / .pdf / .docx` 文档上传，基于独立 `@Async` 线程池异步执行「解析 → 结构化滑窗切分 → 千问 `text-embedding-v4` 批量向量化（自动 <=10 条微批）→ Qdrant HNSW 入库」。
+   - 检索侧采用 **Qdrant 余弦向量检索 + MySQL 关键词检索 + Reciprocal Rank Fusion (RRF) 融合**，支持相似度阈值过滤、Redis 查询向量缓存与前端切片预览。
+3. **多模型动态路由 + Agent 工坊 + MCP 协议扩展**
+   - 支持动态管理多个 OpenAI 兼容模型供应商（API Key 使用 **AES-256-GCM** 加密存储），可视化创建自定义智能体（System Prompt、模型、温度、历史窗口、工具开关、知识库绑定、MCP 绑定）。
+   - 内置轻量级 **MCP Client**（支持 SSE 与 Streamable HTTP），可动态发现外部 MCP 工具并注入 Spring AI ReAct 工具循环。
+4. **生产级安全与工程底座**
+   - **安全加固**：以自研递归下降安全数学解析器 `SafeMathEvaluator` 替代 `SpelExpressionParser`，彻底消除 Prompt 注入引发的 SpEL RCE 风险；文件名路径穿越清洗与级联清理磁盘/Qdrant/MySQL。
+   - **工程规范**：Spring Security + JWT 无状态认证与多用户数据隔离、Redis 滑动窗口限流、Flyway 数据库迁移、统一 `Result<T>` 响应体、`GlobalExceptionHandler`、MDC `X-Trace-Id` 链路日志与 JUnit 5 单测。
 
 ---
 
-## 技术栈
+## 快速启动（Docker Compose 一键部署）
 
-| 模块 | 技术选型 |
-|---|---|
-| **后端服务（`backend/`）** | Java 21、Spring Boot 3.5.16、Spring AI 1.1.8、MyBatis-Plus 3.5.17、MySQL 8 |
-| **向量化微服务（`embedding-service/`）** | Python 3、`fastembed`、`BAAI/bge-small-zh-v1.5`、`ThreadingHTTPServer` |
-| **前端工作台（`frontend/`）** | Vue 3.5、Vite 6、Element Plus 2.9、Pinia、Vue Router 4、Axios |
+```bash
+# 1. 复制环境变量模板并填入千问向量 Key（EMBEDDING_API_KEY）与对话模型 Key
+cp .env.example .env
 
----
+# 2. 一键构建并启动全部 5 个容器（MySQL 8 + Redis 7 + Qdrant + Backend + Frontend）
+docker compose up -d --build
 
-## 目录结构
-
-```text
-agent-platform/
-├── backend/                  # Spring Boot + Spring AI 后端服务（端口 8083）
-│   ├── data/kb-demo/         # 示例知识库文档
-│   └── src/main/resources/sql/init.sql  # MySQL 建表与示例数据脚本
-├── embedding-service/        # Python 本地 Embedding 微服务（端口 8601）
-└── frontend/                 # Vue 3 + Vite 前端（端口 5175，代理 /api -> 8083）
+# 3. 查看运行状态
+docker compose ps
 ```
 
+浏览器访问 `http://<server-ip>:8080`，默认内置演示账号：**`admin` / `admin123`**。
+
+> 如需在页面中直接体验对话，可点击左侧「模型与 MCP」填入智谱 GLM / DeepSeek / 通义千问 / OpenAI 任一 API Key 即可生效。
+
 ---
 
-## 快速启动
+## 本地开发与测试
 
-### 1. 初始化数据库
-在 MySQL 8 中导入 `backend/src/main/resources/sql/init.sql` 创建 `agent_platform` 数据库与基础表。
-
-### 2. 启动 Python 本地 Embedding 微服务
 ```bash
-cd embedding-service
-# Windows 可直接双击或运行 run-embed.bat
-python -m venv .venv
-.venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/python server.py
-```
-
-### 3. 启动 Spring Boot 后端
-配置环境变量后启动（智谱 API Key 通过环境变量注入，无硬编码密钥）：
-```bash
+# 后端单元测试与打包
 cd backend
-# Windows CMD 示例
-set GLM_API_KEY=your_zhipu_api_key
-set DB_USERNAME=root
-set DB_PASSWORD=your_mysql_password
-mvn spring-boot:run
-```
+mvn test
+mvn clean package
 
-### 4. 启动 Vue 3 前端
-```bash
+# 前端开发与构建
 cd frontend
 npm install
-npm run dev
+npm run dev    # http://localhost:5175 (代理 /api -> 8083)
+npm run build
 ```
-浏览器访问 `http://localhost:5175` 即可体验。
 
 ---
 

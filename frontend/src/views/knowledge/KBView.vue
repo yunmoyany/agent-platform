@@ -1,286 +1,425 @@
 <template>
-  <div class="kb-page">
-    <!-- 工具栏:上传知识文档(txt/md → 切分 → embedding → 建索引) -->
-    <div class="toolbar">
-      <!-- el-upload 用自定义 http-request 上传:不使用组件默认的 XHR 行为 -->
-      <el-upload
-        :show-file-list="false"
-        accept=".txt,.md"
-        :http-request="handleUpload"
-        :disabled="uploading"
-      >
-        <button class="upload-btn" :disabled="uploading">
-          <el-icon><Upload /></el-icon>
-          <span>{{ uploading ? '上传中...' : '上传知识文档' }}</span>
-        </button>
-      </el-upload>
-      <span class="tip">支持 txt / md,上传后自动切分 → 本地 embedding → 建立向量索引</span>
-    </div>
-
-    <!-- 文档列表:展示文件名、切片段数、处理状态、上传时间 -->
-    <div class="card table-card">
-      <div class="card-title">文档列表</div>
-      <el-table :data="docs" stripe style="width: 100%">
-        <el-table-column prop="id" label="ID" width="70" />
-        <el-table-column prop="filename" label="文档名" min-width="200" />
-        <el-table-column prop="chunkCount" label="片段数" width="100" />
-        <!-- 状态列:后端 status 1=已完成(成功)、2=失败,其余按"处理中"展示 -->
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }">
-            <el-tag :type="row.status === 1 ? 'success' : row.status === 2 ? 'danger' : 'info'" effect="light" round>
-              {{ row.status === 1 ? '已完成' : row.status === 2 ? '失败' : '处理中' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="createdTime" label="上传时间" width="180" />
-        <!-- 操作列:删除文档(连带其向量片段) -->
-        <el-table-column label="操作" width="100" fixed="right">
-          <template #default="{ row }">
-            <el-button type="danger" size="small" round @click="handleDelete(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </div>
-
-    <!-- 测试检索:直观看到"问题 → 最相关片段",验证 RAG 链路 -->
-    <div class="card search-card">
-      <div class="card-title">测试检索</div>
-      <div class="search-bar">
-        <!-- 检索词输入:回车或点按钮触发;topK 固定取前 3 条 -->
-        <el-input v-model="queryText" placeholder="输入一个问题,看知识库里最相关的片段" @keydown.enter="handleSearch" />
-        <button class="search-btn" :disabled="!queryText.trim()" @click="handleSearch">
-          <el-icon><Search /></el-icon>
-          <span>检索</span>
-        </button>
+  <div class="kb-layout">
+    <!-- Left: Knowledge Base List -->
+    <aside class="kb-sidebar">
+      <div class="side-head">
+        <span>知识库列表</span>
+        <el-button size="small" type="primary" @click="kbDialogVisible = true">
+          <el-icon><Plus /></el-icon> 新建
+        </el-button>
       </div>
-      <!-- 命中结果:排名 + 相似度百分比 + 来源(文档名/片段序号)+ 片段正文 -->
-      <div v-if="hits.length" class="hits">
-        <div v-for="(h, i) in hits" :key="i" class="hit">
-          <div class="hit-head">
-            <span class="hit-rank">#{{ i + 1 }}</span>
-            <span class="hit-score">{{ (h.score * 100).toFixed(1) }}%</span>
-            <span class="hit-src">来源:{{ h.filename }} · 片段 {{ h.chunkIndex }}</span>
+      <div class="kb-list">
+        <div
+          v-for="kb in kbs"
+          :key="kb.id"
+          class="kb-item"
+          :class="{ active: kb.id === activeKbId }"
+          @click="selectKb(kb.id)"
+        >
+          <div class="kb-item-main">
+            <div class="kb-name">{{ kb.name }}</div>
+            <div class="kb-sub">{{ kb.docCount }} 篇文档 · 块 {{ kb.chunkSize }}/{{ kb.chunkOverlap }}</div>
           </div>
-          <div class="hit-content">{{ h.content }}</div>
+          <el-icon class="del-icon" @click.stop="removeKb(kb)"><Delete /></el-icon>
+        </div>
+        <el-empty v-if="!kbs.length" description="请先创建知识库" :image-size="60" />
+      </div>
+    </aside>
+
+    <!-- Right: Documents + Hybrid Search Playground -->
+    <section class="kb-main">
+      <div v-if="activeKb" class="kb-banner">
+        <div>
+          <h2>{{ activeKb.name }}</h2>
+          <p>{{ activeKb.description || '支持 PDF / DOCX / MD / TXT 异步切片，千问 text-embedding-v4 (1024d) + Qdrant 混合检索' }}</p>
+        </div>
+        <el-upload
+          :show-file-list="false"
+          accept=".txt,.md,.pdf,.docx"
+          :http-request="handleUpload"
+          :disabled="uploading"
+        >
+          <el-button type="primary" :loading="uploading">
+            <el-icon><Upload /></el-icon> 上传文档 (TXT/MD/PDF/DOCX)
+          </el-button>
+        </el-upload>
+      </div>
+
+      <!-- Document Table -->
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">文档列表（异步切片入库）</span>
+          <el-button size="small" text @click="loadDocs">刷新状态</el-button>
+        </div>
+        <el-table :data="docs" stripe>
+          <el-table-column prop="filename" label="文件名" min-width="200" />
+          <el-table-column prop="fileType" label="格式" width="80">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain">{{ (row.fileType || '').toUpperCase() }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="chunkCount" label="切片数" width="85" />
+          <el-table-column label="入库状态" width="120">
+            <template #default="{ row }">
+              <el-tooltip v-if="row.errorMessage" :content="row.errorMessage" placement="top">
+                <el-tag type="danger" effect="light">失败</el-tag>
+              </el-tooltip>
+              <el-tag v-else-if="row.status === 'COMPLETED'" type="success" effect="light">已完成</el-tag>
+              <el-tag v-else-if="row.status === 'PROCESSING'" type="warning" effect="light">向量化中…</el-tag>
+              <el-tag v-else type="info" effect="light">排队中</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="createdTime" label="上传时间" width="175" />
+          <el-table-column label="操作" width="160" fixed="right">
+            <template #default="{ row }">
+              <el-button size="small" link type="primary" :disabled="row.status !== 'COMPLETED'" @click="previewChunks(row)">
+                切片预览
+              </el-button>
+              <el-button size="small" link type="danger" @click="removeDoc(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <!-- Hybrid Search Playground -->
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">混合检索调试台（Qdrant HNSW + MySQL 关键词 RRF 融合）</span>
+        </div>
+        <div class="search-controls">
+          <el-input
+            v-model="queryText"
+            placeholder="输入测试问题，对比不同检索模式与阈值下的召回片段"
+            @keydown.enter="handleSearch"
+          />
+          <el-select v-model="searchMode" style="width: 140px">
+            <el-option label="RRF 混合检索" value="HYBRID" />
+            <el-option label="纯向量检索" value="VECTOR" />
+            <el-option label="纯关键词检索" value="KEYWORD" />
+          </el-select>
+          <el-input-number v-model="searchTopK" :min="1" :max="15" style="width: 110px" />
+          <el-button type="primary" :loading="searching" :disabled="!queryText.trim()" @click="handleSearch">
+            <el-icon><Search /></el-icon> 检索
+          </el-button>
+        </div>
+
+        <div v-if="hits.length" class="hit-list">
+          <div v-for="(h, i) in hits" :key="i" class="hit-item">
+            <div class="hit-top">
+              <span class="rank">#{{ i + 1 }}</span>
+              <el-tag size="small" type="success">综合相关度 {{ (h.score * 100).toFixed(1) }}%</el-tag>
+              <el-tag size="small" type="warning" effect="plain">{{ h.source }}</el-tag>
+              <span class="hit-src">{{ h.filename }} · 片段 #{{ h.chunkIndex }}</span>
+            </div>
+            <div class="hit-body">{{ h.content }}</div>
+          </div>
+        </div>
+        <el-empty v-else-if="searched" description="未命中达到阈值的文档片段" :image-size="60" />
+      </div>
+    </section>
+
+    <!-- Create KB Dialog -->
+    <el-dialog v-model="kbDialogVisible" title="新建知识库" width="460px">
+      <el-form :model="kbForm" label-width="100px">
+        <el-form-item label="知识库名称" required>
+          <el-input v-model="kbForm.name" placeholder="例如：Spring AI 内部规范库" />
+        </el-form-item>
+        <el-form-item label="描述">
+          <el-input v-model="kbForm.description" type="textarea" :rows="2" />
+        </el-form-item>
+        <el-form-item label="切片字数">
+          <el-input-number v-model="kbForm.chunkSize" :min="150" :max="2000" :step="50" />
+        </el-form-item>
+        <el-form-item label="重叠字数">
+          <el-input-number v-model="kbForm.chunkOverlap" :min="0" :max="400" :step="20" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="kbDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="createKb">创建</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Chunk Preview Drawer -->
+    <el-drawer v-model="chunkDrawerVisible" :title="`切片预览 · ${previewDocName}`" size="560px">
+      <div class="chunk-list">
+        <div v-for="c in chunks" :key="c.id" class="chunk-card">
+          <div class="chunk-head">
+            <el-tag size="small">片段 #{{ c.chunkIndex }}</el-tag>
+            <span>{{ c.charCount }} 字</span>
+          </div>
+          <div class="chunk-text">{{ c.content }}</div>
         </div>
       </div>
-      <!-- 检索过但无命中:空态提示 -->
-      <el-empty v-else-if="searched" description="没有检索到相关内容" :image-size="60" />
-    </div>
+    </el-drawer>
   </div>
 </template>
 
 <script setup>
-// ============================================================
-// 知识库页:RAG 链路的"文档管理 + 检索验证"
-// 上传 → 后端切分/向量化入库;/kb/search 验证召回质量
-// ============================================================
-import { ref, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
 
-// 阶段 4:文档上传 → 本地 embedding → 检索 全链路
-// 文档列表(后端 /kb/list 返回)
+const kbs = ref([])
+const activeKbId = ref(null)
 const docs = ref([])
-// 上传中标记:禁用上传按钮,避免重复提交
 const uploading = ref(false)
-// 检索输入词
+const kbDialogVisible = ref(false)
+const chunkDrawerVisible = ref(false)
+const previewDocName = ref('')
+const chunks = ref([])
+
 const queryText = ref('')
-// 检索命中片段数组(score / filename / chunkIndex / content)
-const hits = ref([])
-// 是否已执行过检索:区分"未搜索"与"搜索无结果"两种空态
+const searchMode = ref('HYBRID')
+const searchTopK = ref(5)
+const searching = ref(false)
 const searched = ref(false)
+const hits = ref([])
 
-// 进页面即加载文档列表
-onMounted(loadDocs)
+let pollTimer = null
 
-// 拉取文档列表:GET /api/kb/list
-async function loadDocs() {
-  docs.value = (await request.get('/kb/list')) || []
+const kbForm = reactive({
+  name: '',
+  description: '',
+  chunkSize: 450,
+  chunkOverlap: 80,
+})
+
+const activeKb = computed(() => kbs.value.find((k) => k.id === activeKbId.value))
+
+onMounted(async () => {
+  await loadKbs()
+  if (kbs.value.length) {
+    await selectKb(kbs.value[0].id)
+  }
+})
+
+onUnmounted(() => stopPolling())
+
+async function loadKbs() {
+  kbs.value = (await request.get('/kb/bases')) || []
 }
 
-// el-upload 自定义上传:FormData 送到后端,后端切分 + 向量化入库
-// 上传接口是同步处理的:接口返回时切分/embedding/入库已完成(失败会置 status=2 并报错)
+async function selectKb(id) {
+  activeKbId.value = id
+  hits.value = []
+  searched.value = false
+  await loadDocs()
+}
+
+async function loadDocs() {
+  if (!activeKbId.value) return
+  docs.value = (await request.get('/kb/documents', { params: { kbId: activeKbId.value } })) || []
+  const hasPending = docs.value.some((d) => d.status === 'PENDING' || d.status === 'PROCESSING')
+  if (hasPending) startPolling()
+  else stopPolling()
+}
+
+function startPolling() {
+  if (pollTimer) return
+  pollTimer = setInterval(async () => {
+    await loadDocs()
+    await loadKbs()
+  }, 2500)
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+async function createKb() {
+  if (!kbForm.name.trim()) {
+    ElMessage.warning('请输入知识库名称')
+    return
+  }
+  const created = await request.post('/kb/bases', kbForm)
+  kbDialogVisible.value = false
+  kbForm.name = ''
+  kbForm.description = ''
+  await loadKbs()
+  await selectKb(created.id)
+  ElMessage.success('知识库创建成功')
+}
+
+async function removeKb(kb) {
+  await ElMessageBox.confirm(`确认删除知识库「${kb.name}」及其全部文档与向量索引？`, '高危操作', { type: 'warning' })
+  await request.delete(`/kb/bases/${kb.id}`)
+  ElMessage.success('知识库已删除')
+  await loadKbs()
+  if (activeKbId.value === kb.id) {
+    activeKbId.value = kbs.value[0]?.id || null
+    docs.value = []
+    if (activeKbId.value) await loadDocs()
+  }
+}
+
 async function handleUpload({ file }) {
+  if (!activeKbId.value) return
   uploading.value = true
   try {
-    // multipart/form-data 上传原文件
-    const form = new FormData()
-    form.append('file', file)
-    await request.post('/kb/upload', form, { headers: { 'Content-Type': 'multipart/form-data' } })
-    // 上传成功后刷新列表,看到新文档的片段数与状态
+    const fd = new FormData()
+    fd.append('file', file)
+    await request.post(`/kb/bases/${activeKbId.value}/upload`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+    ElMessage.success('已上传，后台正在异步解析与千问向量化…')
     await loadDocs()
+    await loadKbs()
   } finally {
-    // 无论成功失败都解除上传中状态
     uploading.value = false
   }
 }
 
-// 删除文档:DELETE /api/kb/{id},成功后刷新列表
-async function handleDelete(row) {
-  await request.delete(`/kb/${row.id}`)
-  await loadDocs()
+async function previewChunks(doc) {
+  previewDocName.value = doc.filename
+  chunks.value = (await request.get(`/kb/documents/${doc.id}/chunks`)) || []
+  chunkDrawerVisible.value = true
 }
 
-// 测试检索:GET /api/kb/search?q=xxx&topK=3,拿回最相关的 3 个片段
+async function removeDoc(doc) {
+  await ElMessageBox.confirm(`确认删除文档「${doc.filename}」？（将同步清理 Qdrant 向量与磁盘文件）`, '提示', { type: 'warning' })
+  await request.delete(`/kb/documents/${doc.id}`)
+  ElMessage.success('已删除')
+  await loadDocs()
+  await loadKbs()
+}
+
 async function handleSearch() {
+  if (!queryText.value.trim()) return
+  searching.value = true
   searched.value = true
-  hits.value = (await request.get('/kb/search', { params: { q: queryText.value, topK: 3 } })) || []
+  try {
+    hits.value = (await request.get('/kb/search', {
+      params: {
+        q: queryText.value.trim(),
+        kbIds: activeKbId.value || undefined,
+        topK: searchTopK.value,
+        threshold: 0.25,
+        mode: searchMode.value,
+      },
+    })) || []
+  } finally {
+    searching.value = false
+  }
 }
 </script>
 
 <style scoped>
-/* ========== 页面容器 ========== */
-.kb-page {
+.kb-layout {
+  display: flex;
   height: 100%;
-  padding: 20px;
+}
+.kb-sidebar {
+  width: 260px;
+  background: #fff;
+  border-right: 1px solid var(--border);
+  padding: 16px 14px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  overflow-y: auto;
-  background: linear-gradient(180deg, #f8f9fc 0%, #f3f4f8 100%);
+  flex-shrink: 0;
 }
-
-/* ========== 上传工具栏 ========== */
-.toolbar {
+.side-head {
   display: flex;
+  justify-content: space-between;
   align-items: center;
-  gap: 12px;
-}
-
-.upload-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 40px;
-  padding: 0 18px;
-  border: none;
-  border-radius: 12px;
-  background: var(--primary-grad);
-  color: #fff;
+  font-weight: 700;
   font-size: 14px;
-  font-weight: 600;
+  margin-bottom: 12px;
+}
+.kb-list { flex: 1; overflow-y: auto; }
+.kb-item {
+  display: flex;
+  align-items: center;
+  padding: 11px 12px;
+  border-radius: 10px;
   cursor: pointer;
-  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.35);
-  transition: transform 0.15s ease;
+  margin-bottom: 4px;
 }
-.upload-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-}
-.upload-btn:disabled {
-  opacity: 0.6;
-  cursor: wait;
-}
+.kb-item:hover { background: #f1f5f9; }
+.kb-item.active { background: var(--primary-light); color: var(--primary); }
+.kb-item-main { flex: 1; min-width: 0; }
+.kb-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kb-sub { font-size: 11.5px; color: var(--text-sub); margin-top: 2px; }
+.del-icon { visibility: hidden; color: #94a3b8; }
+.kb-item:hover .del-icon { visibility: visible; }
+.del-icon:hover { color: #ef4444; }
 
-.tip {
-  color: #9ca3af;
-  font-size: 13px;
+.kb-main {
+  flex: 1;
+  padding: 20px 24px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
+.kb-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+}
+.kb-banner h2 { font-size: 20px; font-weight: 700; }
+.kb-banner p { font-size: 13px; color: var(--text-sub); margin-top: 4px; }
 
-/* ========== 卡片与标题(通用) ========== */
 .card {
   background: #fff;
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 18px;
   box-shadow: var(--shadow-card);
-  border: 1px solid var(--border);
 }
-
-.card-title {
-  font-size: 14px;
-  font-weight: 700;
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   margin-bottom: 12px;
-  color: var(--text-main);
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
-.card-title::before {
-  content: '';
-  width: 4px;
-  height: 14px;
-  border-radius: 2px;
-  background: var(--primary-grad);
-}
+.card-title { font-weight: 700; font-size: 14px; }
 
-.search-bar {
+.search-controls {
   display: flex;
   gap: 10px;
+  margin-bottom: 14px;
 }
-
-.search-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-width: 84px;
-  border: none;
-  border-radius: 10px;
-  background: var(--primary-grad);
-  color: #fff;
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 3px 10px rgba(99, 102, 241, 0.3);
-}
-.search-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-  box-shadow: none;
-}
-
-/* ========== 检索命中结果 ========== */
-.hits {
-  margin-top: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.hit {
+.hit-list { display: flex; flex-direction: column; gap: 10px; }
+.hit-item {
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   padding: 12px 14px;
   background: #fafbff;
-  transition: border-color 0.15s ease;
 }
-.hit:hover {
-  border-color: #c7d2fe;
-}
-
-.hit-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.hit-rank {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
+.hit-top { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.rank {
   background: var(--primary-grad);
   color: #fff;
-  font-size: 12px;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
   font-weight: 700;
+}
+.hit-src { font-size: 12px; color: var(--text-sub); margin-left: auto; }
+.hit-body { font-size: 13px; line-height: 1.7; white-space: pre-wrap; }
+
+.chunk-list { display: flex; flex-direction: column; gap: 10px; }
+.chunk-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: #f8fafc;
+}
+.chunk-head {
   display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.hit-score {
-  color: var(--primary);
+  justify-content: space-between;
   font-size: 12px;
-  font-weight: 600;
+  color: var(--text-sub);
+  margin-bottom: 8px;
 }
-
-.hit-src {
-  color: #9ca3af;
-  font-size: 12px;
-}
-
-.hit-content {
+.chunk-text {
+  white-space: pre-wrap;
   font-size: 13px;
   line-height: 1.7;
-  color: var(--text-main);
 }
 </style>

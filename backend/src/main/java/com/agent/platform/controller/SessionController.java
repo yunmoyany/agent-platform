@@ -1,52 +1,61 @@
 package com.agent.platform.controller;
 
+import com.agent.platform.common.Result;
 import com.agent.platform.entity.AiMessage;
 import com.agent.platform.entity.AiSession;
+import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.HistoryService;
+import lombok.Data;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
-import java.util.Map;
 
-/**
- * 会话接口(阶段 3:多会话 + 历史持久化)
- *
- * 前端聊天页左侧的会话列表、切换会话加载历史,都打这套接口。
- */
 @RestController
 @RequestMapping("/api/session")
 public class SessionController {
 
-    /** 会话记忆业务逻辑(会话/消息的持久化) */
     private final HistoryService historyService;
 
-    /** 构造器注入 HistoryService */
     public SessionController(HistoryService historyService) {
         this.historyService = historyService;
     }
 
-    /** 会话列表(最近更新的排前面) */
     @GetMapping("/list")
-    public List<AiSession> list() {
-        return historyService.listSessions();
+    public Result<List<AiSession>> list() {
+        return Result.ok(historyService.listSessions(SecurityUtils.currentUserId()));
     }
 
-    /** 新建会话 */
     @PostMapping("/create")
-    public AiSession create() {
-        return historyService.createSession();
+    public Result<AiSession> create(@RequestBody(required = false) CreateSessionReq req) {
+        Long agentId = req == null ? null : req.getAgentId();
+        String modelName = req == null ? null : req.getModelName();
+        return Result.ok(historyService.createSession(SecurityUtils.currentUserId(), agentId, modelName));
     }
 
-    /** 某会话的全部历史消息 */
+    @PutMapping("/{id}/title")
+    public Result<AiSession> rename(@PathVariable Long id, @RequestBody RenameReq req) {
+        return Result.ok(historyService.renameSession(SecurityUtils.currentUserId(), id, req.getTitle()));
+    }
+
     @GetMapping("/{id}/messages")
-    public List<AiMessage> messages(@PathVariable Long id) {
-        return historyService.listMessages(id);
+    public Result<List<AiMessage>> messages(@PathVariable Long id) {
+        return Result.ok(historyService.listMessages(SecurityUtils.currentUserId(), id));
     }
 
-    /** 删除会话(消息一并删除) */
     @DeleteMapping("/{id}")
-    public Map<String, Object> delete(@PathVariable Long id) {
-        historyService.deleteSession(id);
-        return Map.of("ok", true);
+    public Result<Void> delete(@PathVariable Long id) {
+        historyService.deleteSession(SecurityUtils.currentUserId(), id);
+        return Result.ok();
+    }
+
+    @Data
+    public static class CreateSessionReq {
+        private Long agentId;
+        private String modelName;
+    }
+
+    @Data
+    public static class RenameReq {
+        private String title;
     }
 }

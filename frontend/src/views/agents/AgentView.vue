@@ -1,0 +1,315 @@
+<template>
+  <div class="page-wrap">
+    <div class="page-header">
+      <div>
+        <h2>Agent 工坊</h2>
+        <p>自定义智能体人设 Prompt、绑定多模型供应商、勾选内置/MCP 工具与专属知识库</p>
+      </div>
+      <el-button type="primary" @click="openEditor()">
+        <el-icon><Plus /></el-icon> 新建智能体
+      </el-button>
+    </div>
+
+    <div class="agent-grid">
+      <div v-for="a in agents" :key="a.id" class="agent-card">
+        <div class="card-top">
+          <div class="card-icon">
+            <el-icon :size="20"><MagicStick /></el-icon>
+          </div>
+          <div class="card-meta">
+            <div class="card-name">
+              <span>{{ a.name }}</span>
+              <el-tag v-if="a.builtin" size="small" type="info" effect="plain">内置</el-tag>
+            </div>
+            <div class="card-model">{{ a.modelName }} · T={{ a.temperature }}</div>
+          </div>
+        </div>
+
+        <p class="card-desc">{{ a.description || '暂无描述' }}</p>
+
+        <div class="card-tags">
+          <el-tag v-for="t in a.enabledTools" :key="t" size="small" effect="light">{{ t }}</el-tag>
+          <el-tag v-if="a.kbIds?.length" size="small" type="success">知识库 ×{{ a.kbIds.length }}</el-tag>
+          <el-tag v-if="a.mcpServerIds?.length" size="small" type="warning">MCP ×{{ a.mcpServerIds.length }}</el-tag>
+        </div>
+
+        <div class="card-actions">
+          <el-button size="small" type="primary" plain @click="router.push('/chat')">去对话</el-button>
+          <el-button size="small" @click="openEditor(a)">{{ a.builtin ? '查看/复制' : '编辑' }}</el-button>
+          <el-button v-if="!a.builtin" size="small" type="danger" plain @click="remove(a)">删除</el-button>
+        </div>
+      </div>
+    </div>
+
+    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑智能体' : '新建智能体'" width="680px">
+      <el-form :model="form" label-width="110px">
+        <el-form-item label="名称" required>
+          <el-input v-model="form.name" placeholder="例如：Java 架构评审助手" />
+        </el-form-item>
+        <el-form-item label="简介">
+          <el-input v-model="form.description" placeholder="一句话说明这个智能体擅长什么" />
+        </el-form-item>
+        <el-form-item label="System Prompt" required>
+          <el-input v-model="form.systemPrompt" type="textarea" :rows="4" placeholder="定义智能体角色、行为准则与输出风格" />
+        </el-form-item>
+        <el-row :gutter="14">
+          <el-col :span="12">
+            <el-form-item label="模型供应商">
+              <el-select v-model="form.providerId" clearable placeholder="默认系统供应商" style="width: 100%" @change="onProviderChange">
+                <el-option v-for="p in providers" :key="p.id" :label="`${p.name} (${p.defaultModel})`" :value="p.id" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="模型名称">
+              <el-input v-model="form.modelName" placeholder="如 glm-4-flash / deepseek-chat" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="14">
+          <el-col :span="12">
+            <el-form-item label="温度 (Temp)">
+              <el-slider v-model="form.temperature" :min="0" :max="1.5" :step="0.1" show-input />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="历史记忆条数">
+              <el-input-number v-model="form.maxHistory" :min="2" :max="60" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="启用内置工具">
+          <el-checkbox-group v-model="form.enabledTools">
+            <el-checkbox v-for="t in toolCatalog" :key="t.name" :value="t.name">
+              {{ t.label }} ({{ t.name }})
+            </el-checkbox>
+            <el-checkbox value="searchKnowledgeBase">知识库混合检索 (searchKnowledgeBase)</el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="绑定知识库">
+          <el-select v-model="form.kbIds" multiple clearable placeholder="可选：限定检索范围" style="width: 100%">
+            <el-option v-for="kb in kbs" :key="kb.id" :label="`${kb.name} (${kb.docCount} 篇)`" :value="kb.id" />
+          </el-select>
+        </el-form-item>
+        <el-row :gutter="14">
+          <el-col :span="12">
+            <el-form-item label="RAG Top-K">
+              <el-input-number v-model="form.ragTopK" :min="1" :max="15" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="相似度阈值">
+              <el-input-number v-model="form.ragThreshold" :min="0" :max="0.95" :step="0.05" :precision="2" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="挂载 MCP 服务">
+          <el-select v-model="form.mcpServerIds" multiple clearable placeholder="可选：接入外部 MCP 工具" style="width: 100%">
+            <el-option v-for="m in mcpServers" :key="m.id" :label="`${m.name} (${m.tools?.length || 0} 工具)`" :value="m.id" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import request from '../../api/request'
+
+const router = useRouter()
+const agents = ref([])
+const providers = ref([])
+const kbs = ref([])
+const mcpServers = ref([])
+const toolCatalog = ref([])
+const dialogVisible = ref(false)
+const editingId = ref(null)
+const saving = ref(false)
+
+const form = reactive({
+  name: '',
+  description: '',
+  systemPrompt: '',
+  providerId: null,
+  modelName: 'glm-4-flash',
+  temperature: 0.7,
+  maxHistory: 20,
+  enabledTools: ['getCurrentTime', 'calculate', 'queryCityInfo', 'getWeather', 'searchKnowledgeBase'],
+  kbIds: [],
+  mcpServerIds: [],
+  ragTopK: 5,
+  ragThreshold: 0.35,
+})
+
+onMounted(loadAll)
+
+async function loadAll() {
+  const [a, p, k, m, tc] = await Promise.all([
+    request.get('/agents'),
+    request.get('/providers'),
+    request.get('/kb/bases'),
+    request.get('/mcp'),
+    request.get('/chat/tools/catalog'),
+  ])
+  agents.value = a || []
+  providers.value = p || []
+  kbs.value = k || []
+  mcpServers.value = m || []
+  toolCatalog.value = tc || []
+}
+
+function openEditor(agent) {
+  if (agent && !agent.builtin) {
+    editingId.value = agent.id
+    Object.assign(form, {
+      name: agent.name,
+      description: agent.description || '',
+      systemPrompt: agent.systemPrompt || '',
+      providerId: agent.providerId,
+      modelName: agent.modelName || 'glm-4-flash',
+      temperature: agent.temperature ?? 0.7,
+      maxHistory: agent.maxHistory ?? 20,
+      enabledTools: [...(agent.enabledTools || [])],
+      kbIds: [...(agent.kbIds || [])],
+      mcpServerIds: [...(agent.mcpServerIds || [])],
+      ragTopK: agent.ragTopK ?? 5,
+      ragThreshold: agent.ragThreshold ?? 0.35,
+    })
+  } else if (agent && agent.builtin) {
+    editingId.value = null
+    Object.assign(form, {
+      name: `${agent.name}（副本）`,
+      description: agent.description || '',
+      systemPrompt: agent.systemPrompt || '',
+      providerId: agent.providerId,
+      modelName: agent.modelName || 'glm-4-flash',
+      temperature: agent.temperature ?? 0.7,
+      maxHistory: agent.maxHistory ?? 20,
+      enabledTools: [...(agent.enabledTools || [])],
+      kbIds: [...(agent.kbIds || [])],
+      mcpServerIds: [...(agent.mcpServerIds || [])],
+      ragTopK: agent.ragTopK ?? 5,
+      ragThreshold: agent.ragThreshold ?? 0.35,
+    })
+  } else {
+    editingId.value = null
+    Object.assign(form, {
+      name: '',
+      description: '',
+      systemPrompt: '你是一个专业、严谨的 AI 智能体助手。',
+      providerId: providers.value[0]?.id || null,
+      modelName: providers.value[0]?.defaultModel || 'glm-4-flash',
+      temperature: 0.7,
+      maxHistory: 20,
+      enabledTools: ['getCurrentTime', 'calculate', 'queryCityInfo', 'getWeather', 'searchKnowledgeBase'],
+      kbIds: [],
+      mcpServerIds: [],
+      ragTopK: 5,
+      ragThreshold: 0.35,
+    })
+  }
+  dialogVisible.value = true
+}
+
+function onProviderChange(pid) {
+  const p = providers.value.find((x) => x.id === pid)
+  if (p?.defaultModel) form.modelName = p.defaultModel
+}
+
+async function save() {
+  if (!form.name.trim()) {
+    ElMessage.warning('请填写智能体名称')
+    return
+  }
+  saving.value = true
+  try {
+    if (editingId.value) {
+      await request.put(`/agents/${editingId.value}`, form)
+    } else {
+      await request.post('/agents', form)
+    }
+    ElMessage.success('保存成功')
+    dialogVisible.value = false
+    await loadAll()
+  } finally {
+    saving.value = false
+  }
+}
+
+async function remove(agent) {
+  await ElMessageBox.confirm(`确认删除智能体「${agent.name}」吗？`, '提示', { type: 'warning' })
+  await request.delete(`/agents/${agent.id}`)
+  ElMessage.success('已删除')
+  await loadAll()
+}
+</script>
+
+<style scoped>
+.page-wrap {
+  height: 100%;
+  padding: 22px 26px;
+  overflow-y: auto;
+}
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+}
+.page-header h2 { font-size: 20px; font-weight: 700; }
+.page-header p { font-size: 13px; color: var(--text-sub); margin-top: 4px; }
+
+.agent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 16px;
+}
+.agent-card {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.card-top { display: flex; gap: 12px; align-items: center; }
+.card-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--primary-light);
+  color: var(--primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.card-name { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 15px; }
+.card-model { font-size: 12px; color: var(--text-sub); margin-top: 2px; }
+.card-desc {
+  font-size: 13px;
+  color: var(--text-sub);
+  line-height: 1.6;
+  min-height: 40px;
+}
+.card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.card-actions {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  gap: 8px;
+}
+</style>

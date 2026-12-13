@@ -1,28 +1,77 @@
 package com.agent.platform.controller;
 
+import com.agent.platform.common.Result;
+import com.agent.platform.service.QdrantClientService;
+import com.agent.platform.service.QwenEmbeddingService;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
-/**
- * 健康检查(阶段 0:验证骨架跑通)
- */
 @RestController
 @RequestMapping("/api")
 public class HealthController {
 
-    /**
-     * 健康检查接口:返回服务状态、应用名、服务器时间戳
-     * 用途:部署后探活 / 排查前端是否能连上后端
-     */
+    private final JdbcTemplate jdbcTemplate;
+    private final StringRedisTemplate redisTemplate;
+    private final QdrantClientService qdrantClient;
+    private final QwenEmbeddingService embeddingService;
+
+    public HealthController(JdbcTemplate jdbcTemplate,
+                            StringRedisTemplate redisTemplate,
+                            QdrantClientService qdrantClient,
+                            QwenEmbeddingService embeddingService) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.redisTemplate = redisTemplate;
+        this.qdrantClient = qdrantClient;
+        this.embeddingService = embeddingService;
+    }
+
     @GetMapping("/health")
-    public Map<String, Object> health() {
-        return Map.of(
-                "status", "ok",
-                "app", "agent-platform",
-                "time", System.currentTimeMillis()
-        );
+    public Result<Map<String, Object>> health() {
+        boolean mysqlOk = checkMysql();
+        boolean redisOk = checkRedis();
+        boolean qdrantOk = qdrantClient.isHealthy();
+
+        Map<String, Object> components = new LinkedHashMap<>();
+        components.put("mysql", mysqlOk ? "UP" : "DOWN");
+        components.put("redis", redisOk ? "UP" : "DOWN");
+        components.put("qdrant", qdrantOk ? "UP" : "DOWN");
+        components.put("embedding", Map.of(
+                "model", embeddingService.getModel(),
+                "dimensions", embeddingService.getDimensions(),
+                "configured", embeddingService.isConfigured()
+        ));
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("status", (mysqlOk && qdrantOk) ? "UP" : "DEGRADED");
+        data.put("app", "agent-platform");
+        data.put("version", "2.0.0");
+        data.put("components", components);
+        data.put("time", System.currentTimeMillis());
+        return Result.ok(data);
+    }
+
+    private boolean checkMysql() {
+        try {
+            Integer v = jdbcTemplate.queryForObject("SELECT 1", Integer.class);
+            return Integer.valueOf(1).equals(v);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean checkRedis() {
+        try {
+            var conn = redisTemplate.getConnectionFactory();
+            if (conn == null) return false;
+            return "PONG".equalsIgnoreCase(conn.getConnection().ping());
+        } catch (Exception e) {
+            return false;
+        }
     }
 }

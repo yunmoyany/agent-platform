@@ -1,0 +1,9 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.prebuilt
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prebuilt

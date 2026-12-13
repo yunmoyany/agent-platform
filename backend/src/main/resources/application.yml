@@ -1,59 +1,84 @@
 server:
-  # 后端服务端口(前端 Vite 开发服务器把 /api 代理到这里)
-  port: 8083
+  port: ${SERVER_PORT:8083}
 
 spring:
   application:
-    # 应用名(日志/监控中用于标识本服务)
     name: agent-platform
   datasource:
-    # MySQL 8 驱动
     driver-class-name: com.mysql.cj.jdbc.Driver
-    # 本地 agent_platform 库:utf8 编码、上海时区、关闭 SSL(本地开发)
-    url: jdbc:mysql://localhost:3306/agent_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    # 数据库账号密码支持通过环境变量注入（避免明文写进仓库）
-    username: ${DB_USERNAME:root}
-    password: ${DB_PASSWORD:}
+    url: ${DB_URL:jdbc:mysql://localhost:3306/agent_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}
+    username: ${DB_USERNAME:agent}
+    password: ${DB_PASSWORD:AgentDb#2026!}
+    hikari:
+      maximum-pool-size: 15
+      minimum-idle: 3
+      connection-timeout: 10000
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    baseline-version: 0
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:AgentRedis#2026!}
+      database: ${REDIS_DB:0}
+      timeout: 3000ms
   servlet:
     multipart:
-      # 知识库文档上传:单文件上限 5MB,单请求上限 10MB
-      max-file-size: 5MB
-      max-request-size: 10MB
+      max-file-size: 20MB
+      max-request-size: 25MB
   ai:
-    # 智谱 AI:OpenAI 兼容协议
+    # We construct dynamic OpenAiChatModel instances per provider in DynamicChatModelFactory
+    model:
+      chat: none
+      embedding: none
+      image: none
+      moderation: none
+      audio:
+        speech: none
+        transcription: none
     openai:
-      # 智谱 v4 端点(注意:实际请求路径由 AgentConfig 里的 /chat/completions 修正)
+      api-key: dynamic-provider-managed
       base-url: https://open.bigmodel.cn/api/paas/v4
-      # API Key 从环境变量 GLM_API_KEY 读取;未设置时默认为空字符串(启动不报错,调用模型时才失败)
-      api-key: ${GLM_API_KEY:}
-      chat:
-        options:
-          # 对话模型:glm-4-flash(免费档)
-          model: glm-4-flash
-          # 采样温度:0.7,兼顾稳定性与表达多样性
-          temperature: 0.7
 
-# 知识库(RAG)配置
-kb:
-  upload-dir: ./data/kb/uploads          # 上传文档保存目录
-  vector-store-path: ./data/kb/vector-store.json  # 向量库持久化文件
-  chunk-size: 300                         # 每个片段目标字数
-  chunk-overlap: 50                       # 片段重叠字数(保语义不丢)
-  embedding-service-url: http://localhost:8601/embed  # 本地 embedding 微服务
-  top-k: 3                                # 检索返回片段数
+app:
+  security:
+    jwt-secret: ${JWT_SECRET:AgentPlatformJwtSecretKeyForHS256SignatureAtLeast64BytesLong2026!}
+    jwt-expiration-seconds: ${JWT_EXPIRATION_SECONDS:86400}
+    crypto-secret: ${CRYPTO_SECRET:AgentPlatformAes256SecretKey2026}
+    rate-limit-chat-per-minute: ${RATE_LIMIT_CHAT_PER_MINUTE:30}
+  embedding:
+    base-url: ${EMBEDDING_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    api-key: ${EMBEDDING_API_KEY:}
+    model: ${EMBEDDING_MODEL:text-embedding-v4}
+    dimensions: ${EMBEDDING_DIMENSIONS:1024}
+    batch-size: 10
+  qdrant:
+    url: ${QDRANT_URL:http://localhost:6333}
+    collection: ${QDRANT_COLLECTION:agent_kb_chunks}
+  kb:
+    upload-dir: ${KB_UPLOAD_DIR:./data/kb/uploads}
+    default-chunk-size: 450
+    default-chunk-overlap: 80
+    default-top-k: 5
+    default-score-threshold: 0.35
+  bootstrap:
+    glm-api-key: ${GLM_API_KEY:}
+    deepseek-api-key: ${DEEPSEEK_API_KEY:}
+    openai-api-key: ${OPENAI_API_KEY:}
+    dashscope-chat-api-key: ${DASHSCOPE_CHAT_API_KEY:}
 
 mybatis-plus:
   configuration:
-    # 表字段下划线自动映射驼峰:created_time → createdTime
     map-underscore-to-camel-case: true
-    # 执行的 SQL 打印到控制台(开发期排查用)
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
   global-config:
     db-config:
-      # 主键自增策略(与实体类 @TableId(type = IdType.AUTO) 对应)
       id-type: auto
 
 logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-}] %logger{36} - %msg%n"
   level:
-    # 本项目包开 debug:对话流程、携带历史条数、检索结果等都会打日志
-    com.agent.platform: debug
+    com.agent.platform: info

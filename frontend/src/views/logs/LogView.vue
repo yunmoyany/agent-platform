@@ -1,43 +1,229 @@
 <template>
   <div class="log-page">
-    <!-- 工具调用日志表:智能体每次调用工具(如天气查询)的入参/结果/耗时都落在这里 -->
-    <!-- 注意:当前仅为界面骨架,logs 恒为空数组,后端日志接口尚未接入 -->
-    <div class="table-card">
-      <el-table :data="logs" stripe>
-        <el-table-column prop="id" label="ID" width="70" />
-        <el-table-column prop="toolName" label="工具名" width="160" />
-        <el-table-column prop="toolParams" label="入参" min-width="200" show-overflow-tooltip />
-        <el-table-column prop="toolResult" label="结果" min-width="200" show-overflow-tooltip />
-        <el-table-column prop="costTimeMs" label="耗时(ms)" width="110" />
-        <el-table-column prop="createdTime" label="调用时间" width="180" />
-      </el-table>
+    <div class="page-header">
+      <div>
+        <h2>可观测与工具审计台</h2>
+        <p>实时追踪智能体每一次内置工具 / RAG 检索 / MCP 外部工具调用的入参、结果、耗时与 Token 消耗</p>
+      </div>
+      <el-button @click="refreshAll">
+        <el-icon><Refresh /></el-icon> 刷新数据
+      </el-button>
     </div>
+
+    <!-- KPI Cards -->
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">工具调用总次数</div>
+        <div class="kpi-val">{{ stats.totalCalls ?? 0 }}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">调用成功率</div>
+        <div class="kpi-val green">{{ stats.successRate ?? 100 }}%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">平均执行耗时</div>
+        <div class="kpi-val">{{ stats.avgLatencyMs ?? 0 }} <small>ms</small></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">累计 Token 消耗</div>
+        <div class="kpi-val primary">{{ stats.totalTokens ?? 0 }}</div>
+        <div class="kpi-sub">in {{ stats.promptTokens ?? 0 }} / out {{ stats.completionTokens ?? 0 }}</div>
+      </div>
+    </div>
+
+    <!-- Top Tools -->
+    <div v-if="stats.topTools?.length" class="card top-tools">
+      <div class="card-title">高频工具排行</div>
+      <div class="top-pills">
+        <el-tag v-for="t in stats.topTools" :key="t.toolName" size="large" effect="light">
+          <strong>{{ t.toolName }}</strong> · {{ t.count }} 次
+        </el-tag>
+      </div>
+    </div>
+
+    <!-- Filter & Paginated Audit Table -->
+    <div class="card">
+      <div class="filter-bar">
+        <el-input v-model="filters.toolName" placeholder="按工具名搜索" clearable style="width: 220px" @keydown.enter="loadLogs(1)" />
+        <el-select v-model="filters.toolSource" placeholder="工具来源" clearable style="width: 140px" @change="loadLogs(1)">
+          <el-option label="内置工具" value="BUILTIN" />
+          <el-option label="RAG 检索" value="RAG" />
+          <el-option label="MCP 工具" value="MCP" />
+        </el-select>
+        <el-select v-model="filters.status" placeholder="执行状态" clearable style="width: 130px" @change="loadLogs(1)">
+          <el-option label="SUCCESS" value="SUCCESS" />
+          <el-option label="ERROR" value="ERROR" />
+        </el-select>
+        <el-button type="primary" @click="loadLogs(1)">查询</el-button>
+      </div>
+
+      <el-table :data="logs" stripe v-loading="loading">
+        <el-table-column prop="id" label="ID" width="70" />
+        <el-table-column prop="toolName" label="工具名" width="175" />
+        <el-table-column prop="toolSource" label="来源" width="100">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.toolSource === 'RAG' ? 'success' : row.toolSource === 'MCP' ? 'warning' : 'info'">
+              {{ row.toolSource }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="status" label="状态" width="95">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.status === 'SUCCESS' ? 'success' : 'danger'">{{ row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="costTimeMs" label="耗时 (ms)" width="105" />
+        <el-table-column prop="toolParams" label="入参摘要" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="traceId" label="TraceId" width="150" show-overflow-tooltip />
+        <el-table-column prop="createdTime" label="调用时间" width="170" />
+        <el-table-column label="详情" width="80" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="openDetail(row)">查看</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="pager">
+        <el-pagination
+          background
+          layout="total, prev, pager, next"
+          :total="total"
+          :page-size="pageSize"
+          :current-page="pageNum"
+          @current-change="loadLogs"
+        />
+      </div>
+    </div>
+
+    <el-drawer v-model="drawerVisible" title="工具调用审计详情" size="520px">
+      <div v-if="activeRow" class="detail-box">
+        <el-descriptions :column="1" border size="small">
+          <el-descriptions-item label="工具名">{{ activeRow.toolName }}</el-descriptions-item>
+          <el-descriptions-item label="来源">{{ activeRow.toolSource }}</el-descriptions-item>
+          <el-descriptions-item label="状态">{{ activeRow.status }}</el-descriptions-item>
+          <el-descriptions-item label="耗时">{{ activeRow.costTimeMs }} ms</el-descriptions-item>
+          <el-descriptions-item label="TraceId">{{ activeRow.traceId }}</el-descriptions-item>
+          <el-descriptions-item label="调用时间">{{ activeRow.createdTime }}</el-descriptions-item>
+        </el-descriptions>
+        <h4>工具入参</h4>
+        <pre class="json-pre">{{ activeRow.toolParams || '{}' }}</pre>
+        <h4>返回结果</h4>
+        <pre class="json-pre">{{ activeRow.toolResult || activeRow.errorMessage || '无' }}</pre>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
 <script setup>
-// 无接口调用:仅声明空数据源,表格结构先行
-import { ref } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
+import request from '../../api/request'
 
-// 阶段 0:界面骨架,阶段 5 接入工具日志 API
-// 工具调用日志列表(接入后端后填充;当前恒为空)
+const stats = ref({})
 const logs = ref([])
+const loading = ref(false)
+const pageNum = ref(1)
+const pageSize = ref(20)
+const total = ref(0)
+const drawerVisible = ref(false)
+const activeRow = ref(null)
+
+const filters = reactive({
+  toolName: '',
+  toolSource: '',
+  status: '',
+})
+
+onMounted(refreshAll)
+
+async function refreshAll() {
+  await Promise.all([loadStats(), loadLogs(1)])
+}
+
+async function loadStats() {
+  stats.value = (await request.get('/logs/stats')) || {}
+}
+
+async function loadLogs(page = 1) {
+  pageNum.value = page
+  loading.value = true
+  try {
+    const res = await request.get('/logs/tools', {
+      params: {
+        toolName: filters.toolName || undefined,
+        toolSource: filters.toolSource || undefined,
+        status: filters.status || undefined,
+        page: pageNum.value,
+        size: pageSize.value,
+      },
+    })
+    logs.value = res?.records || []
+    total.value = res?.total || 0
+  } finally {
+    loading.value = false
+  }
+}
+
+function openDetail(row) {
+  activeRow.value = row
+  drawerVisible.value = true
+}
 </script>
 
 <style scoped>
-/* 页面容器:撑满内容区 */
 .log-page {
   height: 100%;
-  padding: 16px;
+  padding: 22px 26px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
+.page-header { display: flex; justify-content: space-between; align-items: center; }
+.page-header h2 { font-size: 20px; font-weight: 700; }
+.page-header p { font-size: 13px; color: var(--text-sub); margin-top: 4px; }
 
-/* 表格卡片:白底圆角 + 内部滚动 */
-.table-card {
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+}
+.kpi-card {
   background: #fff;
-  border-radius: 6px;
-  padding: 14px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
-  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+}
+.kpi-label { font-size: 12.5px; color: var(--text-sub); }
+.kpi-val { font-size: 28px; font-weight: 800; margin-top: 8px; }
+.kpi-val.green { color: #16a34a; }
+.kpi-val.primary { color: var(--primary); }
+.kpi-val small { font-size: 14px; font-weight: 500; color: var(--text-sub); }
+.kpi-sub { font-size: 11.5px; color: var(--text-sub); margin-top: 4px; }
+
+.card {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+}
+.card-title { font-weight: 700; font-size: 14px; margin-bottom: 10px; }
+.top-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.filter-bar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.pager { margin-top: 14px; display: flex; justify-content: flex-end; }
+
+.detail-box h4 { margin: 16px 0 6px; font-size: 13.5px; }
+.json-pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 12px;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+  max-height: 280px;
   overflow-y: auto;
 }
 </style>

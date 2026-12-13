@@ -1,149 +1,269 @@
 <template>
-  <!-- 整体布局:左侧固定侧边栏 + 右侧内容区 -->
-  <el-container class="layout">
-    <!-- 侧边栏:logo + 菜单 -->
-    <el-aside width="220px" class="sidebar">
-      <!-- 平台 Logo 区:渐变图标 + 中英文名称 -->
-      <div class="logo">
-        <div class="logo-icon">
-          <el-icon :size="20"><MagicStick /></el-icon>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <el-icon :size="20"><Cpu /></el-icon>
         </div>
-        <div class="logo-text">
-          <span class="logo-name">智能体平台</span>
-          <span class="logo-sub">Agent Platform</span>
+        <div class="brand-meta">
+          <div class="brand-name">Agent Platform</div>
+          <div class="brand-sub">v2.0 · Spring AI + RAG</div>
         </div>
       </div>
-      <!-- 导航菜单:router 模式,点击即跳转路由;default-active 跟随当前路径高亮 -->
-      <el-menu
-        router
-        :default-active="$route.path"
-        class="side-menu"
-        background-color="transparent"
-        text-color="var(--sidebar-text)"
-        active-text-color="#ffffff"
-      >
-        <!-- 菜单项 index 即路由路径,与 router/index.js 中的路由一一对应 -->
-        <el-menu-item index="/chat">
-          <el-icon><ChatDotRound /></el-icon>
-          <span>智能体对话</span>
-        </el-menu-item>
-        <el-menu-item index="/knowledge">
-          <el-icon><Collection /></el-icon>
-          <span>知识库</span>
-        </el-menu-item>
-        <el-menu-item index="/logs">
-          <el-icon><Tickets /></el-icon>
-          <span>工具日志</span>
-        </el-menu-item>
-      </el-menu>
-      <!-- 侧边栏底部版本信息 -->
-      <div class="sidebar-footer">v1.0 · 本地运行</div>
-    </el-aside>
 
-    <!-- 主内容区 -->
-    <el-main class="main">
-      <!-- 子页面渲染出口:chat 对话页 / knowledge 知识库页 / logs 日志页 -->
+      <nav class="nav-list">
+        <router-link
+          v-for="item in navItems"
+          :key="item.path"
+          :to="item.path"
+          class="nav-item"
+          :class="{ active: route.path === item.path }"
+        >
+          <el-icon :size="18"><component :is="item.icon" /></el-icon>
+          <span>{{ item.label }}</span>
+        </router-link>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="health-pill" :class="healthStatus === 'UP' ? 'ok' : 'warn'">
+          <span class="dot" />
+          <span>{{ healthText }}</span>
+        </div>
+
+        <div class="user-card">
+          <div class="user-avatar">{{ userInitial }}</div>
+          <div class="user-info">
+            <div class="user-name">{{ authStore.user?.nickname || authStore.user?.username || '用户' }}</div>
+            <div class="user-role">{{ authStore.user?.role || 'USER' }}</div>
+          </div>
+          <el-tooltip content="退出登录" placement="top">
+            <button class="logout-btn" @click="handleLogout">
+              <el-icon><SwitchButton /></el-icon>
+            </button>
+          </el-tooltip>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
       <router-view />
-    </el-main>
-  </el-container>
+    </main>
+  </div>
 </template>
 
 <script setup>
-// 纯布局组件:无业务状态,仅负责侧边导航与子路由出口
+import { ref, computed, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '../stores/auth'
+import request from '../api/request'
+
+const route = useRoute()
+const router = useRouter()
+const authStore = useAuthStore()
+
+const healthStatus = ref('UP')
+const healthText = ref('MySQL · Redis · Qdrant')
+
+const navItems = [
+  { path: '/chat', label: '对话工作台', icon: 'ChatDotRound' },
+  { path: '/agents', label: 'Agent 工坊', icon: 'MagicStick' },
+  { path: '/knowledge', label: '知识库 RAG', icon: 'Collection' },
+  { path: '/logs', label: '可观测审计', icon: 'DataAnalysis' },
+  { path: '/settings', label: '模型与 MCP', icon: 'Setting' },
+]
+
+const userInitial = computed(() => {
+  const n = authStore.user?.nickname || authStore.user?.username || 'U'
+  return n.slice(0, 1).toUpperCase()
+})
+
+onMounted(async () => {
+  try {
+    if (!authStore.user) await authStore.fetchMe()
+    const h = await request.get('/health')
+    healthStatus.value = h?.status || 'UP'
+    const emb = h?.components?.embedding?.model || 'text-embedding-v4'
+    healthText.value = `${h?.status === 'UP' ? '服务正常' : '部分降级'} · ${emb}`
+  } catch {
+    healthStatus.value = 'WARN'
+    healthText.value = '状态检测失败'
+  }
+})
+
+async function handleLogout() {
+  await authStore.logout()
+  router.replace('/login')
+}
 </script>
 
 <style scoped>
-/* ========== 整体布局 ========== */
-.layout {
+.app-shell {
+  display: flex;
+  width: 100%;
   height: 100%;
+  overflow: hidden;
 }
 
-/* ========== 侧边栏 ========== */
 .sidebar {
-  background: linear-gradient(180deg, #0b1220 0%, #111c33 100%);
+  width: 224px;
+  background: #0f172a;
+  color: #e2e8f0;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid rgba(148, 163, 184, 0.08);
+  padding: 18px 14px;
+  flex-shrink: 0;
 }
 
-/* ========== Logo ========== */
-.logo {
+.brand {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 20px 18px 16px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+  padding: 4px 6px 20px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 14px;
 }
 
-.logo-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+.brand-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
   background: var(--primary-grad);
   display: flex;
   align-items: center;
   justify-content: center;
   color: #fff;
-  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.45);
-  flex-shrink: 0;
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.45);
 }
 
-.logo-text {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.25;
-}
-
-.logo-name {
-  color: #fff;
+.brand-name {
   font-size: 15px;
   font-weight: 700;
-  letter-spacing: 0.5px;
+  color: #fff;
 }
 
-.logo-sub {
-  color: #64748b;
-  font-size: 10px;
-  letter-spacing: 1px;
-  text-transform: uppercase;
+.brand-sub {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-top: 2px;
 }
 
-/* ========== 侧边菜单(含 Element Plus 内部结构样式覆盖,:deep 穿透 scoped) ========== */
-.side-menu {
-  border-right: none;
+.nav-list {
   flex: 1;
-  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.side-menu :deep(.el-menu-item) {
-  height: 44px;
-  margin: 4px 12px;
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
   border-radius: 10px;
-  font-size: 13.5px;
-  transition: all 0.2s ease;
+  color: #94a3b8;
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 500;
+  transition: all 0.16s ease;
 }
 
-.side-menu :deep(.el-menu-item.is-active) {
+.nav-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #f8fafc;
+}
+
+.nav-item.active {
   background: var(--primary-grad);
-  border-radius: 10px;
-  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.35);
 }
 
-.side-menu :deep(.el-menu-item:hover) {
+.sidebar-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.health-pill {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+}
+.health-pill .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex-shrink: 0;
+}
+.health-pill.warn .dot {
+  background: #f59e0b;
+}
+
+.user-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.06);
 }
 
-/* 侧边栏底部版本信息 */
-.sidebar-footer {
-  padding: 14px 18px;
-  color: #475569;
-  font-size: 11px;
+.user-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: #334155;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 13px;
 }
 
-/* ========== 主内容区(页面自身负责内边距与滚动) ========== */
-.main {
-  padding: 0;
-  background: var(--app-bg);
+.user-info {
+  flex: 1;
+  min-width: 0;
+}
+.user-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f8fafc;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-role {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.logout-btn {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  padding: 6px;
+  border-radius: 6px;
+}
+.logout-btn:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.main-content {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-page);
 }
 </style>

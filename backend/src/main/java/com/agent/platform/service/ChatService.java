@@ -1,93 +1,288 @@
 package com.agent.platform.service;
 
+import com.agent.platform.common.TraceIdFilter;
+import com.agent.platform.dto.ChatRequest;
+import com.agent.platform.entity.AiAgent;
+import com.agent.platform.entity.AiMessage;
+import com.agent.platform.entity.AiModelProvider;
 import com.agent.platform.entity.AiSession;
 import com.agent.platform.tool.AgentTools;
-import com.agent.platform.tool.KnowledgeTools;
+import com.agent.platform.tool.ObservableToolCallback;
+import com.agent.platform.tool.ToolExecutionContext;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.metadata.Usage;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.support.ToolCallbacks;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.definition.DefaultToolDefinition;
+import org.springframework.ai.tool.definition.ToolDefinition;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
-import java.util.List;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 对话服务(阶段 3:接入会话记忆;阶段 4:接入知识库工具)
- *
- * 一次完整对话的生命周期:
- *   1. 定位/创建会话(多会话)
- *   2. 从数据库取最近 N 条历史 → 拼进 prompt(记忆生效)
- *   3. 用户消息落库(重启不丢)
- *   4. 流式调用模型(带工具调用能力,ReAct 循环)
- *   5. AI 回答流式回显给前端,同时完整落库
- *
- * 工具调用注册在 .tools(agentTools, knowledgeTools),Spring AI 自动完成 ReAct 循环:
- *   模型说"我要调 queryCityInfo(武汉)" → 框架执行 → 结果回填 → 模型再组织回答
+ * Full-lifecycle Agent Chat Orchestrator:
+ *   1. Resolves Agent profile (System Prompt, Model, Tools, MCP Servers, Knowledge Bases)
+ *   2. Loads sliding-window history strictly BEFORE current user message (fixes v1 duplicate-prompt bug)
+ *   3. Wraps every Built-in / RAG / MCP tool with ObservableToolCallback
+ *   4. Streams structured SSE events: meta -> tool_start/tool_end/citation -> token -> done/error
+ *   5. Persists full assistant reply with tool_calls_json, citations_json, tokens & latency
  */
 @Slf4j
 @Service
 public class ChatService {
 
-    /** Spring AI 对话门面:所有模型调用(普通/流式/带工具)都经由它 */
-    private final ChatClient chatClient;
-    /** 业务工具集:时间、计算器、查库、天气(ReAct 循环里可被模型调用的工具) */
-    private final AgentTools agentTools;
-    /** 知识库检索工具:模型自主决定何时检索 RAG 内容 */
-    private final KnowledgeTools knowledgeTools;
-    /** 会话记忆服务:历史消息读写、上下文组装 */
+    private final AgentService agentService;
+    private final ModelProviderService providerService;
+    private final DynamicChatModelFactory chatModelFactory;
     private final HistoryService historyService;
+    private final KnowledgeBaseService kbService;
+    private final McpClientService mcpClientService;
+    private final ToolLogService toolLogService;
+    private final AgentTools agentTools;
+    private final ObjectMapper objectMapper;
 
-    /** 构造器注入:对话客户端 + 两组工具 + 历史服务 */
-    public ChatService(ChatClient chatClient, AgentTools agentTools,
-                       KnowledgeTools knowledgeTools, HistoryService historyService) {
-        this.chatClient = chatClient;
-        this.agentTools = agentTools;
-        this.knowledgeTools = knowledgeTools;
+    public ChatService(AgentService agentService,
+                       ModelProviderService providerService,
+                       DynamicChatModelFactory chatModelFactory,
+                       HistoryService historyService,
+                       KnowledgeBaseService kbService,
+                       McpClientService mcpClientService,
+                       ToolLogService toolLogService,
+                       AgentTools agentTools,
+                       ObjectMapper objectMapper) {
+        this.agentService = agentService;
+        this.providerService = providerService;
+        this.chatModelFactory = chatModelFactory;
         this.historyService = historyService;
+        this.kbService = kbService;
+        this.mcpClientService = mcpClientService;
+        this.toolLogService = toolLogService;
+        this.agentTools = agentTools;
+        this.objectMapper = objectMapper;
     }
 
-    /**
-     * 流式对话(带会话记忆 + 工具调用)
-     *
-     * @param message   用户输入
-     * @param sessionId 会话 ID,为空则自动新建会话
-     */
-    public Flux<String> chatStream(String message, Long sessionId) {
-        // 1. 会话兜底:前端没传 sessionId(或传了不存在的)就新建
-        Long sid = sessionId;
-        if (sid == null || historyService.getSession(sid) == null) {
-            sid = historyService.createSession().getId();
-            log.info("自动新建会话: id={}", sid);
+    public Flux<ServerSentEvent<Object>> chatStream(Long userId, ChatRequest req) {
+        String traceId = MDC.get(TraceIdFilter.TRACE_ID_KEY);
+        if (traceId == null) traceId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        final String finalTraceId = traceId;
+        final long startMs = System.currentTimeMillis();
+
+        // 1. Resolve Agent & Model Provider
+        AiAgent agent = agentService.resolveForChat(userId, req.getAgentId());
+        Long providerId = req.getProviderId() != null ? req.getProviderId() : agent.getProviderId();
+        AiModelProvider provider = providerService.resolveProvider(userId, providerId);
+        String effectiveModel = (req.getModelName() != null && !req.getModelName().isBlank())
+                ? req.getModelName().trim()
+                : (agent.getModelName() != null && !agent.getModelName().isBlank()
+                ? agent.getModelName() : provider.getDefaultModel());
+
+        // 2. Ensure Session exists (user-scoped)
+        AiSession session = historyService.getOwnedSession(userId, req.getSessionId());
+        if (session == null) {
+            session = historyService.createSession(userId, agent.getId(), effectiveModel);
         }
-        // lambda(doOnComplete/doOnError)里要引用会话 ID,需要 effectively final,故拷贝一份
-        final Long finalSid = sid;
+        final Long sessionId = session.getId();
 
-        // 2. 用户消息落库(首条消息会自动生成会话标题)
-        historyService.appendMessage(finalSid, "user", message);
+        // 3. Persist current user message & load strictly PRIOR history (fixes v1 duplicate user message bug!)
+        AiMessage userMsg = historyService.appendUserMessage(userId, sessionId, req.getMessage(), agent.getId(), effectiveModel);
+        int maxHistory = agent.getMaxHistory() == null ? 20 : agent.getMaxHistory();
+        List<Message> history = historyService.buildHistory(sessionId, maxHistory, userMsg.getId());
 
-        // 3. 组装最近 20 条历史作为上下文(记忆生效的关键一步)
-        List<Message> history = historyService.buildHistory(finalSid, 20);
-        log.info("会话 {} 携带历史 {} 条", finalSid, history.size());
+        // 4. Create reactive SSE sink & per-turn observability context
+        Sinks.Many<ServerSentEvent<Object>> sink = Sinks.many().unicast().onBackpressureBuffer();
+        ToolExecutionContext ctx = new ToolExecutionContext(userId, sessionId, finalTraceId, sink);
 
-        // 4. 流式调用:历史消息 + 当前问题 + 工具集
-        StringBuilder full = new StringBuilder();
-        return chatClient.prompt()
-                .messages(history.toArray(new Message[0]))  // 之前的多轮对话
-                .user(message)                               // 当前这轮问题
-                .tools(agentTools, knowledgeTools)           // ⚡ 注册工具集:模型可自主决定调用
-                .stream()
-                .content()                                   // Flux<String>:每个元素是一个增量片段
-                .doOnNext(full::append)
-                // 5. 流结束后把完整回答落库(流式片段拼起来才是全文)
-                .doOnComplete(() -> {
-                    historyService.appendMessage(finalSid, "assistant", full.toString());
-                    log.info("会话 {} 回答已完成并落库,共 {} 字", finalSid, full.length());
-                })
-                // 出错也留痕:把错误信息记成一条 assistant 消息,方便前端复原
-                .doOnError(e -> {
-                    log.error("会话 {} 回答失败: {}", finalSid, e.getMessage());
-                    historyService.appendMessage(finalSid, "assistant",
-                            "抱歉,AI 请求失败:" + e.getMessage());
-                });
+        // Immediately emit `meta` so frontend syncs sessionId & model cleanly
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("sessionId", sessionId);
+        meta.put("agentId", agent.getId());
+        meta.put("agentName", agent.getName());
+        meta.put("model", effectiveModel);
+        meta.put("provider", provider.getName());
+        meta.put("traceId", finalTraceId);
+        ctx.emit("meta", meta);
+
+        // 5. Build observable ToolCallbacks (Built-in + RAG + MCP)
+        List<ToolCallback> callbacks = buildTurnTools(userId, agent, ctx);
+        ChatClient chatClient = chatModelFactory.createChatClient(provider, effectiveModel, agent.getTemperature());
+
+        StringBuilder fullText = new StringBuilder();
+        AtomicInteger promptTokens = new AtomicInteger(0);
+        AtomicInteger completionTokens = new AtomicInteger(0);
+
+        ChatClient.ChatClientRequestSpec promptSpec = chatClient.prompt();
+        if (agent.getSystemPrompt() != null && !agent.getSystemPrompt().isBlank()) {
+            promptSpec.system(agent.getSystemPrompt());
+        }
+        if (!history.isEmpty()) {
+            promptSpec.messages(history);
+        }
+        promptSpec.user(req.getMessage());
+        if (!callbacks.isEmpty()) {
+            promptSpec.toolCallbacks(callbacks);
+        }
+
+        // Run model stream on boundedElastic so blocking tool/HTTP calls never stall event loop
+        Flux<ChatResponse> modelFlux = promptSpec.stream().chatResponse().subscribeOn(Schedulers.boundedElastic());
+
+        modelFlux.subscribe(
+                chatResp -> {
+                    if (chatResp.getMetadata() != null && chatResp.getMetadata().getUsage() != null) {
+                        Usage usage = chatResp.getMetadata().getUsage();
+                        if (usage.getPromptTokens() != null && usage.getPromptTokens() > 0) {
+                            promptTokens.set(usage.getPromptTokens());
+                        }
+                        if (usage.getCompletionTokens() != null && usage.getCompletionTokens() > 0) {
+                            completionTokens.set(usage.getCompletionTokens());
+                        }
+                    }
+                    if (chatResp.getResult() != null && chatResp.getResult().getOutput() != null) {
+                        String delta = chatResp.getResult().getOutput().getText();
+                        if (delta != null && !delta.isEmpty()) {
+                            fullText.append(delta);
+                            ctx.emit("token", Map.of("content", delta));
+                        }
+                    }
+                },
+                err -> {
+                    long latency = System.currentTimeMillis() - startMs;
+                    String msg = err.getMessage() == null ? "模型请求异常" : err.getMessage();
+                    log.error("Chat stream error [session={}, trace={}]: {}", sessionId, finalTraceId, msg);
+                    String persistedText = !fullText.isEmpty() ? fullText.toString() : ("抱歉，请求失败: " + msg);
+                    historyService.appendAssistantMessage(userId, sessionId, persistedText,
+                            toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
+                            promptTokens.get(), completionTokens.get(), latency);
+                    ctx.emit("error", Map.of("code", 5001, "message", msg));
+                    sink.tryEmitComplete();
+                },
+                () -> {
+                    long latency = System.currentTimeMillis() - startMs;
+                    int pTok = promptTokens.get();
+                    int cTok = completionTokens.get();
+                    // Fallback token estimate if provider omits stream usage
+                    if (pTok == 0 && cTok == 0) {
+                        pTok = Math.max(1, req.getMessage().length() / 2);
+                        cTok = Math.max(1, fullText.length() / 2);
+                    }
+                    AiMessage saved = historyService.appendAssistantMessage(
+                            userId, sessionId, fullText.toString(),
+                            toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
+                            pTok, cTok, latency);
+
+                    Map<String, Object> donePayload = new LinkedHashMap<>();
+                    donePayload.put("sessionId", sessionId);
+                    donePayload.put("messageId", saved == null ? null : saved.getId());
+                    donePayload.put("promptTokens", pTok);
+                    donePayload.put("completionTokens", cTok);
+                    donePayload.put("totalTokens", pTok + cTok);
+                    donePayload.put("latencyMs", latency);
+                    ctx.emit("done", donePayload);
+                    sink.tryEmitComplete();
+                }
+        );
+
+        return sink.asFlux();
+    }
+
+    private List<ToolCallback> buildTurnTools(Long userId, AiAgent agent, ToolExecutionContext ctx) {
+        List<ToolCallback> result = new ArrayList<>();
+
+        // 1. Built-in @Tool callbacks filtered by Agent's enabledTools
+        Set<String> enabledBuiltins = new HashSet<>(agentService.parseStringList(agent.getEnabledToolsJson()));
+        if (!enabledBuiltins.isEmpty()) {
+            for (ToolCallback cb : ToolCallbacks.from(agentTools)) {
+                if (enabledBuiltins.contains(cb.getToolDefinition().name())) {
+                    result.add(new ObservableToolCallback(cb, "BUILTIN", ctx, toolLogService));
+                }
+            }
+        }
+
+        // 2. Dynamic RAG Tool (bound to this Agent's knowledge bases + threshold)
+        List<Long> kbIds = agentService.parseLongList(agent.getKbIdsJson());
+        if (enabledBuiltins.contains("searchKnowledgeBase") || !kbIds.isEmpty()) {
+            int topK = agent.getRagTopK() == null ? 5 : agent.getRagTopK();
+            double threshold = agent.getRagThreshold() == null ? 0.35 : agent.getRagThreshold();
+            ToolCallback ragCb = createRagToolCallback(userId, kbIds, topK, threshold, ctx);
+            result.add(new ObservableToolCallback(ragCb, "RAG", ctx, toolLogService));
+        }
+
+        // 3. External MCP Server Tools
+        List<Long> mcpIds = agentService.parseLongList(agent.getMcpServerIdsJson());
+        if (!mcpIds.isEmpty()) {
+            for (ToolCallback mcpCb : mcpClientService.buildToolCallbacks(userId, mcpIds)) {
+                result.add(new ObservableToolCallback(mcpCb, "MCP", ctx, toolLogService));
+            }
+        }
+
+        return result;
+    }
+
+    private ToolCallback createRagToolCallback(Long userId, List<Long> kbIds, int topK, double threshold,
+                                               ToolExecutionContext ctx) {
+        String schema = """
+                {"type":"object","properties":{"query":{"type":"string","description":"用于知识库混合检索的关键词或完整问题"}},"required":["query"]}
+                """;
+        ToolDefinition def = DefaultToolDefinition.builder()
+                .name("searchKnowledgeBase")
+                .description("混合检索平台知识库（千问向量 + 关键词 RRF 融合），返回高相关度文档片段与来源。当问题涉及已上传文档或内部资料时必须调用。")
+                .inputSchema(schema)
+                .build();
+
+        return new ToolCallback() {
+            @Override
+            public ToolDefinition getToolDefinition() {
+                return def;
+            }
+
+            @Override
+            public String call(String toolInput) {
+                String query = extractQueryParam(toolInput);
+                List<HybridSearchFusion.FusedHit> hits = kbService.search(
+                        userId, kbIds.isEmpty() ? null : kbIds, query, topK, threshold, "HYBRID");
+                if (hits.isEmpty()) {
+                    return "知识库中未检索到达到相关度阈值的内容。";
+                }
+                ctx.recordCitations(hits);
+                StringBuilder sb = new StringBuilder("知识库检索命中结果（按综合相关度排序）:\n");
+                for (int i = 0; i < hits.size(); i++) {
+                    HybridSearchFusion.FusedHit h = hits.get(i);
+                    sb.append(i + 1)
+                            .append(". [来源: ").append(h.getFilename())
+                            .append(" #").append(h.getChunkIndex())
+                            .append(" | 相关度 ").append(Math.round(h.getScore() * 100)).append("%] ")
+                            .append(h.getContent()).append("\n");
+                }
+                return sb.toString().trim();
+            }
+        };
+    }
+
+    private String extractQueryParam(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) return "";
+        try {
+            JsonNode n = objectMapper.readTree(rawJson);
+            if (n.has("query")) return n.get("query").asText();
+        } catch (Exception ignored) {
+        }
+        return rawJson;
+    }
+
+    private String toJsonSafe(Object obj) {
+        try {
+            return objectMapper.writeValueAsString(obj);
+        } catch (Exception e) {
+            return "[]";
+        }
     }
 }

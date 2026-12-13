@@ -1,52 +1,73 @@
 package com.agent.platform.controller;
 
+import com.agent.platform.common.Result;
+import com.agent.platform.entity.AiChunk;
 import com.agent.platform.entity.AiDocument;
-import com.agent.platform.service.KnowledgeService;
+import com.agent.platform.entity.AiKnowledgeBase;
+import com.agent.platform.security.SecurityUtils;
+import com.agent.platform.service.HybridSearchFusion;
+import com.agent.platform.service.KnowledgeBaseService;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.Map;
 
-/**
- * 知识库接口(阶段 4:上传 / 列表 / 删除 / 检索)
- */
 @RestController
 @RequestMapping("/api/kb")
 public class KbController {
 
-    /** 知识库业务逻辑(上传切分、向量检索、删除) */
-    private final KnowledgeService knowledgeService;
+    private final KnowledgeBaseService kbService;
 
-    /** 构造器注入 KnowledgeService */
-    public KbController(KnowledgeService knowledgeService) {
-        this.knowledgeService = knowledgeService;
+    public KbController(KnowledgeBaseService kbService) {
+        this.kbService = kbService;
     }
 
-    /** 上传文档(txt/md),上传后自动切分 + 向量化入库 */
-    @PostMapping("/upload")
-    public AiDocument upload(@RequestParam("file") MultipartFile file) throws IOException {
-        return knowledgeService.upload(file);
+    @GetMapping("/bases")
+    public Result<List<AiKnowledgeBase>> listBases() {
+        return Result.ok(kbService.listKbs(SecurityUtils.currentUserId()));
     }
 
-    /** 文档列表 */
-    @GetMapping("/list")
-    public List<AiDocument> list() {
-        return knowledgeService.list();
+    @PostMapping("/bases")
+    public Result<AiKnowledgeBase> createBase(@RequestBody KnowledgeBaseService.SaveKbReq req) {
+        return Result.ok(kbService.createKb(SecurityUtils.currentUserId(), req));
     }
 
-    /** 删除文档(向量 + 记录一起删) */
-    @DeleteMapping("/{id}")
-    public Map<String, Object> delete(@PathVariable Long id) {
-        knowledgeService.delete(id);
-        return Map.of("ok", true);
+    @DeleteMapping("/bases/{kbId}")
+    public Result<Void> deleteBase(@PathVariable Long kbId) {
+        kbService.deleteKb(SecurityUtils.currentUserId(), kbId);
+        return Result.ok();
     }
 
-    /** 语义检索(前端"测试检索"用,智能体内部走 searchKnowledgeBase 工具) */
+    @PostMapping("/bases/{kbId}/upload")
+    public Result<AiDocument> upload(@PathVariable Long kbId,
+                                     @RequestParam("file") MultipartFile file) throws IOException {
+        return Result.ok(kbService.uploadDocument(SecurityUtils.currentUserId(), kbId, file));
+    }
+
+    @GetMapping("/documents")
+    public Result<List<AiDocument>> listDocs(@RequestParam(value = "kbId", required = false) Long kbId) {
+        return Result.ok(kbService.listDocuments(SecurityUtils.currentUserId(), kbId));
+    }
+
+    @GetMapping("/documents/{docId}/chunks")
+    public Result<List<AiChunk>> listChunks(@PathVariable Long docId) {
+        return Result.ok(kbService.listChunks(SecurityUtils.currentUserId(), docId));
+    }
+
+    @DeleteMapping("/documents/{docId}")
+    public Result<Void> deleteDoc(@PathVariable Long docId) {
+        kbService.deleteDocument(SecurityUtils.currentUserId(), docId);
+        return Result.ok();
+    }
+
     @GetMapping("/search")
-    public List<KnowledgeService.KbHit> search(@RequestParam("q") String q,
-                                               @RequestParam(value = "topK", defaultValue = "3") int topK) {
-        return knowledgeService.search(q, topK);
+    public Result<List<HybridSearchFusion.FusedHit>> search(
+            @RequestParam("q") String q,
+            @RequestParam(value = "kbIds", required = false) List<Long> kbIds,
+            @RequestParam(value = "topK", defaultValue = "5") int topK,
+            @RequestParam(value = "threshold", defaultValue = "0.35") double threshold,
+            @RequestParam(value = "mode", defaultValue = "HYBRID") String mode) {
+        return Result.ok(kbService.search(SecurityUtils.currentUserId(), kbIds, q, topK, threshold, mode));
     }
 }
