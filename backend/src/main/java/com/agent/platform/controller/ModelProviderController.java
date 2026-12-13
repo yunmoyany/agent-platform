@@ -39,6 +39,11 @@ public class ModelProviderController {
         return Result.ok(providerService.update(SecurityUtils.currentUserId(), id, req));
     }
 
+    @PostMapping("/{id}/test")
+    public Result<Map<String, Object>> test(@PathVariable Long id) {
+        return Result.ok(providerService.testConnectivity(SecurityUtils.currentUserId(), id));
+    }
+
     @DeleteMapping("/{id}")
     public Result<Void> delete(@PathVariable Long id) {
         providerService.delete(SecurityUtils.currentUserId(), id);

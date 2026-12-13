@@ -182,6 +182,9 @@ public class ChatService {
                             userId, sessionId, fullText.toString(),
                             toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
                             pTok, cTok, latency);
+                    if (saved != null) {
+                        toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
+                    }
 
                     Map<String, Object> donePayload = new LinkedHashMap<>();
                     donePayload.put("sessionId", sessionId);
@@ -214,12 +217,13 @@ public class ChatService {
             }
         }
 
-        // 2. Dynamic RAG Tool (bound to this Agent's knowledge bases + threshold)
-        List<Long> kbIds = agentService.parseLongList(agent.getKbIdsJson());
-        if (enabledBuiltins.contains("searchKnowledgeBase") || !kbIds.isEmpty()) {
+        // 2. Dynamic RAG Tool (strict multi-tenant KB scoping: built-in agents search current user's own KBs)
+        List<Long> configuredKbIds = agentService.parseLongList(agent.getKbIdsJson());
+        List<Long> ownedKbIds = kbService.filterOwnedKbIds(userId, configuredKbIds);
+        if (enabledBuiltins.contains("searchKnowledgeBase") || !ownedKbIds.isEmpty()) {
             int topK = agent.getRagTopK() == null ? 5 : agent.getRagTopK();
             double threshold = agent.getRagThreshold() == null ? 0.35 : agent.getRagThreshold();
-            ToolCallback ragCb = createRagToolCallback(userId, kbIds, topK, threshold, ctx);
+            ToolCallback ragCb = createRagToolCallback(userId, ownedKbIds, topK, threshold, ctx);
             result.add(new ObservableToolCallback(ragCb, "RAG", approvalTools.contains("searchKnowledgeBase"),
                     ctx, toolLogService, hitlApprovalService));
         }

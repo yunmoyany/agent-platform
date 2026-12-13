@@ -46,6 +46,21 @@ public class ToolLogService {
         }
     }
 
+    public void backfillMessageId(Long userId, Long sessionId, String traceId, Long messageId) {
+        if (messageId == null || traceId == null || traceId.isBlank()) return;
+        try {
+            toolLogMapper.update(null,
+                    Wrappers.<AiToolLog>lambdaUpdate()
+                            .eq(AiToolLog::getUserId, userId)
+                            .eq(AiToolLog::getSessionId, sessionId)
+                            .eq(AiToolLog::getTraceId, traceId)
+                            .isNull(AiToolLog::getMessageId)
+                            .set(AiToolLog::getMessageId, messageId));
+        } catch (Exception e) {
+            log.warn("Failed to backfill messageId on ai_tool_log: {}", e.getMessage());
+        }
+    }
+
     public Page<AiToolLog> queryLogs(Long userId, String toolName, String toolSource,
                                      String status, int pageNum, int pageSize) {
         var wrapper = Wrappers.<AiToolLog>lambdaQuery()

@@ -1,2 +1,0 @@
-# 本地 embedding 推理库:自带 ONNX Runtime,首次使用时自动下载 BAAI/bge-small-zh-v1.5 模型
-fastembed>=0.8.0

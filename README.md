@@ -1,4 +1,6 @@
-# Agent Platform v2.0 · 全栈可观测 AI 智能体平台
+# Agent Platform v2.3 · 全栈可观测 AI 智能体平台
+
+[![CI](https://github.com/yunmoyany/agent-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/agent-platform/actions/workflows/ci.yml)
 
 基于 **Java 21 + Spring Boot 3.5 + Spring AI 1.1 + MySQL 8.0 + Redis 7 + Qdrant + 千问向量模型 (`text-embedding-v4`) + Vue 3.5** 构建的生产级 AI 智能体工作台，支持 **多模型路由、可配置 Agent、ReAct 工具调用、MCP 协议扩展、异步多格式混合 RAG、结构化 SSE 可观测审计与 JWT 多用户隔离**。
 
@@ -31,18 +33,19 @@ flowchart TB
 3. **异步多格式 Hybrid RAG + 量化评测台（RAG Eval）**
    - 支持 `.txt / .md / .pdf / .docx` 上传，独立 `@Async` 线程池异步执行「解析 → 结构化滑窗切分 → 千问 `text-embedding-v4`（1024 维，自动 <=10 微批）→ Qdrant HNSW 入库」。
    - 内置 **RAG 评测台**（`EvalView`）：支持选择目标知识库一键生成 **24 题 Java/Spring/MySQL/Redis/JVM/RAG 基准集**、导出**纯参考答案语料（不含题干防泄露）**，并在评测时**奇偶交替先跑 Vector / Hybrid** 消除 Redis 查询缓存导致的耗时偏置。
-   - 清空 Redis 向量缓存后，在 24 个独立切片语料库上实测 **Top-5（threshold=0.25）公平对比结果**：
+   - 清空 Redis 向量缓存后，在 24 个独立切片语料库上实测 **Top-5（threshold=0.25）公平对比结果**（加入中英文停用词过滤与技术词优先提取后，词法 Recall@5 从 `79.2% → 83.3%`、MRR 从 `0.6979 → 0.7500`，Hybrid MRR 从 `0.9167 → 0.9306`）：
 
 | 检索策略 | Top-5 召回率 (Recall@5) | 平均倒数排名 (MRR@5) | 平均耗时（交替冷启动公平实测） |
 | :--- | :---: | :---: | :---: |
-| Pure Vector (Qdrant + 千问 v4 1024d) | 100.0% | 1.0000 | 66 ms |
-| Lexical Keyword (MySQL) | 79.2% | 0.6979 | 5 ms |
-| Hybrid RRF (Vector 0.7 + Keyword 0.3) | 100.0% | 0.9167 | 68 ms |
+| Pure Vector (Qdrant + 千问 v4 1024d) | 100.0% | 1.0000 | 82 ms |
+| Lexical Keyword (MySQL + 停用词过滤) | 83.3% | 0.7500 | 7 ms |
+| Hybrid RRF (Vector 0.7 + Keyword 0.3) | 100.0% | 0.9306 | 79 ms |
 
-   > 评测解读：在语义改写题上，纯词法检索漏召 5/24 题（Recall 79.2%），而千问 v4 向量与 RRF 混合检索均保持 100% 召回；在消除缓存偏置后，Hybrid RRF 相对 Pure Vector 仅增加 ~2ms 融合开销，且可清晰观察到 9/24 题在三路排名上的差异（纯语义改写题若关键词产生宽泛 bigram 噪声，会把部分 #1 微调至 #2，后续可据此调优 RRF 权重或引入 Reranker）。
+   > 评测解读：在语义改写题上，纯词法检索漏召 4/24 题（Recall 83.3%），而千问 v4 向量与 RRF 混合检索均保持 100% 召回；通过停用词过滤抑制宽泛 bigram 噪声后，词法与混合 MRR 均获得可观测提升。
 
-4. **生产级多租户安全与工程底座**
-   - Spring Security + JWT 无状态认证与多用户数据隔离、API Key AES-256-GCM 加密存储、Redis 滑动窗口限流、Flyway（V1/V2/V3）自动化迁移、统一 `Result<T>`、`GlobalExceptionHandler`、MDC `X-Trace-Id` 与 15 项后端 JUnit 5 + 3 项前端 Node 单测。
+4. **生产级多租户安全与完整工作流闭环**
+   - Spring Security + JWT 无状态认证与多用户严格数据隔离（新用户注册自动初始化个人知识库、内置 Agent 自动限定在当前用户知识库范围）、模型供应商一键连通性测试（`POST /api/providers/{id}/test`）、失败文档一键重试、会话重命名、HITL 审批审计视图与 `message_id` 精确回填。
+   - API Key AES-256-GCM 加密存储、Redis 滑动窗口限流、Flyway（V1/V2/V3）迁移、GitHub Actions CI 以及 **17 项后端 JUnit 5（含 HITL 并发挂起/放行/拒绝测试）+ 3 项前端 Node 单测**。
 
 ---
 

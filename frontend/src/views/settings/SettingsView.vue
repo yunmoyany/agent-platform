@@ -33,8 +33,11 @@
               <el-tag v-else type="warning" size="small">未填写 Key</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="140" fixed="right">
+          <el-table-column label="操作" width="210" fixed="right">
             <template #default="{ row }">
+              <el-button link type="success" size="small" :loading="testingId === row.id" @click="testProvider(row)">
+                测试连通
+              </el-button>
               <el-button link type="primary" size="small" @click="openProviderModal(row)">编辑</el-button>
               <el-button link type="danger" size="small" @click="deleteProvider(row)">删除</el-button>
             </template>
@@ -134,6 +137,7 @@ const providers = ref([])
 const presets = ref([])
 const mcpServers = ref([])
 const syncingId = ref(null)
+const testingId = ref(null)
 
 const pDialog = ref(false)
 const pEditId = ref(null)
@@ -228,6 +232,16 @@ async function deleteProvider(row) {
   await request.delete(`/providers/${row.id}`)
   ElMessage.success('已删除')
   await loadAll()
+}
+
+async function testProvider(row) {
+  testingId.value = row.id
+  try {
+    const res = await request.post(`/providers/${row.id}/test`)
+    ElMessage.success(`连通正常！模型 ${res.model}，响应耗时 ${res.latencyMs} ms`)
+  } finally {
+    testingId.value = null
+  }
 }
 
 function openMcpModal(row) {

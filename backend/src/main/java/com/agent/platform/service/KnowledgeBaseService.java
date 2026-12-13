@@ -84,6 +84,15 @@ public class KnowledgeBaseService {
                         .orderByDesc(AiKnowledgeBase::getId));
     }
 
+    public List<Long> filterOwnedKbIds(Long userId, List<Long> kbIds) {
+        if (kbIds == null || kbIds.isEmpty()) return List.of();
+        return kbMapper.selectList(
+                Wrappers.<AiKnowledgeBase>lambdaQuery()
+                        .eq(AiKnowledgeBase::getUserId, userId)
+                        .in(AiKnowledgeBase::getId, kbIds))
+                .stream().map(AiKnowledgeBase::getId).toList();
+    }
+
     public AiKnowledgeBase createKb(Long userId, SaveKbReq req) {
         AiKnowledgeBase kb = new AiKnowledgeBase();
         kb.setUserId(userId);
@@ -224,6 +233,22 @@ public class KnowledgeBaseService {
                         .orderByAsc(AiChunk::getChunkIndex));
     }
 
+    public AiDocument retryDocument(Long userId, Long docId) {
+        AiDocument doc = requireOwnedDoc(userId, docId);
+        AiKnowledgeBase kb = requireOwnedKb(userId, doc.getKbId());
+        if (doc.getStoragePath() == null || !Files.exists(Path.of(doc.getStoragePath()))) {
+            throw new BusinessException(ErrorCode.RAG_ERROR, "原始上传文件已不存在，请重新上传文档");
+        }
+        qdrantClient.deleteByDocId(doc.getId());
+        chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, doc.getId()));
+        doc.setStatus("PENDING");
+        doc.setChunkCount(0);
+        doc.setErrorMessage(null);
+        documentMapper.updateById(doc);
+        self.processDocumentAsync(doc.getId(), kb.getChunkSize(), kb.getChunkOverlap());
+        return doc;
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public void deleteDocument(Long userId, Long docId) {
         AiDocument doc = requireOwnedDoc(userId, docId);
@@ -315,23 +340,45 @@ public class KnowledgeBaseService {
                 .toList();
     }
 
+    private static final Set<String> STOPWORDS = Set.of(
+            "什么", "如何", "为什么", "为何", "哪些", "多少", "是否", "怎么", "怎样", "以及", "或者", "可以",
+            "通过", "进行", "用于", "时候", "如果", "相比", "之间", "分别", "常见", "核心", "主要", "作用",
+            "特点", "原理", "机制", "方式", "手段", "方案", "场景", "问题", "区别", "联系", "概念", "含义",
+            "需要", "必须", "容易", "引发", "导致", "实现", "解决", "保证", "防止", "防范", "应对", "权衡",
+            "the", "what", "how", "why", "which", "when", "where", "is", "are", "was", "were", "in", "on", "of", "to", "for", "and", "or"
+    );
+
     private List<String> extractTerms(String query) {
         String cleaned = query.replaceAll("[\\p{Punct}？！。，、：；“”‘’（）【】《》]", " ").trim();
         Set<String> terms = new LinkedHashSet<>();
-        for (String tok : cleaned.split("\\s+")) {
-            if (tok.length() >= 2) {
-                terms.add(tok);
-                // Extract 2-char Chinese bigrams for long CJK phrases without spaces
-                if (tok.length() > 4 && tok.codePoints().anyMatch(cp -> cp >= 0x4E00 && cp <= 0x9FFF)) {
-                    for (int i = 0; i <= tok.length() - 2 && terms.size() < 8; i += 2) {
-                        terms.add(tok.substring(i, i + 2));
+
+        // 1. High-signal ASCII / technical tokens first (e.g. ConcurrentHashMap, CAS, HNSW, RRF, MVCC, JDK)
+        var asciiMatcher = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_+.-]{1,}").matcher(cleaned);
+        while (asciiMatcher.find() && terms.size() < 6) {
+            String t = asciiMatcher.group();
+            if (!STOPWORDS.contains(t.toLowerCase())) {
+                terms.add(t);
+            }
+        }
+
+        // 2. Meaningful CJK keywords (filtering generic question stopwords)
+        var cjkMatcher = java.util.regex.Pattern.compile("[\\u4E00-\\u9FFF]{2,}").matcher(cleaned);
+        while (cjkMatcher.find() && terms.size() < 8) {
+            String seg = cjkMatcher.group();
+            if (seg.length() <= 4) {
+                if (!STOPWORDS.contains(seg)) terms.add(seg);
+            } else {
+                // Sliding 2-char and 3-char meaningful sub-terms excluding stopwords
+                for (int i = 0; i <= seg.length() - 2 && terms.size() < 8; i += 2) {
+                    String bi = seg.substring(i, i + 2);
+                    if (!STOPWORDS.contains(bi) && !bi.contains("的") && !bi.contains("是")
+                            && !bi.contains("在") && !bi.contains("和") && !bi.contains("与")
+                            && !bi.contains("会") && !bi.contains("能") && !bi.contains("下")
+                            && !bi.contains("时") && !bi.contains("中")) {
+                        terms.add(bi);
                     }
                 }
             }
-            if (terms.size() >= 8) break;
-        }
-        if (terms.isEmpty() && !cleaned.isEmpty()) {
-            terms.add(cleaned);
         }
         return new ArrayList<>(terms);
     }

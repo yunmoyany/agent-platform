@@ -10,7 +10,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
 
 import java.util.List;
 import java.util.Map;
@@ -59,6 +62,45 @@ public class ModelProviderService {
     public void delete(Long userId, Long id) {
         AiModelProvider existing = requireAccessible(userId, id, true);
         providerMapper.deleteById(existing.getId());
+    }
+
+    public Map<String, Object> testConnectivity(Long userId, Long id) {
+        AiModelProvider p = requireAccessible(userId, id, false);
+        String apiKey = decryptApiKey(p);
+        if ((apiKey == null || apiKey.isBlank()) && !"OLLAMA".equalsIgnoreCase(p.getProviderType())) {
+            throw new BusinessException(ErrorCode.MODEL_ERROR, "该供应商尚未填写 API Key");
+        }
+        String url = p.getBaseUrl().replaceAll("/+$", "") + p.getCompletionsPath();
+        SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
+        f.setConnectTimeout(6_000);
+        f.setReadTimeout(15_000);
+        RestClient client = RestClient.builder().requestFactory(f).build();
+
+        long start = System.currentTimeMillis();
+        try {
+            Map<String, Object> payload = Map.of(
+                    "model", p.getDefaultModel(),
+                    "messages", List.of(Map.of("role", "user", "content", "hi")),
+                    "max_tokens", 5
+            );
+            String resp = client.post()
+                    .uri(url)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + ((apiKey == null || apiKey.isBlank()) ? "ollama" : apiKey))
+                    .body(payload)
+                    .retrieve()
+                    .body(String.class);
+            long latencyMs = System.currentTimeMillis() - start;
+            return Map.of(
+                    "ok", true,
+                    "provider", p.getName(),
+                    "model", p.getDefaultModel(),
+                    "latencyMs", latencyMs,
+                    "preview", resp != null && resp.length() > 160 ? resp.substring(0, 160) + "..." : (resp == null ? "" : resp)
+            );
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.MODEL_ERROR, "连通性测试失败 (" + url + "): " + e.getMessage());
+        }
     }
 
     public AiModelProvider resolveProvider(Long userId, Long providerId) {

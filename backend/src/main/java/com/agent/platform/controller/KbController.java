@@ -55,6 +55,11 @@ public class KbController {
         return Result.ok(kbService.listChunks(SecurityUtils.currentUserId(), docId));
     }
 
+    @PostMapping("/documents/{docId}/retry")
+    public Result<AiDocument> retryDoc(@PathVariable Long docId) {
+        return Result.ok(kbService.retryDocument(SecurityUtils.currentUserId(), docId));
+    }
+
     @DeleteMapping("/documents/{docId}")
     public Result<Void> deleteDoc(@PathVariable Long docId) {
         kbService.deleteDocument(SecurityUtils.currentUserId(), docId);

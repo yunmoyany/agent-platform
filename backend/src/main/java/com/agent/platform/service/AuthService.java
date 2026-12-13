@@ -2,7 +2,9 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.entity.AiKnowledgeBase;
 import com.agent.platform.entity.SysUser;
+import com.agent.platform.mapper.KnowledgeBaseMapper;
 import com.agent.platform.mapper.UserMapper;
 import com.agent.platform.security.AuthUser;
 import com.agent.platform.security.JwtAuthFilter;
@@ -21,15 +23,18 @@ import java.util.Map;
 public class AuthService {
 
     private final UserMapper userMapper;
+    private final KnowledgeBaseMapper kbMapper;
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
     private final StringRedisTemplate redisTemplate;
 
     public AuthService(UserMapper userMapper,
+                       KnowledgeBaseMapper kbMapper,
                        PasswordEncoder passwordEncoder,
                        JwtUtil jwtUtil,
                        StringRedisTemplate redisTemplate) {
         this.userMapper = userMapper;
+        this.kbMapper = kbMapper;
         this.passwordEncoder = passwordEncoder;
         this.jwtUtil = jwtUtil;
         this.redisTemplate = redisTemplate;
@@ -48,7 +53,16 @@ public class AuthService {
         user.setNickname((nickname == null || nickname.isBlank()) ? cleanUsername : nickname.trim());
         user.setRole("USER");
         userMapper.insert(user);
-        log.info("New user registered: id={}, username={}", user.getId(), user.getUsername());
+        // Auto-create a default Knowledge Base for every newly registered user
+        AiKnowledgeBase kb = new AiKnowledgeBase();
+        kb.setUserId(user.getId());
+        kb.setName("默认个人知识库");
+        kb.setDescription("注册自动初始化的个人专属知识库，支持 PDF/DOCX/MD/TXT 与混合检索");
+        kb.setChunkSize(450);
+        kb.setChunkOverlap(80);
+        kb.setDocCount(0);
+        kbMapper.insert(kb);
+        log.info("New user registered with default KB: id={}, username={}, kbId={}", user.getId(), user.getUsername(), kb.getId());
         return buildAuthPayload(user);
     }
 

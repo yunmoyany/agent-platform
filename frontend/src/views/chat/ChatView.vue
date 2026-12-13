@@ -29,7 +29,8 @@
         >
           <el-icon class="session-ico"><ChatLineRound /></el-icon>
           <span class="title">{{ s.title }}</span>
-          <el-icon class="del-btn" @click.stop="removeSession(s.id)"><Delete /></el-icon>
+          <el-icon class="act-btn" title="重命名" @click.stop="renameSession(s)"><Edit /></el-icon>
+          <el-icon class="del-btn" title="删除" @click.stop="removeSession(s.id)"><Delete /></el-icon>
         </div>
         <el-empty v-if="!sessions.length" description="暂无会话" :image-size="56" />
       </div>
@@ -53,6 +54,11 @@
           <el-icon><Setting /></el-icon> 配置 Agent
         </el-button>
       </header>
+
+      <div v-if="missingChatKey" class="key-banner">
+        <span>当前尚未配置可用的对话大模型 API Key（向量检索已就绪）。</span>
+        <el-button size="small" type="primary" link @click="router.push('/settings')">前往「模型与 MCP」配置 Key →</el-button>
+      </div>
 
       <div class="msg-list" ref="msgListRef">
         <div v-if="!messages.length" class="welcome-box">
@@ -136,9 +142,10 @@
             </div>
 
             <!-- Token & Latency Footer -->
-            <div v-if="m.role === 'assistant' && !m.typing && (m.totalTokens || m.latencyMs)" class="msg-meta">
+            <div v-if="m.role === 'assistant' && !m.typing" class="msg-meta">
               <span v-if="m.latencyMs">耗时 {{ (m.latencyMs / 1000).toFixed(2) }}s</span>
               <span v-if="m.totalTokens">Tokens: {{ m.totalTokens }} (in {{ m.promptTokens }} / out {{ m.completionTokens }})</span>
+              <button v-if="m.content" class="copy-reply-btn" @click="copyReply(m.content)">复制回答</button>
             </div>
           </div>
         </div>
@@ -188,12 +195,13 @@
 <script setup>
 import { ref, computed, nextTick, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import request, { getToken } from '../../api/request'
 import { renderMarkdown } from '../../utils/markdown'
 
 const router = useRouter()
 const agents = ref([])
+const providers = ref([])
 const selectedAgentId = ref(null)
 const sessions = ref([])
 const currentId = ref(null)
@@ -212,9 +220,10 @@ const quickPrompts = [
 ]
 
 const activeAgent = computed(() => agents.value.find((a) => a.id === selectedAgentId.value) || agents.value[0])
+const missingChatKey = computed(() => providers.value.length > 0 && !providers.value.some((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA')))
 
 onMounted(async () => {
-  await Promise.all([loadAgents(), loadSessions()])
+  await Promise.all([loadAgents(), loadSessions(), loadProviders()])
   if (sessions.value.length > 0) {
     // Fix v1 bug: automatically select & load the most recent session on mount
     await switchSession(sessions.value[0].id)
@@ -222,6 +231,14 @@ onMounted(async () => {
     await newSession()
   }
 })
+
+async function loadProviders() {
+  try {
+    providers.value = (await request.get('/providers')) || []
+  } catch {
+    providers.value = []
+  }
+}
 
 async function loadAgents() {
   const list = await request.get('/agents')
@@ -265,6 +282,25 @@ async function newSession() {
   currentId.value = s.id
   sessions.value = [s, ...sessions.value]
   messages.value = []
+}
+
+async function renameSession(session) {
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的会话标题', '重命名会话', {
+      inputValue: session.title,
+      inputPattern: /\S+/,
+      inputErrorMessage: '标题不能为空',
+    })
+    const updated = await request.put(`/session/${session.id}/title`, { title: value })
+    session.title = updated.title
+    ElMessage.success('已重命名')
+  } catch {
+    // user cancelled
+  }
+}
+
+function copyReply(text) {
+  navigator.clipboard?.writeText(text).then(() => ElMessage.success('已复制到剪贴板'))
 }
 
 async function removeSession(id) {
@@ -571,12 +607,36 @@ function scrollToBottom() {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.session-item .act-btn,
 .session-item .del-btn {
   visibility: hidden;
   color: #94a3b8;
 }
+.session-item:hover .act-btn,
 .session-item:hover .del-btn { visibility: visible; }
+.session-item .act-btn:hover { color: var(--primary); }
 .session-item .del-btn:hover { color: #ef4444; }
+
+.key-banner {
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+  padding: 8px 22px;
+  font-size: 12.5px;
+  color: #92400e;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.copy-reply-btn {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.copy-reply-btn:hover { color: var(--primary); }
 
 .chat-panel {
   flex: 1;

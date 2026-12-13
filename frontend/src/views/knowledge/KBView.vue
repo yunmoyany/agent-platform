@@ -70,10 +70,13 @@
             </template>
           </el-table-column>
           <el-table-column prop="createdTime" label="上传时间" width="175" />
-          <el-table-column label="操作" width="160" fixed="right">
+          <el-table-column label="操作" width="200" fixed="right">
             <template #default="{ row }">
               <el-button size="small" link type="primary" :disabled="row.status !== 'COMPLETED'" @click="previewChunks(row)">
                 切片预览
+              </el-button>
+              <el-button v-if="row.status === 'FAILED'" size="small" link type="warning" @click="retryDoc(row)">
+                重试
               </el-button>
               <el-button size="small" link type="danger" @click="removeDoc(row)">删除</el-button>
             </template>
@@ -97,7 +100,8 @@
             <el-option label="纯向量检索" value="VECTOR" />
             <el-option label="纯关键词检索" value="KEYWORD" />
           </el-select>
-          <el-input-number v-model="searchTopK" :min="1" :max="15" style="width: 110px" />
+          <el-input-number v-model="searchTopK" :min="1" :max="15" style="width: 105px" />
+          <el-input-number v-model="searchThreshold" :min="0" :max="0.95" :step="0.05" :precision="2" style="width: 110px" />
           <el-button type="primary" :loading="searching" :disabled="!queryText.trim()" @click="handleSearch">
             <el-icon><Search /></el-icon> 检索
           </el-button>
@@ -172,6 +176,7 @@ const chunks = ref([])
 const queryText = ref('')
 const searchMode = ref('HYBRID')
 const searchTopK = ref(5)
+const searchThreshold = ref(0.25)
 const searching = ref(false)
 const searched = ref(false)
 const hits = ref([])
@@ -279,6 +284,12 @@ async function previewChunks(doc) {
   chunkDrawerVisible.value = true
 }
 
+async function retryDoc(doc) {
+  await request.post(`/kb/documents/${doc.id}/retry`)
+  ElMessage.success('已重新提交异步解析与向量化任务')
+  await loadDocs()
+}
+
 async function removeDoc(doc) {
   await ElMessageBox.confirm(`确认删除文档「${doc.filename}」？（将同步清理 Qdrant 向量与磁盘文件）`, '提示', { type: 'warning' })
   await request.delete(`/kb/documents/${doc.id}`)
@@ -297,7 +308,7 @@ async function handleSearch() {
         q: queryText.value.trim(),
         kbIds: activeKbId.value || undefined,
         topK: searchTopK.value,
-        threshold: 0.25,
+        threshold: searchThreshold.value,
         mode: searchMode.value,
       },
     })) || []

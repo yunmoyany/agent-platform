@@ -41,58 +41,86 @@
       </div>
     </div>
 
-    <!-- Filter & Paginated Audit Table -->
+    <!-- Tabs: Tool Audit Logs & HITL Approval History -->
     <div class="card">
-      <div class="filter-bar">
-        <el-input v-model="filters.toolName" placeholder="按工具名搜索" clearable style="width: 220px" @keydown.enter="loadLogs(1)" />
-        <el-select v-model="filters.toolSource" placeholder="工具来源" clearable style="width: 140px" @change="loadLogs(1)">
-          <el-option label="内置工具" value="BUILTIN" />
-          <el-option label="RAG 检索" value="RAG" />
-          <el-option label="MCP 工具" value="MCP" />
-        </el-select>
-        <el-select v-model="filters.status" placeholder="执行状态" clearable style="width: 130px" @change="loadLogs(1)">
-          <el-option label="SUCCESS" value="SUCCESS" />
-          <el-option label="ERROR" value="ERROR" />
-        </el-select>
-        <el-button type="primary" @click="loadLogs(1)">查询</el-button>
-      </div>
+      <el-tabs v-model="activeTab">
+        <el-tab-pane label="工具调用审计日志" name="tools">
+          <div class="filter-bar">
+            <el-input v-model="filters.toolName" placeholder="按工具名搜索" clearable style="width: 220px" @keydown.enter="loadLogs(1)" />
+            <el-select v-model="filters.toolSource" placeholder="工具来源" clearable style="width: 140px" @change="loadLogs(1)">
+              <el-option label="内置工具" value="BUILTIN" />
+              <el-option label="RAG 检索" value="RAG" />
+              <el-option label="MCP 工具" value="MCP" />
+            </el-select>
+            <el-select v-model="filters.status" placeholder="执行状态" clearable style="width: 130px" @change="loadLogs(1)">
+              <el-option label="SUCCESS" value="SUCCESS" />
+              <el-option label="ERROR" value="ERROR" />
+              <el-option label="REJECTED" value="REJECTED" />
+            </el-select>
+            <el-button type="primary" @click="loadLogs(1)">查询</el-button>
+          </div>
 
-      <el-table :data="logs" stripe v-loading="loading">
-        <el-table-column prop="id" label="ID" width="70" />
-        <el-table-column prop="toolName" label="工具名" width="175" />
-        <el-table-column prop="toolSource" label="来源" width="100">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.toolSource === 'RAG' ? 'success' : row.toolSource === 'MCP' ? 'warning' : 'info'">
-              {{ row.toolSource }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="status" label="状态" width="95">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.status === 'SUCCESS' ? 'success' : 'danger'">{{ row.status }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="costTimeMs" label="耗时 (ms)" width="105" />
-        <el-table-column prop="toolParams" label="入参摘要" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="traceId" label="TraceId" width="150" show-overflow-tooltip />
-        <el-table-column prop="createdTime" label="调用时间" width="170" />
-        <el-table-column label="详情" width="80" fixed="right">
-          <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openDetail(row)">查看</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+          <el-table :data="logs" stripe v-loading="loading">
+            <el-table-column prop="id" label="ID" width="70" />
+            <el-table-column prop="toolName" label="工具名" width="175" />
+            <el-table-column prop="toolSource" label="来源" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.toolSource === 'RAG' ? 'success' : row.toolSource === 'MCP' ? 'warning' : 'info'">
+                  {{ row.toolSource }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="status" label="状态" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.status === 'SUCCESS' ? 'success' : row.status === 'REJECTED' ? 'warning' : 'danger'">{{ row.status }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="costTimeMs" label="耗时 (ms)" width="105" />
+            <el-table-column prop="toolParams" label="入参摘要" min-width="180" show-overflow-tooltip />
+            <el-table-column prop="traceId" label="TraceId" width="150" show-overflow-tooltip />
+            <el-table-column prop="createdTime" label="调用时间" width="170" />
+            <el-table-column label="详情" width="80" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" size="small" @click="openDetail(row)">查看</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
 
-      <div class="pager">
-        <el-pagination
-          background
-          layout="total, prev, pager, next"
-          :total="total"
-          :page-size="pageSize"
-          :current-page="pageNum"
-          @current-change="loadLogs"
-        />
-      </div>
+          <div class="pager">
+            <el-pagination
+              background
+              layout="total, prev, pager, next"
+              :total="total"
+              :page-size="pageSize"
+              :current-page="pageNum"
+              @current-change="loadLogs"
+            />
+          </div>
+        </el-tab-pane>
+
+        <el-tab-pane :label="`HITL 人工审批记录 (${approvals.length})`" name="approvals">
+          <el-table :data="approvals" stripe>
+            <el-table-column prop="id" label="审批单号" width="165" />
+            <el-table-column prop="toolName" label="高危工具" width="175" />
+            <el-table-column prop="toolSource" label="来源" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" type="warning">{{ row.toolSource }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="status" label="审批结论" width="110">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.status === 'APPROVED' ? 'success' : row.status === 'PENDING' ? 'warning' : 'danger'">
+                  {{ row.status }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="toolParams" label="待审入参 / SQL" min-width="220" show-overflow-tooltip />
+            <el-table-column prop="decisionNote" label="审批备注" width="160" show-overflow-tooltip />
+            <el-table-column prop="createdTime" label="发起时间" width="165" />
+            <el-table-column prop="decidedTime" label="决策时间" width="165" />
+          </el-table>
+        </el-tab-pane>
+      </el-tabs>
     </div>
 
     <el-drawer v-model="drawerVisible" title="工具调用审计详情" size="520px">
@@ -118,8 +146,10 @@
 import { ref, reactive, onMounted } from 'vue'
 import request from '../../api/request'
 
+const activeTab = ref('tools')
 const stats = ref({})
 const logs = ref([])
+const approvals = ref([])
 const loading = ref(false)
 const pageNum = ref(1)
 const pageSize = ref(20)
@@ -136,7 +166,11 @@ const filters = reactive({
 onMounted(refreshAll)
 
 async function refreshAll() {
-  await Promise.all([loadStats(), loadLogs(1)])
+  await Promise.all([loadStats(), loadLogs(1), loadApprovals()])
+}
+
+async function loadApprovals() {
+  approvals.value = (await request.get('/approvals')) || []
 }
 
 async function loadStats() {
