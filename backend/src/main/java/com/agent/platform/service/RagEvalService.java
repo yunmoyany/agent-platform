@@ -24,6 +24,9 @@ import java.util.*;
  * Quantitative RAG Evaluation Engine:
  * Benchmarks Pure Vector (Qdrant HNSW + Qwen v4) vs Lexical Keyword (MySQL) vs Hybrid RRF
  * on Recall@K (Hit Rate), MRR@K (Mean Reciprocal Rank), and Average Latency (ms).
+ *
+ * Fairness guarantee: alternates VECTOR-first and HYBRID-first per case index so neither
+ * vector-using strategy systematically benefits from Redis query embedding cache warmup.
  */
 @Slf4j
 @Service
@@ -87,11 +90,20 @@ public class RagEvalService {
 
     public AiEvalCase addCase(Long userId, Long datasetId, AddCaseReq req) {
         AiEvalDataset ds = requireOwnedDataset(userId, datasetId);
+        if (req.getQuery() == null || req.getQuery().isBlank()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "评测问题不能为空");
+        }
+        if (req.getExpectedKeyword() == null || req.getExpectedKeyword().isBlank()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "期望命中关键词不能为空");
+        }
         AiEvalCase c = new AiEvalCase();
         c.setDatasetId(ds.getId());
         c.setQuery(req.getQuery().trim());
         c.setExpectedKeyword(req.getExpectedKeyword().trim());
-        c.setExpectedDocName(req.getExpectedDocName());
+        c.setExpectedDocName(req.getExpectedDocName() == null || req.getExpectedDocName().isBlank()
+                ? null : req.getExpectedDocName().trim());
+        c.setReferenceAnswer(req.getReferenceAnswer() == null || req.getReferenceAnswer().isBlank()
+                ? null : req.getReferenceAnswer().trim());
         caseMapper.insert(c);
         refreshCaseCount(ds.getId());
         return c;
@@ -106,37 +118,27 @@ public class RagEvalService {
     }
 
     /**
-     * Generates a ready-to-run 10-case Java/DB/Spring RAG benchmark dataset for one-click evaluation.
+     * Generates a 24-case Java / Spring / MySQL / Redis / JVM / RAG benchmark dataset with ground-truth reference answers.
      */
     @Transactional(rollbackFor = Exception.class)
     public AiEvalDataset seedJavaBenchmark(Long userId, Long kbId) {
         requireOwnedKb(userId, kbId);
+        List<JavaBenchmark.CaseSpec> specs = JavaBenchmark.cases();
+
         AiEvalDataset ds = new AiEvalDataset();
         ds.setUserId(userId);
         ds.setKbId(kbId);
-        ds.setName("Java 核心面试与原理基准集（10 题）");
-        ds.setDescription("覆盖 ArrayList、HashMap/ConcurrentHashMap、InnoDB B+ 树索引与 Spring @Transactional 原理，用于对比 Pure Vector vs Keyword vs Hybrid RRF");
+        ds.setName("Java 全栈与 RAG 基准集（" + specs.size() + " 题）");
+        ds.setDescription("覆盖集合、并发、JVM、Spring、MySQL、Redis 与 RAG 架构 24 道独立技术题及参考答案，支持导出纯答案语料并公平对比 Top-5 三路检索");
         ds.setCaseCount(0);
         datasetMapper.insert(ds);
 
-        List<String[]> samples = List.of(
-                new String[]{"ArrayList 默认初始容量和扩容倍数是多少？", "1.5 倍"},
-                new String[]{"ArrayList 和 LinkedList 随机访问的时间复杂度区别是什么？", "O(1)"},
-                new String[]{"多线程遍历修改 ArrayList 会抛出什么异常？如何解决？", "ConcurrentModificationException"},
-                new String[]{"JDK 8 中 HashMap 链表转红黑树的条件是什么？", "红黑树"},
-                new String[]{"ConcurrentHashMap 在 JDK 8 如何保证线程安全且高并发？", "CAS"},
-                new String[]{"InnoDB 引擎为什么使用 B+ 树索引？三层能存多少数据？", "B+ 树"},
-                new String[]{"什么是聚簇索引和回表查询？为什么推荐自增主键而不是 UUID？", "页分裂"},
-                new String[]{"联合索引的最左前缀原则是什么意思？", "最左前缀"},
-                new String[]{"Spring @Transactional 默认对哪些异常回滚？", "RuntimeException"},
-                new String[]{"Spring 事务失效有哪些经典场景？", "自调用"}
-        );
-
-        for (String[] s : samples) {
+        for (JavaBenchmark.CaseSpec spec : specs) {
             AiEvalCase c = new AiEvalCase();
             c.setDatasetId(ds.getId());
-            c.setQuery(s[0]);
-            c.setExpectedKeyword(s[1]);
+            c.setQuery(spec.query());
+            c.setExpectedKeyword(spec.expectedKeyword());
+            c.setReferenceAnswer(spec.referenceAnswer());
             caseMapper.insert(c);
         }
         refreshCaseCount(ds.getId());
@@ -144,7 +146,8 @@ public class RagEvalService {
     }
 
     /**
-     * Executes full quantitative benchmark across VECTOR, KEYWORD, and HYBRID modes.
+     * Executes fair quantitative benchmark across VECTOR, KEYWORD, and HYBRID modes.
+     * Alternates VECTOR-first (even index) and HYBRID-first (odd index) to avoid Redis cache warmup bias.
      */
     public AiEvalRun runEvaluation(Long userId, Long datasetId, int topK, double threshold) {
         AiEvalDataset ds = requireOwnedDataset(userId, datasetId);
@@ -165,20 +168,37 @@ public class RagEvalService {
 
         List<CaseResult> details = new ArrayList<>(cases.size());
 
-        for (AiEvalCase c : cases) {
-            long t1 = System.currentTimeMillis();
-            List<HybridSearchFusion.FusedHit> vHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "VECTOR");
-            long vMs = System.currentTimeMillis() - t1;
-            int vRank = findFirstMatchRank(vHits, c.getExpectedKeyword(), c.getExpectedDocName());
+        for (int idx = 0; idx < cases.size(); idx++) {
+            AiEvalCase c = cases.get(idx);
+            List<HybridSearchFusion.FusedHit> vHits;
+            List<HybridSearchFusion.FusedHit> hHits;
+            long vMs, hMs;
+
+            // Alternate execution order so VECTOR and HYBRID share cold/warm cache equally
+            if (idx % 2 == 0) {
+                long t1 = System.currentTimeMillis();
+                vHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "VECTOR");
+                vMs = System.currentTimeMillis() - t1;
+
+                long t3 = System.currentTimeMillis();
+                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "HYBRID");
+                hMs = System.currentTimeMillis() - t3;
+            } else {
+                long t3 = System.currentTimeMillis();
+                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "HYBRID");
+                hMs = System.currentTimeMillis() - t3;
+
+                long t1 = System.currentTimeMillis();
+                vHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "VECTOR");
+                vMs = System.currentTimeMillis() - t1;
+            }
 
             long t2 = System.currentTimeMillis();
             List<HybridSearchFusion.FusedHit> kHits = kbService.search(userId, kbIds, c.getQuery(), k, 0.0, "KEYWORD");
             long kMs = System.currentTimeMillis() - t2;
-            int kRank = findFirstMatchRank(kHits, c.getExpectedKeyword(), c.getExpectedDocName());
 
-            long t3 = System.currentTimeMillis();
-            List<HybridSearchFusion.FusedHit> hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "HYBRID");
-            long hMs = System.currentTimeMillis() - t3;
+            int vRank = findFirstMatchRank(vHits, c.getExpectedKeyword(), c.getExpectedDocName());
+            int kRank = findFirstMatchRank(kHits, c.getExpectedKeyword(), c.getExpectedDocName());
             int hRank = findFirstMatchRank(hHits, c.getExpectedKeyword(), c.getExpectedDocName());
 
             if (vRank > 0) { vHitCount++; vMrrSum += 1.0 / vRank; }
@@ -219,9 +239,9 @@ public class RagEvalService {
         }
         runMapper.insert(run);
 
-        log.info("RAG Eval completed [ds={}, n={}]: Recall@K Vector={}% Keyword={}% Hybrid={}% | MRR Vector={} Hybrid={}",
-                ds.getId(), n, run.getVectorRecall(), run.getKeywordRecall(), run.getHybridRecall(),
-                run.getVectorMrr(), run.getHybridMrr());
+        log.info("Fair RAG Eval completed [ds={}, n={}]: Recall@{} Vector={}% Keyword={}% Hybrid={}% | MRR Vector={} Keyword={} Hybrid={}",
+                ds.getId(), n, k, run.getVectorRecall(), run.getKeywordRecall(), run.getHybridRecall(),
+                run.getVectorMrr(), run.getKeywordMrr(), run.getHybridMrr());
         return run;
     }
 
@@ -236,11 +256,18 @@ public class RagEvalService {
         return runMapper.selectList(q);
     }
 
+    /**
+     * Computes 1-based rank of the first retrieved hit matching the expected keyword and/or document name.
+     * Returns 0 if both expectations are blank (prevents inflated hit rates).
+     */
     public static int findFirstMatchRank(List<HybridSearchFusion.FusedHit> hits,
                                          String expectedKeyword, String expectedDocName) {
         if (hits == null || hits.isEmpty()) return 0;
         String kw = expectedKeyword == null ? "" : expectedKeyword.trim().toLowerCase();
         String doc = expectedDocName == null ? "" : expectedDocName.trim().toLowerCase();
+        if (kw.isEmpty() && doc.isEmpty()) {
+            return 0;
+        }
         for (int i = 0; i < hits.size(); i++) {
             HybridSearchFusion.FusedHit h = hits.get(i);
             boolean kwMatch = kw.isEmpty() || (h.getContent() != null && h.getContent().toLowerCase().contains(kw));
@@ -301,6 +328,7 @@ public class RagEvalService {
         private String query;
         private String expectedKeyword;
         private String expectedDocName;
+        private String referenceAnswer;
     }
 
     @Data

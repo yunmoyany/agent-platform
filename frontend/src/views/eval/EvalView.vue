@@ -1,6 +1,6 @@
 <template>
   <div class="eval-layout">
-    <!-- Left: Datasets -->
+    <!-- Left: Datasets + Explicit Target KB Picker -->
     <aside class="eval-sidebar">
       <div class="side-head">
         <span>RAG 评测集</span>
@@ -9,9 +9,23 @@
         </el-button>
       </div>
 
-      <el-button class="seed-btn" type="success" plain size="small" :loading="seeding" @click="seedJavaBenchmark">
-        <el-icon><MagicStick /></el-icon> 一键生成 Java 10 题基准集
-      </el-button>
+      <div class="seed-box">
+        <div class="seed-label">基准集目标知识库</div>
+        <el-select v-model="seedKbId" placeholder="请选择目标知识库" size="small" style="width: 100%">
+          <el-option v-for="kb in kbs" :key="kb.id" :label="`#${kb.id} ${kb.name} (${kb.docCount} 篇)`" :value="kb.id" />
+        </el-select>
+        <el-button
+          class="seed-btn"
+          type="success"
+          plain
+          size="small"
+          :disabled="!seedKbId"
+          :loading="seeding"
+          @click="seedJavaBenchmark"
+        >
+          <el-icon><MagicStick /></el-icon> 一键生成 Java 24 题基准集
+        </el-button>
+      </div>
 
       <div class="ds-list">
         <div
@@ -36,13 +50,21 @@
       <div v-if="activeDs" class="eval-header">
         <div>
           <h2>{{ activeDs.name }}</h2>
-          <p>{{ activeDs.description || '自动化对比纯向量 (Qdrant + 千问 v4) vs 关键词 (MySQL) vs RRF 混合检索的 Recall@K、MRR@K 与耗时' }}</p>
+          <p>{{ activeDs.description || '公平交替冷启动，对比纯向量 (Qdrant + 千问 v4) vs 关键词 (MySQL) vs RRF 混合检索' }}</p>
         </div>
         <div class="run-controls">
+          <el-tooltip
+            :content="corpusExport.ready ? '仅导出参考答案语料（不含题干），可上传至目标知识库进行公平评测' : '当前评测集存在缺少参考答案的旧用例，已禁用不完整语料导出'"
+            placement="top"
+          >
+            <el-button size="small" :disabled="!corpusExport.ready" @click="exportCorpus">
+              <el-icon><Download /></el-icon> 导出纯答案语料
+            </el-button>
+          </el-tooltip>
           <span class="ctrl-label">Top-K</span>
-          <el-input-number v-model="runTopK" :min="1" :max="15" size="small" style="width: 96px" />
+          <el-input-number v-model="runTopK" :min="1" :max="15" size="small" style="width: 92px" />
           <span class="ctrl-label">阈值</span>
-          <el-input-number v-model="runThreshold" :min="0" :max="0.9" :step="0.05" :precision="2" size="small" style="width: 105px" />
+          <el-input-number v-model="runThreshold" :min="0" :max="0.9" :step="0.05" :precision="2" size="small" style="width: 100px" />
           <el-button type="primary" :loading="running" @click="runEval">
             <el-icon><VideoPlay /></el-icon> 运行 3 路对比评测
           </el-button>
@@ -81,7 +103,7 @@
               <div class="metric-card highlight">
                 <div class="m-head">
                   <span class="m-title">RRF 混合检索 (Hybrid)</span>
-                  <el-tag size="small" type="success">推荐生产策略</el-tag>
+                  <el-tag size="small" type="success">交替冷启动公平评测</el-tag>
                 </div>
                 <div class="m-row">
                   <div><div class="m-label">Recall@{{ latestRun.topK }}</div><div class="m-num primary">{{ latestRun.hybridRecall }}%</div></div>
@@ -94,58 +116,65 @@
             <div class="card">
               <div class="card-head">
                 <span class="card-title">逐题召回排名明细（共 {{ latestRun.totalCases }} 题 · 运行时间 {{ latestRun.createdTime }}）</span>
-                <el-select v-if="runs.length > 1" v-model="selectedRunId" size="small" style="width: 220px">
-                  <el-option v-for="r in runs" :key="r.id" :label="`Run #${r.id} · Hybrid ${r.hybridRecall}%`" :value="r.id" />
+                <el-select v-if="runs.length > 1" v-model="selectedRunId" size="small" style="width: 240px">
+                  <el-option v-for="r in runs" :key="r.id" :label="`Run #${r.id} · Top-${r.topK} · Hybrid ${r.hybridRecall}%`" :value="r.id" />
                 </el-select>
               </div>
               <el-table :data="runDetails" stripe size="small">
-                <el-table-column prop="query" label="评测问题" min-width="230" />
+                <el-table-column prop="query" label="评测问题" min-width="220" />
                 <el-table-column prop="expectedKeyword" label="期望命中关键词" width="160">
                   <template #default="{ row }"><el-tag size="small" effect="plain">{{ row.expectedKeyword }}</el-tag></template>
                 </el-table-column>
-                <el-table-column label="Vector 排名" width="105">
+                <el-table-column label="Vector 排名" width="100">
                   <template #default="{ row }">
                     <el-tag size="small" :type="row.vectorRank > 0 ? 'success' : 'danger'">
                       {{ row.vectorRank > 0 ? `#${row.vectorRank}` : '未命中' }}
                     </el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column label="Keyword 排名" width="115">
+                <el-table-column label="Keyword 排名" width="110">
                   <template #default="{ row }">
                     <el-tag size="small" :type="row.keywordRank > 0 ? 'success' : 'danger'">
                       {{ row.keywordRank > 0 ? `#${row.keywordRank}` : '未命中' }}
                     </el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column label="Hybrid RRF 排名" width="125">
+                <el-table-column label="Hybrid RRF 排名" width="120">
                   <template #default="{ row }">
                     <el-tag size="small" :type="row.hybridRank > 0 ? 'primary' : 'danger'">
                       {{ row.hybridRank > 0 ? `#${row.hybridRank}` : '未命中' }}
                     </el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column prop="topSnippet" label="Hybrid Top-1 片段摘要" min-width="220" show-overflow-tooltip />
+                <el-table-column prop="topSnippet" label="Hybrid Top-1 片段摘要" min-width="210" show-overflow-tooltip />
               </el-table>
             </div>
           </div>
-          <el-empty v-else description="点击右上角「运行 3 路对比评测」生成量化评测报告" :image-size="90" />
+          <el-empty v-else description="可先点击「导出纯答案语料」上传到知识库，再运行「3 路对比评测」生成报告" :image-size="90" />
         </el-tab-pane>
 
         <!-- Tab 2: Manage Test Cases -->
         <el-tab-pane :label="`测试用例管理 (${cases.length})`" name="cases">
           <div class="card">
             <div class="add-case-bar">
-              <el-input v-model="caseForm.query" placeholder="评测问题，如：ConcurrentHashMap 锁粒度是什么？" />
-              <el-input v-model="caseForm.expectedKeyword" placeholder="期望召回片段必须包含的关键词" style="width: 260px" />
+              <el-input v-model="caseForm.query" placeholder="评测问题" />
+              <el-input v-model="caseForm.expectedKeyword" placeholder="期望命中关键词（必填）" style="width: 210px" />
+              <el-input v-model="caseForm.referenceAnswer" placeholder="参考答案段落（选填，用于语料导出）" style="width: 280px" />
               <el-button type="primary" @click="addCase">添加用例</el-button>
             </div>
             <el-table :data="cases" stripe>
-              <el-table-column prop="id" label="ID" width="70" />
-              <el-table-column prop="query" label="评测问题" min-width="260" />
-              <el-table-column prop="expectedKeyword" label="期望关键词" width="200">
+              <el-table-column prop="id" label="ID" width="65" />
+              <el-table-column prop="query" label="评测问题" min-width="220" />
+              <el-table-column prop="expectedKeyword" label="期望关键词" width="165">
                 <template #default="{ row }"><el-tag size="small">{{ row.expectedKeyword }}</el-tag></template>
               </el-table-column>
-              <el-table-column label="操作" width="90">
+              <el-table-column prop="referenceAnswer" label="参考答案（导出语料源）" min-width="260" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span v-if="row.referenceAnswer">{{ row.referenceAnswer }}</span>
+                  <el-tag v-else size="small" type="info" effect="plain">旧用例未填写</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="80">
                 <template #default="{ row }">
                   <el-button link type="danger" size="small" @click="removeCase(row)">删除</el-button>
                 </template>
@@ -160,7 +189,7 @@
       <el-form :model="dsForm" label-width="96px">
         <el-form-item label="目标知识库" required>
           <el-select v-model="dsForm.kbId" style="width: 100%">
-            <el-option v-for="kb in kbs" :key="kb.id" :label="`${kb.name} (${kb.docCount} 篇)`" :value="kb.id" />
+            <el-option v-for="kb in kbs" :key="kb.id" :label="`#${kb.id} ${kb.name} (${kb.docCount} 篇)`" :value="kb.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="评测集名称" required><el-input v-model="dsForm.name" /></el-form-item>
@@ -178,8 +207,10 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
+import { buildBenchmarkCorpus, resolveSeedKbId } from '../../utils/evalExport'
 
 const kbs = ref([])
+const seedKbId = ref(null)
 const datasets = ref([])
 const activeDsId = ref(null)
 const cases = ref([])
@@ -194,10 +225,11 @@ const seeding = ref(false)
 const createDialog = ref(false)
 
 const dsForm = reactive({ kbId: null, name: '', description: '' })
-const caseForm = reactive({ query: '', expectedKeyword: '' })
+const caseForm = reactive({ query: '', expectedKeyword: '', referenceAnswer: '' })
 
 const activeDs = computed(() => datasets.value.find((d) => d.id === activeDsId.value))
 const latestRun = computed(() => runs.value.find((r) => r.id === selectedRunId.value) || runs.value[0] || null)
+const corpusExport = computed(() => buildBenchmarkCorpus(cases.value))
 const runDetails = computed(() => {
   if (!latestRun.value?.detailsJson) return []
   try {
@@ -211,7 +243,10 @@ onMounted(async () => {
   const [kbList, dsList] = await Promise.all([request.get('/kb/bases'), request.get('/eval/datasets')])
   kbs.value = kbList || []
   datasets.value = dsList || []
-  if (kbs.value.length) dsForm.kbId = kbs.value[0].id
+  if (kbs.value.length) {
+    seedKbId.value = kbs.value[0].id
+    dsForm.kbId = kbs.value[0].id
+  }
   if (datasets.value.length) await selectDataset(datasets.value[0].id)
 })
 
@@ -240,19 +275,35 @@ async function createDataset() {
 }
 
 async function seedJavaBenchmark() {
-  if (!kbs.value.length) {
-    ElMessage.warning('请先在「知识库 RAG」创建知识库并上传文档')
+  const targetKbId = resolveSeedKbId(seedKbId.value, kbs.value)
+  if (!targetKbId) {
+    ElMessage.warning('请先选择一个目标知识库')
     return
   }
   seeding.value = true
   try {
-    const ds = await request.post('/eval/datasets/seed-java', null, { params: { kbId: kbs.value[0].id } })
+    const ds = await request.post('/eval/datasets/seed-java', null, { params: { kbId: targetKbId } })
     datasets.value = (await request.get('/eval/datasets')) || []
     await selectDataset(ds.id)
-    ElMessage.success('已生成 10 题基准评测集，点击「运行 3 路对比评测」即可出报告')
+    ElMessage.success(`已为知识库 #${targetKbId} 生成 24 题基准评测集（含参考答案，可导出纯答案语料）`)
   } finally {
     seeding.value = false
   }
+}
+
+function exportCorpus() {
+  if (!corpusExport.value.ready) {
+    ElMessage.warning('当前评测集存在缺少参考答案的用例，无法导出完整语料')
+    return
+  }
+  const blob = new Blob([corpusExport.value.content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `rag-benchmark-corpus-ds${activeDsId.value}.md`
+  a.click()
+  URL.revokeObjectURL(url)
+  ElMessage.success('已导出纯答案语料（不含题干），请上传至目标知识库后运行评测')
 }
 
 async function removeDataset(ds) {
@@ -274,6 +325,7 @@ async function addCase() {
   await request.post(`/eval/datasets/${activeDsId.value}/cases`, caseForm)
   caseForm.query = ''
   caseForm.expectedKeyword = ''
+  caseForm.referenceAnswer = ''
   datasets.value = (await request.get('/eval/datasets')) || []
   await selectDataset(activeDsId.value)
 }
@@ -304,7 +356,7 @@ async function runEval() {
 <style scoped>
 .eval-layout { display: flex; height: 100%; }
 .eval-sidebar {
-  width: 270px;
+  width: 280px;
   background: #fff;
   border-right: 1px solid var(--border);
   padding: 16px 14px;
@@ -314,7 +366,17 @@ async function runEval() {
   flex-shrink: 0;
 }
 .side-head { display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 14px; }
-.seed-btn { width: 100%; }
+.seed-box {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.seed-label { font-size: 11.5px; color: var(--text-sub); font-weight: 600; }
+.seed-btn { width: 100%; margin-left: 0 !important; }
 .ds-list { flex: 1; overflow-y: auto; }
 .ds-item {
   display: flex;
@@ -344,7 +406,7 @@ async function runEval() {
 }
 .eval-header h2 { font-size: 20px; font-weight: 700; }
 .eval-header p { font-size: 13px; color: var(--text-sub); margin-top: 4px; }
-.run-controls { display: flex; align-items: center; gap: 8px; }
+.run-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ctrl-label { font-size: 12.5px; color: var(--text-sub); }
 
 .compare-grid {
@@ -381,5 +443,5 @@ async function runEval() {
 }
 .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .card-title { font-weight: 700; font-size: 14px; }
-.add-case-bar { display: flex; gap: 10px; margin-bottom: 14px; }
+.add-case-bar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
 </style>

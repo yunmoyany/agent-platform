@@ -16,5 +16,6 @@ public class AiEvalCase {
     private String query;
     private String expectedKeyword;
     private String expectedDocName;
+    private String referenceAnswer;
     private LocalDateTime createdTime;
 }

@@ -30,16 +30,19 @@ flowchart TB
    - 同时支持外部 MCP（SSE / Streamable HTTP）工具发现，并内置开箱即用的标准 MCP Streamable HTTP 运维服务端（`/api/mcp-builtin/rpc`）。
 3. **异步多格式 Hybrid RAG + 量化评测台（RAG Eval）**
    - 支持 `.txt / .md / .pdf / .docx` 上传，独立 `@Async` 线程池异步执行「解析 → 结构化滑窗切分 → 千问 `text-embedding-v4`（1024 维，自动 <=10 微批）→ Qdrant HNSW 入库」。
-   - 内置 **RAG 评测台**（`EvalView`），一键对比 **Pure Vector vs MySQL Keyword vs Hybrid RRF** 的 **Recall@K、MRR@K 与平均耗时**：
+   - 内置 **RAG 评测台**（`EvalView`）：支持选择目标知识库一键生成 **24 题 Java/Spring/MySQL/Redis/JVM/RAG 基准集**、导出**纯参考答案语料（不含题干防泄露）**，并在评测时**奇偶交替先跑 Vector / Hybrid** 消除 Redis 查询缓存导致的耗时偏置。
+   - 清空 Redis 向量缓存后，在 24 个独立切片语料库上实测 **Top-5（threshold=0.25）公平对比结果**：
 
-| 检索策略 | Top-3 召回率 (Recall@3) | 平均倒数排名 (MRR@3) | 平均耗时（10 题基准实测） |
+| 检索策略 | Top-5 召回率 (Recall@5) | 平均倒数排名 (MRR@5) | 平均耗时（交替冷启动公平实测） |
 | :--- | :---: | :---: | :---: |
-| Pure Vector (Qdrant + 千问 v4 1024d) | 100.0% | 1.0000 | 151 ms（冷启动 API 向量化） |
-| Lexical Keyword (MySQL) | 100.0% | 1.0000 | 8 ms |
-| **Hybrid RRF + Redis 查询向量缓存** | **100.0%** | **1.0000** | **17 ms（缓存加速 ~8.9×）** |
+| Pure Vector (Qdrant + 千问 v4 1024d) | 100.0% | 1.0000 | 66 ms |
+| Lexical Keyword (MySQL) | 79.2% | 0.6979 | 5 ms |
+| Hybrid RRF (Vector 0.7 + Keyword 0.3) | 100.0% | 0.9167 | 68 ms |
+
+   > 评测解读：在语义改写题上，纯词法检索漏召 5/24 题（Recall 79.2%），而千问 v4 向量与 RRF 混合检索均保持 100% 召回；在消除缓存偏置后，Hybrid RRF 相对 Pure Vector 仅增加 ~2ms 融合开销，且可清晰观察到 9/24 题在三路排名上的差异（纯语义改写题若关键词产生宽泛 bigram 噪声，会把部分 #1 微调至 #2，后续可据此调优 RRF 权重或引入 Reranker）。
 
 4. **生产级多租户安全与工程底座**
-   - Spring Security + JWT 无状态认证与多用户数据隔离、API Key AES-256-GCM 加密存储、Redis 滑动窗口限流、Flyway（V1/V2）自动化迁移、统一 `Result<T>`、`GlobalExceptionHandler`、MDC `X-Trace-Id` 与 11 项 JUnit 5 安全/核心单测。
+   - Spring Security + JWT 无状态认证与多用户数据隔离、API Key AES-256-GCM 加密存储、Redis 滑动窗口限流、Flyway（V1/V2/V3）自动化迁移、统一 `Result<T>`、`GlobalExceptionHandler`、MDC `X-Trace-Id` 与 15 项后端 JUnit 5 + 3 项前端 Node 单测。
 
 ---
 
