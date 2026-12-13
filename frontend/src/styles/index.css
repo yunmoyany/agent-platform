@@ -272,14 +272,14 @@ body,
 
 /* Tables */
 .el-table {
-  --el-table-bg-color: transparent;
-  --el-table-tr-bg-color: transparent;
+  --el-table-bg-color: var(--bg-canvas);
+  --el-table-tr-bg-color: var(--bg-canvas);
   --el-table-header-bg-color: #fafafa;
-  --el-table-row-hover-bg-color: rgba(0, 0, 0, 0.025);
+  --el-table-row-hover-bg-color: #f6f7f9;
   --el-table-border-color: var(--border);
   --el-table-text-color: #272930;
   --el-table-header-text-color: #6b707a;
-  background: transparent !important;
+  background: var(--bg-canvas) !important;
   font-size: 12.5px;
 }
 .el-table th.el-table__cell {

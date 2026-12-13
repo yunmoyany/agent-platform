@@ -13,7 +13,13 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
-[架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [部署与开发指南](./docs/deployment.md) · [核心源码导航](#项目目录与核心源码导航)
+[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [部署与开发指南](./docs/deployment.md) · [核心源码导航](#项目目录与核心源码导航)
+
+<br />
+
+<img src="./docs/images/chat-hitl.png" alt="Agent Platform ReAct 流式编排、RAG 溯源与 HITL 人工审批" width="96%" />
+
+<sub>ReAct 工具流式编排 · 两阶段混合 RAG 片段溯源 · 高危只读 Text-to-SQL 实时 HITL 挂起审批卡片</sub>
 
 </div>
 
@@ -23,7 +29,7 @@
 
 **Agent Platform** 是一套基于 **Java 21 + Spring Boot 3.5 + Spring AI 1.1 + MySQL 8.0 + Redis 7 + Qdrant + Vue 3.5** 构建的多租户 AI 智能体与企业知识库工作台。
 
-项目并非简单的 LLM 对话封装，而是针对 **大模型应用生产落地中的 5 大工程痛点** 提供端到端解决方案：
+项目围绕 **大模型应用生产落地中的 5 大工程痛点** 进行端到端架构设计，不依赖黑盒外部编排框架，所有核心机制均可直接溯源到清晰、可测试的 Java 工程实现：
 
 | 生产落地痛点 | 本项目工程解法 | 核心源码 |
 | :--- | :--- | :--- |
@@ -32,6 +38,37 @@
 | **Prompt Injection 安全风险** | 自研递归下降算术解析器替代 SpEL 消除 RCE；Text-to-SQL 四重护栏（白名单表 / 禁 DDL / 禁注释 / `LIMIT 50`） | [`SafeMathEvaluator.java`](backend/src/main/java/com/agent/platform/common/SafeMathEvaluator.java) / [`SafeSqlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeSqlValidator.java) |
 | **多模型与外部工具难扩展** | 运行时动态构造 OpenAI 兼容 `ChatClient`；双向支持 **MCP 协议**（外部 Client 发现 + 内置 JSON-RPC 2.0 Server） | [`DynamicChatModelFactory.java`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) / [`McpClientService.java`](backend/src/main/java/com/agent/platform/service/McpClientService.java) |
 | **链路黑盒与多租户串数据** | 全链路 MDC `TraceId` + 工具审计异步回填 `message_id` + Prometheus 指标；MySQL / Qdrant 双层 `user_id` 隔离 + AES-256-GCM 密钥加密 | [`TraceIdFilter.java`](backend/src/main/java/com/agent/platform/common/TraceIdFilter.java) / [`CryptoUtil.java`](backend/src/main/java/com/agent/platform/common/CryptoUtil.java) |
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>1. ReAct 编排、RAG 引用溯源与 HITL 审批流</strong><br />
+      <sub>实时渲染工具调用手风琴、知识库切片溯源标签与高危 SQL 人工放行卡片</sub><br /><br />
+      <img src="./docs/images/chat-hitl.png" alt="ReAct 与 HITL 审批流" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>2. 两阶段 RAG 防偏置量化评测台</strong><br />
+      <sub>支持纯参考答案语料导出与奇偶交替冷启动，直观对比 3 路 Recall@5 / MRR@5</sub><br /><br />
+      <img src="./docs/images/rag-eval.png" alt="RAG 量化评测台" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>3. 全链路可观测与工具 / HITL 审计大盘</strong><br />
+      <sub>聚合成功率、耗时、Token 消耗与 TraceId 追踪，支持工具日志与审批记录双视图</sub><br /><br />
+      <img src="./docs/images/observability-logs.png" alt="可观测与工具审计台" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>4. 自由多模型接入与 MCP 协议扩展</strong><br />
+      <sub>内置 15 家主流厂商预设与内联 SVG 图标，AES-256-GCM 静态加密与一键拉取 /models</sub><br /><br />
+      <img src="./docs/images/models-mcp.png" alt="多模型路由与 MCP 扩展" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -117,7 +154,8 @@ agent-platform/
 │   ├── src/views/                          # chat / agents / knowledge / eval / logs / settings / login
 │   ├── src/components/                     # ProviderIcon（15 家模型供应商内联 SVG）
 │   └── src/utils/                          # markdown（按需 highlight.js）/ evalExport + Node 单元测试
-├── docs/                                   # 架构设计 / RAG 评测报告 / 部署开发文档
+├── docs/                                   # 架构设计 / RAG 评测报告 / 部署开发文档 / UI 截图
+│   └── images/                             # chat-hitl.png / rag-eval.png / observability-logs.png / models-mcp.png
 ├── .github/workflows/ci.yml                # 后端测试 + 前端测试构建 + Compose 校验 CI
 ├── docker-compose.yml                      # MySQL 8 + Redis 7 + Qdrant + Backend + Frontend 一键编排
 └── .env.example                            # 环境变量模板

@@ -61,25 +61,25 @@
           </div>
 
           <el-table :data="logs" stripe v-loading="loading">
-            <el-table-column prop="id" label="ID" width="70" />
-            <el-table-column prop="toolName" label="工具名" width="175" />
-            <el-table-column prop="toolSource" label="来源" width="100">
+            <el-table-column prop="id" label="ID" width="60" />
+            <el-table-column prop="toolName" label="工具名" width="165" />
+            <el-table-column prop="toolSource" label="来源" width="90">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.toolSource === 'RAG' ? 'success' : row.toolSource === 'MCP' ? 'warning' : 'info'">
                   {{ row.toolSource }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="status" label="状态" width="100">
+            <el-table-column prop="status" label="状态" width="95">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.status === 'SUCCESS' ? 'success' : row.status === 'REJECTED' ? 'warning' : 'danger'">{{ row.status }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="costTimeMs" label="耗时 (ms)" width="105" />
-            <el-table-column prop="toolParams" label="入参摘要" min-width="180" show-overflow-tooltip />
-            <el-table-column prop="traceId" label="TraceId" width="150" show-overflow-tooltip />
-            <el-table-column prop="createdTime" label="调用时间" width="170" />
-            <el-table-column label="详情" width="80" fixed="right">
+            <el-table-column prop="costTimeMs" label="耗时 (ms)" width="90" />
+            <el-table-column prop="toolParams" label="入参摘要" min-width="170" show-overflow-tooltip />
+            <el-table-column prop="traceId" label="TraceId" width="145" show-overflow-tooltip />
+            <el-table-column prop="createdTime" label="调用时间" width="155" />
+            <el-table-column label="详情" width="68" fixed="right">
               <template #default="{ row }">
                 <el-button link type="primary" size="small" @click="openDetail(row)">查看</el-button>
               </template>
