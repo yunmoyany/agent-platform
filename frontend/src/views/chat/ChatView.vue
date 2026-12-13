@@ -94,6 +94,28 @@
               </div>
             </div>
 
+            <!-- Interactive HITL High-Risk Tool Approval Cards -->
+            <div v-if="m.approvals && m.approvals.length" class="approval-cards">
+              <div v-for="apr in m.approvals" :key="apr.approvalId" class="approval-card" :class="apr.status">
+                <div class="apr-head">
+                  <el-icon color="#d97706"><WarningFilled /></el-icon>
+                  <span class="apr-title">高危工具人工审批（HITL）· <code>{{ apr.toolName }}</code></span>
+                  <el-tag size="small" :type="apr.status === 'PENDING' ? 'warning' : apr.status === 'APPROVED' ? 'success' : 'danger'">
+                    {{ apr.status === 'PENDING' ? '等待确认' : apr.status === 'APPROVED' ? '已同意执行' : apr.status }}
+                  </el-tag>
+                </div>
+                <pre class="apr-params">{{ apr.params }}</pre>
+                <div v-if="apr.status === 'PENDING'" class="apr-actions">
+                  <el-button size="small" type="success" :loading="apr.submitting" @click="decideApproval(apr, true)">
+                    同意执行
+                  </el-button>
+                  <el-button size="small" type="danger" plain :loading="apr.submitting" @click="decideApproval(apr, false)">
+                    拒绝执行
+                  </el-button>
+                </div>
+              </div>
+            </div>
+
             <!-- Message Bubble -->
             <div class="bubble" :class="{ typing: m.typing && !m.content }">
               <div v-if="m.role === 'user'" class="plain-text">{{ m.content }}</div>
@@ -184,8 +206,8 @@ const activeCitation = ref(null)
 let abortController = null
 
 const quickPrompts = [
-  '北京和武汉现在的天气怎么样？再帮我查一下武汉的常住人口',
-  '帮我精确计算 (3.5 * 8 + 12) / 2 + 2^5 等于多少',
+  '帮我用 Text-to-SQL 统计 demo_city 表里人口最多的前 5 个城市（触发 HITL 人工审批）',
+  '联网搜索一下 Spring AI 1.1 最近有哪些重要特性',
   '请检索知识库，总结已上传文档的核心要点',
 ]
 
@@ -278,6 +300,7 @@ async function send() {
     role: 'assistant',
     content: '',
     toolCalls: [],
+    approvals: [],
     citations: [],
     promptTokens: 0,
     completionTokens: 0,
@@ -361,6 +384,22 @@ async function send() {
           tc.errorMessage = data.errorMessage || ''
           tc.costTimeMs = data.costTimeMs
         }
+      } else if (eventName === 'approval_required' && data) {
+        reactiveAiMsg.approvals.push({
+          approvalId: data.approvalId,
+          callId: data.callId,
+          toolName: data.toolName,
+          source: data.source || 'BUILTIN',
+          params: data.params || '{}',
+          status: 'PENDING',
+          submitting: false,
+        })
+      } else if (eventName === 'approval_resolved' && data) {
+        const apr = reactiveAiMsg.approvals.find((a) => a.approvalId === data.approvalId)
+        if (apr) {
+          apr.status = data.status || 'APPROVED'
+          apr.submitting = false
+        }
       } else if (eventName === 'citation' && Array.isArray(data?.hits)) {
         reactiveAiMsg.citations.push(...data.hits)
       } else if (eventName === 'token') {
@@ -410,6 +449,19 @@ async function send() {
 function openCitation(cite) {
   activeCitation.value = cite
   citeDrawerVisible.value = true
+}
+
+async function decideApproval(apr, approved) {
+  apr.submitting = true
+  try {
+    await request.post(`/approvals/${apr.approvalId}/decision`, {
+      approved,
+      note: approved ? '用户确认放行' : '用户在对话界面拒绝执行',
+    })
+    apr.status = approved ? 'APPROVED' : 'REJECTED'
+  } finally {
+    apr.submitting = false
+  }
 }
 
 function handleCodeCopy(e) {
@@ -781,4 +833,27 @@ function scrollToBottom() {
   border-radius: 10px;
   border: 1px solid var(--border);
 }
+
+.approval-cards { display: flex; flex-direction: column; gap: 8px; }
+.approval-card {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: 11px;
+  padding: 12px 14px;
+}
+.approval-card.APPROVED { background: #f0fdf4; border-color: #86efac; }
+.approval-card.REJECTED, .approval-card.TIMEOUT { background: #fef2f2; border-color: #fca5a5; }
+.apr-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; font-weight: 700; }
+.apr-title { flex: 1; }
+.apr-params {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-bottom: 10px;
+}
+.apr-actions { display: flex; gap: 8px; }
 </style>

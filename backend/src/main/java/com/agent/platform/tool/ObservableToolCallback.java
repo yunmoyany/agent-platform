@@ -1,5 +1,6 @@
 package com.agent.platform.tool;
 
+import com.agent.platform.service.HitlApprovalService;
 import com.agent.platform.service.ToolLogService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.ToolCallback;
@@ -12,26 +13,32 @@ import java.util.UUID;
 
 /**
  * Decorator around any Spring AI ToolCallback (Built-in / RAG / MCP) that:
- *   1. Emits real-time `tool_start` and `tool_end` SSE events to the frontend
- *   2. Captures structured execution records for message history replay
- *   3. Persists audit records into `ai_tool_log`
+ *   1. Emits real-time `tool_start` and `tool_end` SSE events
+ *   2. Enforces Human-in-the-Loop (HITL) approval for high-risk tools (`approval_required` -> suspend -> `approval_resolved`)
+ *   3. Persists audit records into `ai_tool_log` & message history snapshots
  */
 @Slf4j
 public class ObservableToolCallback implements ToolCallback {
 
     private final ToolCallback delegate;
     private final String toolSource;
+    private final boolean requireApproval;
     private final ToolExecutionContext ctx;
     private final ToolLogService toolLogService;
+    private final HitlApprovalService hitlApprovalService;
 
     public ObservableToolCallback(ToolCallback delegate,
                                   String toolSource,
+                                  boolean requireApproval,
                                   ToolExecutionContext ctx,
-                                  ToolLogService toolLogService) {
+                                  ToolLogService toolLogService,
+                                  HitlApprovalService hitlApprovalService) {
         this.delegate = delegate;
         this.toolSource = toolSource;
+        this.requireApproval = requireApproval;
         this.ctx = ctx;
         this.toolLogService = toolLogService;
+        this.hitlApprovalService = hitlApprovalService;
     }
 
     @Override
@@ -56,7 +63,54 @@ public class ObservableToolCallback implements ToolCallback {
         startEvent.put("toolName", toolName);
         startEvent.put("source", toolSource);
         startEvent.put("params", truncate(safeInput, 500));
+        startEvent.put("requireApproval", requireApproval);
         ctx.emit("tool_start", startEvent);
+
+        // Human-in-the-Loop (HITL) Gate for high-risk tools
+        if (requireApproval && hitlApprovalService != null) {
+            String approvalId = hitlApprovalService.createPending(
+                    ctx.getUserId(), ctx.getSessionId(), ctx.getTraceId(), toolName, toolSource, safeInput);
+            Map<String, Object> aprEvent = new LinkedHashMap<>();
+            aprEvent.put("approvalId", approvalId);
+            aprEvent.put("callId", callId);
+            aprEvent.put("toolName", toolName);
+            aprEvent.put("source", toolSource);
+            aprEvent.put("params", truncate(safeInput, 1000));
+            aprEvent.put("timeoutSeconds", HitlApprovalService.DEFAULT_TIMEOUT_SECONDS);
+            ctx.emit("approval_required", aprEvent);
+
+            HitlApprovalService.ApprovalDecision decision = hitlApprovalService.awaitDecision(
+                    approvalId, HitlApprovalService.DEFAULT_TIMEOUT_SECONDS);
+
+            Map<String, Object> resolvedEvent = new LinkedHashMap<>();
+            resolvedEvent.put("approvalId", approvalId);
+            resolvedEvent.put("callId", callId);
+            resolvedEvent.put("status", decision.getStatus());
+            resolvedEvent.put("note", decision.getNote());
+            ctx.emit("approval_resolved", resolvedEvent);
+
+            if (!decision.isApproved()) {
+                long costMs = System.currentTimeMillis() - start;
+                String reason = (decision.getNote() == null || decision.getNote().isBlank())
+                        ? "用户拒绝执行该高危工具" : decision.getNote();
+
+                Map<String, Object> endEvent = new LinkedHashMap<>();
+                endEvent.put("callId", callId);
+                endEvent.put("toolName", toolName);
+                endEvent.put("source", toolSource);
+                endEvent.put("status", decision.getStatus());
+                endEvent.put("errorMessage", reason);
+                endEvent.put("costTimeMs", costMs);
+                ctx.emit("tool_end", endEvent);
+
+                ctx.recordToolCall(new ToolExecutionContext.ToolCallRecord(
+                        callId, toolName, toolSource, truncate(safeInput, 1000), "", decision.getStatus(), reason, costMs));
+                toolLogService.record(ctx.getUserId(), ctx.getSessionId(), null, ctx.getTraceId(),
+                        toolName, toolSource, safeInput, null, decision.getStatus(), reason, costMs);
+
+                return "人工审批未通过（" + decision.getStatus() + "）：" + reason + "。请尊重用户决定，不要重复调用该工具。";
+            }
+        }
 
         try {
             String result = delegate.call(toolInput);

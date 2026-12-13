@@ -1,6 +1,7 @@
 package com.agent.platform.tool;
 
 import com.agent.platform.common.SafeMathEvaluator;
+import com.agent.platform.common.SafeSqlValidator;
 import com.agent.platform.entity.City;
 import com.agent.platform.mapper.CityMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -10,43 +11,66 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Built-in ReAct Tools.
- * Security hardening: replaced SpelExpressionParser with SafeMathEvaluator (zero RCE risk).
+ * Built-in Production ReAct Tools:
+ *   - SafeMathEvaluator (RCE-proof arithmetic)
+ *   - Real-time Web Search (Bing CN)
+ *   - Controlled Read-Only Text-to-SQL (Schema inspection + allowlisted SELECT guardrail)
+ *   - Live Weather (Open-Meteo) + Time + City lookup
  */
 @Slf4j
 @Component
 public class AgentTools {
 
+    private static final Pattern BING_BLOCK = Pattern.compile("<li class=\"b_algo\"[\\s\\S]*?</li>");
+    private static final Pattern BING_LINK = Pattern.compile("<h2[^>]*><a[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>");
+    private static final Pattern BING_SNIPPET = Pattern.compile("<p[^>]*>([\\s\\S]*?)</p>");
+
     private final CityMapper cityMapper;
+    private final JdbcTemplate jdbcTemplate;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
 
-    public AgentTools(CityMapper cityMapper, ObjectMapper objectMapper) {
+    public AgentTools(CityMapper cityMapper, JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
         this.cityMapper = cityMapper;
+        this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
         f.setConnectTimeout(5_000);
-        f.setReadTimeout(10_000);
+        f.setReadTimeout(12_000);
         this.restClient = RestClient.builder().requestFactory(f).build();
     }
 
     public static List<Map<String, String>> catalog() {
         return List.of(
-                Map.of("name", "getCurrentTime", "label", "当前时间", "description", "获取当前北京时间（年月日时分秒）"),
-                Map.of("name", "calculate", "label", "安全计算器", "description", "支持四则运算、括号、取模与幂运算（防注入安全解析）"),
-                Map.of("name", "queryCityInfo", "label", "城市数据库查询", "description", "查询 MySQL demo_city 表中的城市常住人口、省份与简介"),
-                Map.of("name", "getWeather", "label", "实时天气查询", "description", "调用 Open-Meteo 实时天气接口查询全球城市温度与风速")
+                Map.of("name", "getCurrentTime", "label", "当前时间", "risk", "LOW",
+                        "description", "获取当前北京时间（年月日时分秒）"),
+                Map.of("name", "calculate", "label", "安全计算器", "risk", "LOW",
+                        "description", "四则/括号/取模/幂运算（自研防注入解析器）"),
+                Map.of("name", "webSearch", "label", "实时联网搜索", "risk", "LOW",
+                        "description", "通过 Bing CN 实时检索网页资讯并返回 Top-5 摘要与链接"),
+                Map.of("name", "inspectAnalyticsTables", "label", "查看分析库表结构", "risk", "LOW",
+                        "description", "列出 Text-to-SQL 白名单分析表及其字段说明"),
+                Map.of("name", "executeReadOnlySql", "label", "受控只读 Text-to-SQL", "risk", "HIGH",
+                        "description", "执行白名单只读 SELECT 统计分析（默认需人工审批 HITL）"),
+                Map.of("name", "getWeather", "label", "实时天气查询", "risk", "LOW",
+                        "description", "调用 Open-Meteo 实时天气接口查询全球城市温度与风速"),
+                Map.of("name", "queryCityInfo", "label", "城市数据查询", "risk", "LOW",
+                        "description", "查询 demo_city 表中的城市常住人口、省份与简介")
         );
     }
 
@@ -67,6 +91,91 @@ public class AgentTools {
         }
     }
 
+    @Tool(description = "实时联网搜索最新资讯、技术文档或事实信息，返回 Top-5 标题、摘要与链接。")
+    public String webSearch(@ToolParam(description = "搜索关键词，尽量简洁精准") String query) {
+        if (query == null || query.isBlank()) {
+            return "搜索关键词不能为空";
+        }
+        try {
+            String encoded = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8);
+            String html = restClient.get()
+                    .uri("https://cn.bing.com/search?q=" + encoded + "&mkt=zh-CN")
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9")
+                    .retrieve()
+                    .body(String.class);
+
+            if (html == null || html.isBlank()) {
+                return "未获取到搜索结果";
+            }
+            List<String> items = new ArrayList<>();
+            Matcher m = BING_BLOCK.matcher(html);
+            while (m.find() && items.size() < 5) {
+                String block = m.group();
+                Matcher lm = BING_LINK.matcher(block);
+                if (!lm.find()) continue;
+                String href = lm.group(1);
+                String title = stripHtml(lm.group(2));
+                String snippet = "";
+                Matcher sm = BING_SNIPPET.matcher(block);
+                if (sm.find()) {
+                    snippet = stripHtml(sm.group(1));
+                }
+                if (!title.isBlank()) {
+                    items.add((items.size() + 1) + ". " + title + "\n   摘要: " + snippet + "\n   链接: " + href);
+                }
+            }
+            if (items.isEmpty()) {
+                return "联网搜索未解析到有效结果（关键词: " + query + "）";
+            }
+            return "联网搜索结果（Bing CN Top-" + items.size() + "）:\n" + String.join("\n", items);
+        } catch (Exception e) {
+            log.warn("Web search failed: {}", e.getMessage());
+            return "联网搜索暂时不可用: " + e.getMessage();
+        }
+    }
+
+    @Tool(description = "查看平台只读分析数据库的白名单表结构（用于 Text-to-SQL 查询前了解字段名）")
+    public String inspectAnalyticsTables() {
+        return """
+                允许只读 SELECT 查询的白名单分析表（严禁查询 sys_user / ai_model_provider）：
+                1. ai_session (id, user_id, agent_id, title, model_name, message_count, created_time, updated_time)
+                2. ai_message (id, session_id, user_id, role, prompt_tokens, completion_tokens, latency_ms, created_time)
+                3. ai_knowledge_base (id, user_id, name, description, chunk_size, chunk_overlap, doc_count, created_time)
+                4. ai_document (id, kb_id, user_id, filename, file_type, file_size, chunk_count, status, created_time)
+                5. ai_tool_log (id, user_id, session_id, tool_name, tool_source, status, cost_time_ms, created_time)
+                6. ai_agent (id, user_id, name, model_name, temperature, rag_top_k, is_builtin)
+                7. ai_eval_run (id, kb_id, top_k, total_cases, vector_recall, keyword_recall, hybrid_recall, vector_mrr, hybrid_mrr, created_time)
+                8. demo_city (id, name, province, population, description)
+                """;
+    }
+
+    @Tool(description = "执行受控只读 SQL（仅允许白名单分析表的单条 SELECT 语句，自动限制最多返回 50 行）。执行前建议先调用 inspectAnalyticsTables 确认字段名。")
+    public String executeReadOnlySql(@ToolParam(description = "标准 MySQL 只读 SELECT 查询语句，如 SELECT tool_name, COUNT(*) AS cnt FROM ai_tool_log GROUP BY tool_name") String sql) {
+        try {
+            String safeSql = SafeSqlValidator.validateAndNormalize(sql);
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(safeSql);
+            if (rows.isEmpty()) {
+                return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
+            }
+            List<String> cols = new ArrayList<>(rows.get(0).keySet());
+            StringBuilder sb = new StringBuilder("SQL 执行成功（返回 ").append(rows.size()).append(" 行）：\n");
+            sb.append("| ").append(String.join(" | ", cols)).append(" |\n");
+            sb.append("| ").append(String.join(" | ", cols.stream().map(c -> "---").toList())).append(" |\n");
+            int limit = Math.min(rows.size(), 30);
+            for (int i = 0; i < limit; i++) {
+                Map<String, Object> r = rows.get(i);
+                List<String> vals = cols.stream()
+                        .map(c -> String.valueOf(r.getOrDefault(c, "")).replace("\n", " "))
+                        .toList();
+                sb.append("| ").append(String.join(" | ", vals)).append(" |\n");
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "SQL 安全校验或执行失败: " + e.getMessage();
+        }
+    }
+
     @Tool(description = "查询城市信息（常住人口、省份、简介）。数据来自平台数据库 demo_city 表。")
     public String queryCityInfo(@ToolParam(description = "城市名称，如: 北京、武汉") String cityName) {
         if (cityName == null || cityName.isBlank()) {
@@ -75,7 +184,7 @@ public class AgentTools {
         City city = cityMapper.selectOne(
                 Wrappers.<City>lambdaQuery().eq(City::getName, cityName.trim()));
         if (city == null) {
-            return "未找到城市: " + cityName + "（当前示例库包含北京、上海、广州、深圳、武汉、成都、杭州、西安、重庆、长沙）";
+            return "未找到城市: " + cityName + "（示例库包含北京、上海、广州、深圳、武汉、成都、杭州、西安、重庆、长沙）";
         }
         return String.format("城市: %s | 省份: %s | 常住人口: %d万 | 简介: %s",
                 city.getName(), city.getProvince(), city.getPopulation(), city.getDescription());
@@ -111,6 +220,19 @@ public class AgentTools {
             log.error("Weather lookup failed: {}", e.getMessage());
             return "天气查询失败: " + e.getMessage();
         }
+    }
+
+    private String stripHtml(String s) {
+        if (s == null) return "";
+        return s.replaceAll("<[^>]+>", "")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&nbsp;", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
     }
 
     private String weatherCodeToZh(int code) {

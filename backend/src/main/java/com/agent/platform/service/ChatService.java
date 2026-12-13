@@ -49,6 +49,7 @@ public class ChatService {
     private final KnowledgeBaseService kbService;
     private final McpClientService mcpClientService;
     private final ToolLogService toolLogService;
+    private final HitlApprovalService hitlApprovalService;
     private final AgentTools agentTools;
     private final ObjectMapper objectMapper;
 
@@ -59,6 +60,7 @@ public class ChatService {
                        KnowledgeBaseService kbService,
                        McpClientService mcpClientService,
                        ToolLogService toolLogService,
+                       HitlApprovalService hitlApprovalService,
                        AgentTools agentTools,
                        ObjectMapper objectMapper) {
         this.agentService = agentService;
@@ -68,6 +70,7 @@ public class ChatService {
         this.kbService = kbService;
         this.mcpClientService = mcpClientService;
         this.toolLogService = toolLogService;
+        this.hitlApprovalService = hitlApprovalService;
         this.agentTools = agentTools;
         this.objectMapper = objectMapper;
     }
@@ -197,13 +200,16 @@ public class ChatService {
 
     private List<ToolCallback> buildTurnTools(Long userId, AiAgent agent, ToolExecutionContext ctx) {
         List<ToolCallback> result = new ArrayList<>();
+        Set<String> approvalTools = new HashSet<>(agentService.parseStringList(agent.getApprovalToolsJson()));
 
         // 1. Built-in @Tool callbacks filtered by Agent's enabledTools
         Set<String> enabledBuiltins = new HashSet<>(agentService.parseStringList(agent.getEnabledToolsJson()));
         if (!enabledBuiltins.isEmpty()) {
             for (ToolCallback cb : ToolCallbacks.from(agentTools)) {
-                if (enabledBuiltins.contains(cb.getToolDefinition().name())) {
-                    result.add(new ObservableToolCallback(cb, "BUILTIN", ctx, toolLogService));
+                String name = cb.getToolDefinition().name();
+                if (enabledBuiltins.contains(name)) {
+                    boolean needApproval = approvalTools.contains(name);
+                    result.add(new ObservableToolCallback(cb, "BUILTIN", needApproval, ctx, toolLogService, hitlApprovalService));
                 }
             }
         }
@@ -214,14 +220,17 @@ public class ChatService {
             int topK = agent.getRagTopK() == null ? 5 : agent.getRagTopK();
             double threshold = agent.getRagThreshold() == null ? 0.35 : agent.getRagThreshold();
             ToolCallback ragCb = createRagToolCallback(userId, kbIds, topK, threshold, ctx);
-            result.add(new ObservableToolCallback(ragCb, "RAG", ctx, toolLogService));
+            result.add(new ObservableToolCallback(ragCb, "RAG", approvalTools.contains("searchKnowledgeBase"),
+                    ctx, toolLogService, hitlApprovalService));
         }
 
         // 3. External MCP Server Tools
         List<Long> mcpIds = agentService.parseLongList(agent.getMcpServerIdsJson());
         if (!mcpIds.isEmpty()) {
+            boolean approveAllMcp = approvalTools.contains("__MCP__");
             for (ToolCallback mcpCb : mcpClientService.buildToolCallbacks(userId, mcpIds)) {
-                result.add(new ObservableToolCallback(mcpCb, "MCP", ctx, toolLogService));
+                boolean needApproval = approveAllMcp || approvalTools.contains(mcpCb.getToolDefinition().name());
+                result.add(new ObservableToolCallback(mcpCb, "MCP", needApproval, ctx, toolLogService, hitlApprovalService));
             }
         }
 

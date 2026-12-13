@@ -21,18 +21,25 @@ flowchart TB
 
 ## 核心工程亮点
 
-1. **全链路可观测 ReAct 编排 & 结构化 SSE 协议**
-   - 自研 `ObservableToolCallback` 统一拦截内置工具、RAG 工具与 MCP 外部工具执行，实时推送 `meta / tool_start / tool_end / citation / token / done / error` 结构化 SSE 事件。
-   - 每次工具调用自动落库 `ai_tool_log`（含入参、返回、状态、耗时、TraceId），前端提供可观测审计大盘与 KPI 统计，消息历史完整回放工具卡片与引用溯源。
-2. **异步多格式 Hybrid RAG（千问 1024d + Qdrant HNSW + MySQL RRF 混合检索）**
-   - 支持 `.txt / .md / .pdf / .docx` 文档上传，基于独立 `@Async` 线程池异步执行「解析 → 结构化滑窗切分 → 千问 `text-embedding-v4` 批量向量化（自动 <=10 条微批）→ Qdrant HNSW 入库」。
-   - 检索侧采用 **Qdrant 余弦向量检索 + MySQL 关键词检索 + Reciprocal Rank Fusion (RRF) 融合**，支持相似度阈值过滤、Redis 查询向量缓存与前端切片预览。
-3. **多模型动态路由 + Agent 工坊 + MCP 协议扩展**
-   - 支持动态管理多个 OpenAI 兼容模型供应商（API Key 使用 **AES-256-GCM** 加密存储），可视化创建自定义智能体（System Prompt、模型、温度、历史窗口、工具开关、知识库绑定、MCP 绑定）。
-   - 内置轻量级 **MCP Client**（支持 SSE 与 Streamable HTTP），可动态发现外部 MCP 工具并注入 Spring AI ReAct 工具循环。
-4. **生产级安全与工程底座**
-   - **安全加固**：以自研递归下降安全数学解析器 `SafeMathEvaluator` 替代 `SpelExpressionParser`，彻底消除 Prompt 注入引发的 SpEL RCE 风险；文件名路径穿越清洗与级联清理磁盘/Qdrant/MySQL。
-   - **工程规范**：Spring Security + JWT 无状态认证与多用户数据隔离、Redis 滑动窗口限流、Flyway 数据库迁移、统一 `Result<T>` 响应体、`GlobalExceptionHandler`、MDC `X-Trace-Id` 链路日志与 JUnit 5 单测。
+1. **全链路可观测 ReAct 编排 + Human-in-the-Loop (HITL) 高危审批**
+   - 自研 `ObservableToolCallback` 统一拦截内置工具、RAG 工具与 MCP 外部工具执行，实时推送 `meta / tool_start / approval_required / approval_resolved / tool_end / citation / token / done / error` 结构化 SSE 事件。
+   - **真实 HITL 挂起与放行机制**：对高危工具（如受控 Text-to-SQL `executeReadOnlySql`、外部 MCP 工具，支持按 Agent 自定义审批清单），工具线程通过 `CompletableFuture` 挂起等待，前端对话气泡实时渲染「同意执行 / 拒绝执行」确认卡片，审批结果落库 `ai_approval_request` 并即时唤醒 ReAct 循环。
+   - 每次工具调用自动落库 `ai_tool_log`（入参、返回、状态、耗时、TraceId），前端提供可观测审计大盘与 KPI 统计。
+2. **实用工具集 + 受控只读 Text-to-SQL + 内置标准 MCP Server**
+   - 内置 **实时联网搜索（Bing CN Top-5）**、**受控只读 Text-to-SQL**（`SafeSqlValidator` 白名单表校验 + 阻断一切 DDL/DML/敏感表/注释/时间盲注 + 强制 `LIMIT 50`）、**安全数学解析器**（自研递归下降 `SafeMathEvaluator` 替代 `SpelExpressionParser`，彻底消除 SpEL RCE 漏洞）。
+   - 同时支持外部 MCP（SSE / Streamable HTTP）工具发现，并内置开箱即用的标准 MCP Streamable HTTP 运维服务端（`/api/mcp-builtin/rpc`）。
+3. **异步多格式 Hybrid RAG + 量化评测台（RAG Eval）**
+   - 支持 `.txt / .md / .pdf / .docx` 上传，独立 `@Async` 线程池异步执行「解析 → 结构化滑窗切分 → 千问 `text-embedding-v4`（1024 维，自动 <=10 微批）→ Qdrant HNSW 入库」。
+   - 内置 **RAG 评测台**（`EvalView`），一键对比 **Pure Vector vs MySQL Keyword vs Hybrid RRF** 的 **Recall@K、MRR@K 与平均耗时**：
+
+| 检索策略 | Top-3 召回率 (Recall@3) | 平均倒数排名 (MRR@3) | 平均耗时（10 题基准实测） |
+| :--- | :---: | :---: | :---: |
+| Pure Vector (Qdrant + 千问 v4 1024d) | 100.0% | 1.0000 | 151 ms（冷启动 API 向量化） |
+| Lexical Keyword (MySQL) | 100.0% | 1.0000 | 8 ms |
+| **Hybrid RRF + Redis 查询向量缓存** | **100.0%** | **1.0000** | **17 ms（缓存加速 ~8.9×）** |
+
+4. **生产级多租户安全与工程底座**
+   - Spring Security + JWT 无状态认证与多用户数据隔离、API Key AES-256-GCM 加密存储、Redis 滑动窗口限流、Flyway（V1/V2）自动化迁移、统一 `Result<T>`、`GlobalExceptionHandler`、MDC `X-Trace-Id` 与 11 项 JUnit 5 安全/核心单测。
 
 ---
 

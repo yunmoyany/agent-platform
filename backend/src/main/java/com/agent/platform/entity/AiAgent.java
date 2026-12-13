@@ -22,6 +22,7 @@ public class AiAgent {
     private Double temperature;
     private Integer maxHistory;
     private String enabledToolsJson;
+    private String approvalToolsJson;
     private String mcpServerIdsJson;
     private String kbIdsJson;
     private Integer ragTopK;

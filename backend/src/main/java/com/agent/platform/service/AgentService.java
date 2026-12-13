@@ -125,6 +125,7 @@ public class AgentService {
         a.setRagTopK(req.getRagTopK() == null ? 5 : Math.max(1, Math.min(15, req.getRagTopK())));
         a.setRagThreshold(req.getRagThreshold() == null ? 0.35 : Math.max(0.0, Math.min(1.0, req.getRagThreshold())));
         a.setEnabledToolsJson(writeJson(req.getEnabledTools()));
+        a.setApprovalToolsJson(writeJson(req.getApprovalTools()));
         a.setMcpServerIdsJson(writeJson(req.getMcpServerIds()));
         a.setKbIdsJson(writeJson(req.getKbIds()));
     }
@@ -149,6 +150,7 @@ public class AgentService {
         vo.setTemperature(a.getTemperature());
         vo.setMaxHistory(a.getMaxHistory());
         vo.setEnabledTools(parseStringList(a.getEnabledToolsJson()));
+        vo.setApprovalTools(parseStringList(a.getApprovalToolsJson()));
         vo.setMcpServerIds(parseLongList(a.getMcpServerIdsJson()));
         vo.setKbIds(parseLongList(a.getKbIdsJson()));
         vo.setRagTopK(a.getRagTopK());
@@ -168,6 +170,7 @@ public class AgentService {
         private Double temperature;
         private Integer maxHistory;
         private List<String> enabledTools;
+        private List<String> approvalTools;
         private List<Long> mcpServerIds;
         private List<Long> kbIds;
         private Integer ragTopK;
@@ -186,6 +189,7 @@ public class AgentService {
         private Double temperature;
         private Integer maxHistory;
         private List<String> enabledTools;
+        private List<String> approvalTools;
         private List<Long> mcpServerIds;
         private List<Long> kbIds;
         private Integer ragTopK;

@@ -68,6 +68,7 @@ const navItems = [
   { path: '/chat', label: '对话工作台', icon: 'ChatDotRound' },
   { path: '/agents', label: 'Agent 工坊', icon: 'MagicStick' },
   { path: '/knowledge', label: '知识库 RAG', icon: 'Collection' },
+  { path: '/eval', label: 'RAG 评测台', icon: 'TrendCharts' },
   { path: '/logs', label: '可观测审计', icon: 'DataAnalysis' },
   { path: '/settings', label: '模型与 MCP', icon: 'Setting' },
 ]

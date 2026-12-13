@@ -3,10 +3,12 @@ package com.agent.platform.config;
 import com.agent.platform.common.CryptoUtil;
 import com.agent.platform.entity.AiAgent;
 import com.agent.platform.entity.AiKnowledgeBase;
+import com.agent.platform.entity.AiMcpServer;
 import com.agent.platform.entity.AiModelProvider;
 import com.agent.platform.entity.SysUser;
 import com.agent.platform.mapper.AgentMapper;
 import com.agent.platform.mapper.KnowledgeBaseMapper;
+import com.agent.platform.mapper.McpServerMapper;
 import com.agent.platform.mapper.ModelProviderMapper;
 import com.agent.platform.mapper.UserMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -19,9 +21,10 @@ import org.springframework.stereotype.Component;
 
 /**
  * Idempotent bootstrap seeder:
- *   1. Creates default demo user (admin / admin123)
- *   2. Registers default model providers from env vars if configured
- *   3. Creates a default Knowledge Base & 3 built-in Agents so the platform is ready immediately on first login
+ *   1. Default demo user (admin / admin123)
+ *   2. Default model providers from env vars
+ *   3. Default Knowledge Base & Built-in MCP Server (Streamable HTTP)
+ *   4. Built-in Agents with real tools (Web Search, Controlled Text-to-SQL, HITL approval policy, RAG)
  */
 @Slf4j
 @Component
@@ -31,8 +34,12 @@ public class BootstrapDataInitializer implements ApplicationRunner {
     private final ModelProviderMapper providerMapper;
     private final AgentMapper agentMapper;
     private final KnowledgeBaseMapper kbMapper;
+    private final McpServerMapper mcpServerMapper;
     private final PasswordEncoder passwordEncoder;
     private final CryptoUtil cryptoUtil;
+
+    @Value("${server.port:8083}")
+    private int serverPort;
 
     @Value("${app.bootstrap.glm-api-key:}")
     private String glmApiKey;
@@ -50,12 +57,14 @@ public class BootstrapDataInitializer implements ApplicationRunner {
                                     ModelProviderMapper providerMapper,
                                     AgentMapper agentMapper,
                                     KnowledgeBaseMapper kbMapper,
+                                    McpServerMapper mcpServerMapper,
                                     PasswordEncoder passwordEncoder,
                                     CryptoUtil cryptoUtil) {
         this.userMapper = userMapper;
         this.providerMapper = providerMapper;
         this.agentMapper = agentMapper;
         this.kbMapper = kbMapper;
+        this.mcpServerMapper = mcpServerMapper;
         this.passwordEncoder = passwordEncoder;
         this.cryptoUtil = cryptoUtil;
     }
@@ -65,7 +74,8 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         SysUser admin = ensureDemoAdmin();
         AiModelProvider primaryProvider = ensureDefaultProviders(admin.getId());
         AiKnowledgeBase defaultKb = ensureDefaultKb(admin.getId());
-        ensureBuiltinAgents(admin.getId(), primaryProvider, defaultKb);
+        AiMcpServer builtinMcp = ensureBuiltinMcp(admin.getId());
+        ensureBuiltinAgents(admin.getId(), primaryProvider, defaultKb, builtinMcp);
     }
 
     private SysUser ensureDemoAdmin() {
@@ -157,39 +167,67 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         return kb;
     }
 
-    private void ensureBuiltinAgents(Long adminId, AiModelProvider provider, AiKnowledgeBase defaultKb) {
+    private AiMcpServer ensureBuiltinMcp(Long adminId) {
+        String endpoint = "http://127.0.0.1:" + serverPort + "/api/mcp-builtin/rpc";
+        AiMcpServer mcp = mcpServerMapper.selectOne(
+                Wrappers.<AiMcpServer>lambdaQuery()
+                        .eq(AiMcpServer::getUserId, adminId)
+                        .eq(AiMcpServer::getEndpointUrl, endpoint));
+        if (mcp == null) {
+            mcp = new AiMcpServer();
+            mcp.setUserId(adminId);
+            mcp.setName("平台内置运维 MCP");
+            mcp.setDescription("标准 MCP Streamable HTTP 演示服务，提供平台运行指标与知识库资产盘点工具");
+            mcp.setTransportType("STREAMABLE_HTTP");
+            mcp.setEndpointUrl(endpoint);
+            mcp.setHeadersJson("{}");
+            mcp.setEnabled(1);
+            mcp.setLastSyncStatus("UNCHECKED");
+            mcpServerMapper.insert(mcp);
+            log.info("Bootstrapped built-in MCP Server: {}", endpoint);
+        }
+        return mcp;
+    }
+
+    private void ensureBuiltinAgents(Long adminId, AiModelProvider provider,
+                                     AiKnowledgeBase defaultKb, AiMcpServer builtinMcp) {
         Long cnt = agentMapper.selectCount(Wrappers.<AiAgent>lambdaQuery().eq(AiAgent::getIsBuiltin, 1));
         if (cnt != null && cnt > 0) return;
 
         Long providerId = provider == null ? null : provider.getId();
         String defaultModel = provider == null ? "glm-4-flash" : provider.getDefaultModel();
         String kbJson = defaultKb == null ? "[]" : "[" + defaultKb.getId() + "]";
+        String mcpJson = builtinMcp == null ? "[]" : "[" + builtinMcp.getId() + "]";
 
         insertAgent(adminId, "全能智能助手", "Sparkles",
-                "集成时间、安全计算、城市数据库、实时天气与混合知识库检索的全能 ReAct 智能体",
-                "你是 Agent Platform 的全能智能助手。回答问题要结构清晰、准确客观；遇到实时时间、数学计算、城市数据、实时天气或知识库相关问题时，请主动调用对应工具并在回答中引用结果。",
+                "集成联网搜索、受控只读 Text-to-SQL（HITL 人工审批）、安全计算、内置 MCP 与混合 RAG 检索",
+                "你是 Agent Platform 的全能智能助手。回答结构清晰、严谨客观；需要实时信息时调用 webSearch，需要分析平台数据时先调用 inspectAnalyticsTables 再调用 executeReadOnlySql，涉及内部文档时调用 searchKnowledgeBase 并注明来源。",
                 providerId, defaultModel, 0.7,
-                "[\"getCurrentTime\",\"calculate\",\"queryCityInfo\",\"getWeather\",\"searchKnowledgeBase\"]",
-                kbJson);
+                "[\"getCurrentTime\",\"calculate\",\"webSearch\",\"inspectAnalyticsTables\",\"executeReadOnlySql\",\"getWeather\",\"searchKnowledgeBase\"]",
+                "[\"executeReadOnlySql\"]",
+                mcpJson, kbJson);
 
         insertAgent(adminId, "知识库问答专家", "BookOpen",
-                "专注 RAG 混合检索与溯源问答，优先依据已上传文档作答，拒绝幻觉编造",
-                "你是严谨的企业知识库问答专家。回答任何业务或技术问题前，务必先调用 searchKnowledgeBase 检索相关文档片段。回答必须忠实于检索结果，并注明来源文件名；如果知识库未命中，请明确告知用户。",
+                "专注千问 v4 + Qdrant RRF 混合检索与溯源问答，拒绝幻觉编造",
+                "你是严谨的企业知识库问答专家。回答前务必先调用 searchKnowledgeBase 检索相关文档片段，回答必须忠实于检索结果并注明来源文件名；未命中时明确告知用户。",
                 providerId, defaultModel, 0.3,
                 "[\"searchKnowledgeBase\"]",
-                kbJson);
+                "[]",
+                "[]", kbJson);
 
-        insertAgent(adminId, "数据与计算助手", "Cpu",
-                "专注安全数值计算、城市库查询与实时天气分析",
-                "你是严谨的数据与计算分析助手。涉及数学公式计算时必须调用 calculate 工具确保零心算误差；涉及城市人口或天气时调用 queryCityInfo 与 getWeather 工具。",
+        insertAgent(adminId, "Text-to-SQL 数据分析助手", "Cpu",
+                "受控只读 SQL 分析 + 安全数值计算，执行 SQL 前自动触发 HITL 人工确认卡片",
+                "你是严谨的数据分析助手。分析平台统计数据时，先调用 inspectAnalyticsTables 确认白名单表和字段，再编写标准只读 SELECT SQL 调用 executeReadOnlySql（需经人工审批后执行），涉及复杂运算调用 calculate。",
                 providerId, defaultModel, 0.2,
-                "[\"getCurrentTime\",\"calculate\",\"queryCityInfo\",\"getWeather\"]",
-                "[]");
+                "[\"getCurrentTime\",\"calculate\",\"inspectAnalyticsTables\",\"executeReadOnlySql\",\"queryCityInfo\"]",
+                "[\"executeReadOnlySql\"]",
+                mcpJson, "[]");
         log.info("Bootstrapped 3 built-in Agents");
     }
 
     private void insertAgent(Long adminId, String name, String avatar, String desc, String prompt,
-                             Long providerId, String model, double temp, String toolsJson, String kbJson) {
+                             Long providerId, String model, double temp,
+                             String toolsJson, String approvalToolsJson, String mcpJson, String kbJson) {
         AiAgent a = new AiAgent();
         a.setUserId(adminId);
         a.setName(name);
@@ -201,7 +239,8 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         a.setTemperature(temp);
         a.setMaxHistory(20);
         a.setEnabledToolsJson(toolsJson);
-        a.setMcpServerIdsJson("[]");
+        a.setApprovalToolsJson(approvalToolsJson);
+        a.setMcpServerIdsJson(mcpJson);
         a.setKbIdsJson(kbJson);
         a.setRagTopK(5);
         a.setRagThreshold(0.35);

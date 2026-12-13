@@ -86,6 +86,13 @@
             <el-checkbox value="searchKnowledgeBase">知识库混合检索 (searchKnowledgeBase)</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
+        <el-form-item label="人工审批 HITL">
+          <el-checkbox-group v-model="form.approvalTools">
+            <el-checkbox value="executeReadOnlySql">Text-to-SQL 查询前需审批 (executeReadOnlySql)</el-checkbox>
+            <el-checkbox value="webSearch">联网搜索前需审批 (webSearch)</el-checkbox>
+            <el-checkbox value="__MCP__">所有外部 MCP 工具调用前需审批 (__MCP__)</el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
         <el-form-item label="绑定知识库">
           <el-select v-model="form.kbIds" multiple clearable placeholder="可选：限定检索范围" style="width: 100%">
             <el-option v-for="kb in kbs" :key="kb.id" :label="`${kb.name} (${kb.docCount} 篇)`" :value="kb.id" />
@@ -141,7 +148,8 @@ const form = reactive({
   modelName: 'glm-4-flash',
   temperature: 0.7,
   maxHistory: 20,
-  enabledTools: ['getCurrentTime', 'calculate', 'queryCityInfo', 'getWeather', 'searchKnowledgeBase'],
+  enabledTools: ['getCurrentTime', 'calculate', 'webSearch', 'inspectAnalyticsTables', 'executeReadOnlySql', 'getWeather', 'searchKnowledgeBase'],
+  approvalTools: ['executeReadOnlySql'],
   kbIds: [],
   mcpServerIds: [],
   ragTopK: 5,
@@ -177,6 +185,7 @@ function openEditor(agent) {
       temperature: agent.temperature ?? 0.7,
       maxHistory: agent.maxHistory ?? 20,
       enabledTools: [...(agent.enabledTools || [])],
+      approvalTools: [...(agent.approvalTools || [])],
       kbIds: [...(agent.kbIds || [])],
       mcpServerIds: [...(agent.mcpServerIds || [])],
       ragTopK: agent.ragTopK ?? 5,
@@ -193,6 +202,7 @@ function openEditor(agent) {
       temperature: agent.temperature ?? 0.7,
       maxHistory: agent.maxHistory ?? 20,
       enabledTools: [...(agent.enabledTools || [])],
+      approvalTools: [...(agent.approvalTools || [])],
       kbIds: [...(agent.kbIds || [])],
       mcpServerIds: [...(agent.mcpServerIds || [])],
       ragTopK: agent.ragTopK ?? 5,
@@ -208,7 +218,8 @@ function openEditor(agent) {
       modelName: providers.value[0]?.defaultModel || 'glm-4-flash',
       temperature: 0.7,
       maxHistory: 20,
-      enabledTools: ['getCurrentTime', 'calculate', 'queryCityInfo', 'getWeather', 'searchKnowledgeBase'],
+      enabledTools: ['getCurrentTime', 'calculate', 'webSearch', 'inspectAnalyticsTables', 'executeReadOnlySql', 'getWeather', 'searchKnowledgeBase'],
+      approvalTools: ['executeReadOnlySql'],
       kbIds: [],
       mcpServerIds: [],
       ragTopK: 5,
