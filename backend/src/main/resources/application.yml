@@ -55,6 +55,11 @@ app:
     model: ${EMBEDDING_MODEL:text-embedding-v4}
     dimensions: ${EMBEDDING_DIMENSIONS:1024}
     batch-size: 10
+  rerank:
+    endpoint: ${RERANK_ENDPOINT:https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
+    api-key: ${RERANK_API_KEY:${EMBEDDING_API_KEY:}}
+    model: ${RERANK_MODEL:gte-rerank-v2}
+    enabled: ${RERANK_ENABLED:true}
   qdrant:
     url: ${QDRANT_URL:http://localhost:6333}
     collection: ${QDRANT_COLLECTION:agent_kb_chunks}
@@ -76,6 +81,15 @@ mybatis-plus:
   global-config:
     db-config:
       id-type: auto
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: agent-platform
 
 logging:
   pattern:

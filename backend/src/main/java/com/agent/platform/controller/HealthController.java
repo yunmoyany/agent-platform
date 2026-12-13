@@ -3,6 +3,7 @@ package com.agent.platform.controller;
 import com.agent.platform.common.Result;
 import com.agent.platform.service.QdrantClientService;
 import com.agent.platform.service.QwenEmbeddingService;
+import com.agent.platform.service.QwenRerankService;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,15 +21,18 @@ public class HealthController {
     private final StringRedisTemplate redisTemplate;
     private final QdrantClientService qdrantClient;
     private final QwenEmbeddingService embeddingService;
+    private final QwenRerankService rerankService;
 
     public HealthController(JdbcTemplate jdbcTemplate,
                             StringRedisTemplate redisTemplate,
                             QdrantClientService qdrantClient,
-                            QwenEmbeddingService embeddingService) {
+                            QwenEmbeddingService embeddingService,
+                            QwenRerankService rerankService) {
         this.jdbcTemplate = jdbcTemplate;
         this.redisTemplate = redisTemplate;
         this.qdrantClient = qdrantClient;
         this.embeddingService = embeddingService;
+        this.rerankService = rerankService;
     }
 
     @GetMapping("/health")
@@ -46,11 +50,15 @@ public class HealthController {
                 "dimensions", embeddingService.getDimensions(),
                 "configured", embeddingService.isConfigured()
         ));
+        components.put("rerank", Map.of(
+                "model", rerankService.getModel(),
+                "enabled", rerankService.isAvailable()
+        ));
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("status", (mysqlOk && qdrantOk) ? "UP" : "DEGRADED");
         data.put("app", "agent-platform");
-        data.put("version", "2.3.0");
+        data.put("version", "2.4.0");
         data.put("components", components);
         data.put("time", System.currentTimeMillis());
         return Result.ok(data);

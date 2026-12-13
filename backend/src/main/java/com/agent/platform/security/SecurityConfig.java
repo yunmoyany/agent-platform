@@ -54,7 +54,11 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         // Allow async dispatch for SSE / Flux streaming responses
                         .dispatcherTypeMatchers(DispatcherType.ASYNC, DispatcherType.ERROR).permitAll()
-                        .requestMatchers("/api/health", "/api/auth/login", "/api/auth/register", "/api/mcp-builtin/rpc").permitAll()
+                        .requestMatchers(
+                                "/api/health", "/api/auth/login", "/api/auth/register", "/api/mcp-builtin/rpc",
+                                "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**",
+                                "/actuator/health", "/actuator/prometheus"
+                        ).permitAll()
                         .anyRequest().authenticated()
                 )
                 .exceptionHandling(ex -> ex

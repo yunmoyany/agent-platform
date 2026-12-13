@@ -262,7 +262,7 @@ public class ChatService {
             public String call(String toolInput) {
                 String query = extractQueryParam(toolInput);
                 List<HybridSearchFusion.FusedHit> hits = kbService.search(
-                        userId, kbIds.isEmpty() ? null : kbIds, query, topK, threshold, "HYBRID");
+                        userId, kbIds.isEmpty() ? null : kbIds, query, topK, threshold, "HYBRID_RERANK");
                 if (hits.isEmpty()) {
                     return "知识库中未检索到达到相关度阈值的内容。";
                 }

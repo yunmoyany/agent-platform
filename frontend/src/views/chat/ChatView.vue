@@ -50,9 +50,24 @@
             已挂 {{ activeAgent.mcpServerIds.length }} 个 MCP
           </el-tag>
         </div>
-        <el-button size="small" text type="primary" @click="router.push('/agents')">
-          <el-icon><Setting /></el-icon> 配置 Agent
-        </el-button>
+        <div class="head-actions">
+          <el-select
+            v-if="modelOptions.length"
+            v-model="overrideModelKey"
+            clearable
+            size="small"
+            placeholder="默认模型"
+            style="width: 190px"
+          >
+            <el-option v-for="opt in modelOptions" :key="opt.key" :label="opt.label" :value="opt.key" />
+          </el-select>
+          <el-button size="small" text :disabled="!messages.length" @click="exportChatMarkdown">
+            <el-icon><Download /></el-icon> 导出对话
+          </el-button>
+          <el-button size="small" text type="primary" @click="router.push('/agents')">
+            <el-icon><Setting /></el-icon> 配置 Agent
+          </el-button>
+        </div>
       </header>
 
       <div v-if="missingChatKey" class="key-banner">
@@ -146,6 +161,7 @@
               <span v-if="m.latencyMs">耗时 {{ (m.latencyMs / 1000).toFixed(2) }}s</span>
               <span v-if="m.totalTokens">Tokens: {{ m.totalTokens }} (in {{ m.promptTokens }} / out {{ m.completionTokens }})</span>
               <button v-if="m.content" class="copy-reply-btn" @click="copyReply(m.content)">复制回答</button>
+              <button v-if="idx === messages.length - 1 && !loading" class="copy-reply-btn" @click="regenerateLast">重新生成</button>
             </div>
           </div>
         </div>
@@ -203,6 +219,7 @@ const router = useRouter()
 const agents = ref([])
 const providers = ref([])
 const selectedAgentId = ref(null)
+const overrideModelKey = ref('')
 const sessions = ref([])
 const currentId = ref(null)
 const messages = ref([])
@@ -221,6 +238,16 @@ const quickPrompts = [
 
 const activeAgent = computed(() => agents.value.find((a) => a.id === selectedAgentId.value) || agents.value[0])
 const missingChatKey = computed(() => providers.value.length > 0 && !providers.value.some((p) => p.enabled && (p.hasApiKey || p.providerType === 'OLLAMA')))
+const modelOptions = computed(() => {
+  const opts = []
+  for (const p of providers.value) {
+    if (!p.enabled) continue
+    for (const m of p.models || [p.defaultModel]) {
+      opts.push({ key: `${p.id}::${m}`, providerId: p.id, modelName: m, label: `${p.name} · ${m}` })
+    }
+  }
+  return opts
+})
 
 onMounted(async () => {
   await Promise.all([loadAgents(), loadSessions(), loadProviders()])
@@ -303,6 +330,41 @@ function copyReply(text) {
   navigator.clipboard?.writeText(text).then(() => ElMessage.success('已复制到剪贴板'))
 }
 
+function regenerateLast() {
+  if (loading.value) return
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    if (messages.value[i].role === 'user') {
+      inputText.value = messages.value[i].content
+      send()
+      return
+    }
+  }
+}
+
+function exportChatMarkdown() {
+  if (!messages.value.length) return
+  const lines = [`# ${activeAgent.value?.name || 'Agent Platform'} 对话记录\n`]
+  for (const m of messages.value) {
+    lines.push(m.role === 'user' ? '## 用户' : '## 智能体')
+    if (m.toolCalls?.length) {
+      lines.push('> 调用工具：' + m.toolCalls.map((t) => `${t.toolName}(${t.status}, ${t.costTimeMs ?? 0}ms)`).join(' / '))
+    }
+    lines.push(m.content || '')
+    if (m.citations?.length) {
+      lines.push('\n**引用来源：** ' + m.citations.map((c) => `${c.filename} #${c.chunkIndex}`).join('；'))
+    }
+    lines.push('')
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `chat-session-${currentId.value || 'export'}.md`
+  a.click()
+  URL.revokeObjectURL(url)
+  ElMessage.success('已导出 Markdown 对话记录')
+}
+
 async function removeSession(id) {
   await request.delete(`/session/${id}`)
   sessions.value = sessions.value.filter((s) => s.id !== id)
@@ -354,6 +416,7 @@ async function send() {
   abortController = new AbortController()
 
   try {
+    const overrideOpt = modelOptions.value.find((o) => o.key === overrideModelKey.value)
     const resp = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: {
@@ -364,6 +427,8 @@ async function send() {
         message: text,
         sessionId: currentId.value,
         agentId: selectedAgentId.value,
+        providerId: overrideOpt?.providerId,
+        modelName: overrideOpt?.modelName,
       }),
       signal: abortController.signal,
     })
@@ -667,6 +732,11 @@ function scrollToBottom() {
   height: 8px;
   border-radius: 50%;
   background: #22c55e;
+}
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .msg-list {

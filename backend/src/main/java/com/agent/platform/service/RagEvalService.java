@@ -145,11 +145,15 @@ public class RagEvalService {
         return datasetMapper.selectById(ds.getId());
     }
 
+    public AiEvalRun runEvaluation(Long userId, Long datasetId, int topK, double threshold) {
+        return runEvaluation(userId, datasetId, topK, threshold, false);
+    }
+
     /**
-     * Executes fair quantitative benchmark across VECTOR, KEYWORD, and HYBRID modes.
+     * Executes fair quantitative benchmark across VECTOR, KEYWORD, and HYBRID (or Two-Stage HYBRID_RERANK) modes.
      * Alternates VECTOR-first (even index) and HYBRID-first (odd index) to avoid Redis cache warmup bias.
      */
-    public AiEvalRun runEvaluation(Long userId, Long datasetId, int topK, double threshold) {
+    public AiEvalRun runEvaluation(Long userId, Long datasetId, int topK, double threshold, boolean useRerank) {
         AiEvalDataset ds = requireOwnedDataset(userId, datasetId);
         List<AiEvalCase> cases = caseMapper.selectList(
                 Wrappers.<AiEvalCase>lambdaQuery()
@@ -168,6 +172,8 @@ public class RagEvalService {
 
         List<CaseResult> details = new ArrayList<>(cases.size());
 
+        String hybridMode = useRerank ? "HYBRID_RERANK" : "HYBRID";
+
         for (int idx = 0; idx < cases.size(); idx++) {
             AiEvalCase c = cases.get(idx);
             List<HybridSearchFusion.FusedHit> vHits;
@@ -181,11 +187,11 @@ public class RagEvalService {
                 vMs = System.currentTimeMillis() - t1;
 
                 long t3 = System.currentTimeMillis();
-                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "HYBRID");
+                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, hybridMode);
                 hMs = System.currentTimeMillis() - t3;
             } else {
                 long t3 = System.currentTimeMillis();
-                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "HYBRID");
+                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, hybridMode);
                 hMs = System.currentTimeMillis() - t3;
 
                 long t1 = System.currentTimeMillis();

@@ -95,7 +95,8 @@
             placeholder="输入测试问题，对比不同检索模式与阈值下的召回片段"
             @keydown.enter="handleSearch"
           />
-          <el-select v-model="searchMode" style="width: 140px">
+          <el-select v-model="searchMode" style="width: 190px">
+            <el-option label="两阶段混合 + 精排 (Rerank)" value="HYBRID_RERANK" />
             <el-option label="RRF 混合检索" value="HYBRID" />
             <el-option label="纯向量检索" value="VECTOR" />
             <el-option label="纯关键词检索" value="KEYWORD" />
@@ -174,7 +175,7 @@ const previewDocName = ref('')
 const chunks = ref([])
 
 const queryText = ref('')
-const searchMode = ref('HYBRID')
+const searchMode = ref('HYBRID_RERANK')
 const searchTopK = ref(5)
 const searchThreshold = ref(0.25)
 const searching = ref(false)

@@ -91,7 +91,9 @@ public class HitlApprovalService {
         row.setDecidedTime(LocalDateTime.now());
         approvalMapper.updateById(row);
 
-        PendingHolder holder = pending.remove(approvalId);
+        // Complete without removing from `pending` so awaitDecision() always observes the completed
+        // future even if decide() arrives before awaitDecision() starts; awaitDecision's finally cleans up.
+        PendingHolder holder = pending.get(approvalId);
         if (holder != null) {
             holder.future.complete(new ApprovalDecision(approved, finalStatus, row.getDecisionNote()));
         }

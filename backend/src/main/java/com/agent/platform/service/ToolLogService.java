@@ -18,10 +18,14 @@ public class ToolLogService {
 
     private final ToolLogMapper toolLogMapper;
     private final MessageMapper messageMapper;
+    private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
-    public ToolLogService(ToolLogMapper toolLogMapper, MessageMapper messageMapper) {
+    public ToolLogService(ToolLogMapper toolLogMapper,
+                          MessageMapper messageMapper,
+                          io.micrometer.core.instrument.MeterRegistry meterRegistry) {
         this.toolLogMapper = toolLogMapper;
         this.messageMapper = messageMapper;
+        this.meterRegistry = meterRegistry;
     }
 
     public void record(Long userId, Long sessionId, Long messageId, String traceId,
@@ -41,6 +45,10 @@ public class ToolLogService {
             row.setErrorMessage(truncate(errorMessage, 480));
             row.setCostTimeMs(costTimeMs);
             toolLogMapper.insert(row);
+            meterRegistry.counter("agent.tool.calls.total",
+                    "tool", toolName == null ? "unknown" : toolName,
+                    "source", toolSource == null ? "BUILTIN" : toolSource,
+                    "status", status == null ? "UNKNOWN" : status).increment();
         } catch (Exception e) {
             log.warn("Failed to persist ai_tool_log: {}", e.getMessage());
         }

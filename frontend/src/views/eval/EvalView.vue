@@ -65,6 +65,7 @@
           <el-input-number v-model="runTopK" :min="1" :max="15" size="small" style="width: 92px" />
           <span class="ctrl-label">阈值</span>
           <el-input-number v-model="runThreshold" :min="0" :max="0.9" :step="0.05" :precision="2" size="small" style="width: 100px" />
+          <el-switch v-model="runRerank" active-text="gte-rerank-v2 精排" size="small" />
           <el-button type="primary" :loading="running" @click="runEval">
             <el-icon><VideoPlay /></el-icon> 运行 3 路对比评测
           </el-button>
@@ -220,6 +221,7 @@ const activeTab = ref('report')
 
 const runTopK = ref(5)
 const runThreshold = ref(0.25)
+const runRerank = ref(true)
 const running = ref(false)
 const seeding = ref(false)
 const createDialog = ref(false)
@@ -341,7 +343,7 @@ async function runEval() {
   running.value = true
   try {
     const run = await request.post(`/eval/datasets/${activeDsId.value}/run`, null, {
-      params: { topK: runTopK.value, threshold: runThreshold.value },
+      params: { topK: runTopK.value, threshold: runThreshold.value, rerank: runRerank.value },
     })
     ElMessage.success(`评测完成！Hybrid Recall@${run.topK}: ${run.hybridRecall}% (MRR ${run.hybridMrr})`)
     await selectDataset(activeDsId.value)

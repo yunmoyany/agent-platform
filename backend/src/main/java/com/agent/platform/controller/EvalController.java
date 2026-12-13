@@ -61,8 +61,9 @@ public class EvalController {
     public Result<AiEvalRun> run(
             @PathVariable Long id,
             @RequestParam(value = "topK", defaultValue = "5") int topK,
-            @RequestParam(value = "threshold", defaultValue = "0.25") double threshold) {
-        return Result.ok(evalService.runEvaluation(SecurityUtils.currentUserId(), id, topK, threshold));
+            @RequestParam(value = "threshold", defaultValue = "0.25") double threshold,
+            @RequestParam(value = "rerank", defaultValue = "true") boolean rerank) {
+        return Result.ok(evalService.runEvaluation(SecurityUtils.currentUserId(), id, topK, threshold, rerank));
     }
 
     @GetMapping("/runs")

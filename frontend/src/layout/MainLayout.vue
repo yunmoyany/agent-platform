@@ -7,7 +7,7 @@
         </div>
         <div class="brand-meta">
           <div class="brand-name">Agent Platform</div>
-          <div class="brand-sub">v2.0 · Spring AI + RAG</div>
+          <div class="brand-sub">v2.4 · Two-Stage RAG</div>
         </div>
       </div>
 
@@ -25,6 +25,11 @@
       </nav>
 
       <div class="sidebar-footer">
+        <div class="dev-links">
+          <a href="/swagger-ui/index.html" target="_blank" rel="noreferrer">OpenAPI 文档</a>
+          <span>·</span>
+          <a href="/actuator/prometheus" target="_blank" rel="noreferrer">Prometheus</a>
+        </div>
         <div class="health-pill" :class="healthStatus === 'UP' ? 'ok' : 'warn'">
           <span class="dot" />
           <span>{{ healthText }}</span>
@@ -185,6 +190,22 @@ async function handleLogout() {
   gap: 10px;
   padding-top: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.dev-links {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #64748b;
+}
+.dev-links a {
+  color: #94a3b8;
+  text-decoration: none;
+}
+.dev-links a:hover {
+  color: #e2e8f0;
+  text-decoration: underline;
 }
 
 .health-pill {

@@ -42,8 +42,10 @@ public class KnowledgeBaseService {
     private final DocumentParserService parserService;
     private final TextChunker textChunker;
     private final QwenEmbeddingService embeddingService;
+    private final QwenRerankService rerankService;
     private final QdrantClientService qdrantClient;
     private final HybridSearchFusion hybridFusion;
+    private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
     private final KnowledgeBaseService self;
 
     @Value("${app.kb.upload-dir:./data/kb/uploads}")
@@ -61,8 +63,10 @@ public class KnowledgeBaseService {
                                 DocumentParserService parserService,
                                 TextChunker textChunker,
                                 QwenEmbeddingService embeddingService,
+                                QwenRerankService rerankService,
                                 QdrantClientService qdrantClient,
                                 HybridSearchFusion hybridFusion,
+                                io.micrometer.core.instrument.MeterRegistry meterRegistry,
                                 @Lazy KnowledgeBaseService self) {
         this.kbMapper = kbMapper;
         this.documentMapper = documentMapper;
@@ -70,8 +74,10 @@ public class KnowledgeBaseService {
         this.parserService = parserService;
         this.textChunker = textChunker;
         this.embeddingService = embeddingService;
+        this.rerankService = rerankService;
         this.qdrantClient = qdrantClient;
         this.hybridFusion = hybridFusion;
+        this.meterRegistry = meterRegistry;
         this.self = self;
     }
 
@@ -270,34 +276,44 @@ public class KnowledgeBaseService {
         if (query == null || query.isBlank()) {
             return List.of();
         }
-        String effectiveMode = (mode == null || mode.isBlank()) ? "HYBRID" : mode.trim().toUpperCase();
-        int candidateK = Math.max(topK * 2, 10);
+        String effectiveMode = (mode == null || mode.isBlank()) ? "HYBRID_RERANK" : mode.trim().toUpperCase();
+        long startNs = System.nanoTime();
+        try {
+            int candidateK = Math.max(topK * 3, 12);
 
-        List<HybridSearchFusion.RankedItem> vectorItems = List.of();
-        if (!"KEYWORD".equals(effectiveMode)) {
-            List<Double> qVec = embeddingService.embedQuery(query);
-            List<QdrantClientService.VectorHit> vHits = qdrantClient.search(qVec, userId, kbIds, candidateK, scoreThreshold);
-            vectorItems = vHits.stream()
-                    .map(h -> new HybridSearchFusion.RankedItem(
-                            h.getDocId() + ":" + h.getChunkIndex(),
-                            h.getDocId(), h.getKbId(), h.getFilename(),
-                            h.getChunkIndex(), h.getContent(), h.getScore()))
-                    .toList();
-        }
+            List<HybridSearchFusion.RankedItem> vectorItems = List.of();
+            if (!"KEYWORD".equals(effectiveMode)) {
+                List<Double> qVec = embeddingService.embedQuery(query);
+                List<QdrantClientService.VectorHit> vHits = qdrantClient.search(qVec, userId, kbIds, candidateK, scoreThreshold);
+                vectorItems = vHits.stream()
+                        .map(h -> new HybridSearchFusion.RankedItem(
+                                h.getDocId() + ":" + h.getChunkIndex(),
+                                h.getDocId(), h.getKbId(), h.getFilename(),
+                                h.getChunkIndex(), h.getContent(), h.getScore()))
+                        .toList();
+            }
 
-        List<HybridSearchFusion.RankedItem> lexicalItems = List.of();
-        if (!"VECTOR".equals(effectiveMode)) {
-            lexicalItems = searchLexical(userId, kbIds, query, candidateK);
-        }
+            List<HybridSearchFusion.RankedItem> lexicalItems = List.of();
+            if (!"VECTOR".equals(effectiveMode)) {
+                lexicalItems = searchLexical(userId, kbIds, query, candidateK);
+            }
 
-        if ("VECTOR".equals(effectiveMode)) {
-            return vectorItems.stream().limit(topK)
-                    .map(v -> new HybridSearchFusion.FusedHit(
-                            v.getDocId(), v.getKbId(), v.getFilename(), v.getChunkIndex(),
-                            v.getContent(), Math.round(v.getScore() * 10000.0) / 10000.0, 0.0, "vector"))
-                    .toList();
+            if ("VECTOR".equals(effectiveMode)) {
+                return vectorItems.stream().limit(topK)
+                        .map(v -> new HybridSearchFusion.FusedHit(
+                                v.getDocId(), v.getKbId(), v.getFilename(), v.getChunkIndex(),
+                                v.getContent(), Math.round(v.getScore() * 10000.0) / 10000.0, 0.0, "vector"))
+                        .toList();
+            }
+            if ("HYBRID_RERANK".equals(effectiveMode)) {
+                List<HybridSearchFusion.FusedHit> stage1 = hybridFusion.fuse(vectorItems, lexicalItems, Math.max(topK * 2, 10));
+                return rerankService.rerank(query, stage1, topK);
+            }
+            return hybridFusion.fuse(vectorItems, lexicalItems, topK);
+        } finally {
+            meterRegistry.timer("agent.rag.search.duration", "mode", effectiveMode)
+                    .record(System.nanoTime() - startNs, java.util.concurrent.TimeUnit.NANOSECONDS);
         }
-        return hybridFusion.fuse(vectorItems, lexicalItems, topK);
     }
 
     private List<HybridSearchFusion.RankedItem> searchLexical(Long userId, List<Long> kbIds, String query, int limit) {
