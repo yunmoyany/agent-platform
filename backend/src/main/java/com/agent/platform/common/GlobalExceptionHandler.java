@@ -2,6 +2,7 @@ package com.agent.platform.common;
 
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
@@ -57,9 +58,13 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Result<Void>> handleOther(Exception ex) {
-        log.error("Unhandled server exception", ex);
+        String traceId = MDC.get(TraceIdFilter.TRACE_ID_KEY);
+        log.error("Unhandled server exception [traceId={}]", traceId, ex);
+        String clientMsg = (traceId != null && !traceId.isBlank())
+                ? "系统内部异常，请稍后重试（TraceId: " + traceId + "）"
+                : "系统内部异常，请稍后重试";
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(Result.fail(ErrorCode.INTERNAL_ERROR, "系统内部异常: " + ex.getMessage()));
+                .body(Result.fail(ErrorCode.INTERNAL_ERROR, clientMsg));
     }
 
     private String formatFieldError(FieldError err) {

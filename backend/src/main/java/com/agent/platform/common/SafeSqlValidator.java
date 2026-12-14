@@ -1,46 +1,98 @@
 package com.agent.platform.common;
 
+import net.sf.jsqlparser.JSQLParserException;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.LongValue;
+import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
+import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
+import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
+import net.sf.jsqlparser.parser.CCJSqlParserUtil;
+import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.schema.Table;
+import net.sf.jsqlparser.statement.Statement;
+import net.sf.jsqlparser.statement.Statements;
+import net.sf.jsqlparser.statement.select.FromItem;
+import net.sf.jsqlparser.statement.select.Join;
+import net.sf.jsqlparser.statement.select.Limit;
+import net.sf.jsqlparser.statement.select.Offset;
+import net.sf.jsqlparser.statement.select.PlainSelect;
+import net.sf.jsqlparser.statement.select.Select;
+import net.sf.jsqlparser.statement.select.WithItem;
+import net.sf.jsqlparser.util.TablesNamesFinder;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Strict SQL security guardrail for Controlled Read-Only Text-to-SQL:
- *   1. Allows ONLY a single SELECT statement (no stacked queries, no comments)
- *   2. Blocks all DDL/DML/DCL/side-effect functions (INSERT, UPDATE, DELETE, DROP, SLEEP, INTO OUTFILE, etc.)
- *   3. Enforces table allowlist (never exposes sys_user or ai_model_provider secrets)
- *   4. Automatically enforces a safe LIMIT cap (max 50 rows)
+ * AST-level SQL security & multi-tenant row-level isolation guardrail backed by JSqlParser 5.2:
+ *   1. Rejects comments, stacked statements, and any non-SELECT AST (blocks all DDL/DML/DCL)
+ *   2. Rejects locking reads (FOR UPDATE / SHARE) and SELECT INTO OUTFILE/table
+ *   3. Walks the full AST (subqueries, UNIONs, WITH CTEs) to:
+ *        - Block dangerous/side-effect functions (SLEEP, BENCHMARK, LOAD_FILE, GET_LOCK, etc.)
+ *        - Block cross-schema / system-schema access (e.g. mysql.user, information_schema.*)
+ *        - Enforce strict allowlist across all physical tables
+ *   4. Automatically rewrites every PlainSelect touching tenant-scoped tables to inject
+ *      `(existing_where) AND <qualifier>.user_id = <tenantUserId>` (Parenthesis-wrapped to defeat OR 1=1 escapes)
+ *   5. Enforces hard row cap (LIMIT <= 50) and safe offset cap (OFFSET <= 1000) directly on the AST
  */
 public final class SafeSqlValidator {
+
+    public static final int MAX_ROWS = 50;
+    public static final long MAX_OFFSET = 1000L;
+
+    public static final Set<String> TENANT_SCOPED_TABLES = Set.of(
+            "ai_session", "ai_message", "ai_knowledge_base", "ai_document",
+            "ai_tool_log", "ai_agent", "ai_eval_run"
+    );
 
     public static final Set<String> ALLOWED_TABLES = Set.of(
             "ai_session", "ai_message", "ai_knowledge_base", "ai_document",
             "ai_tool_log", "ai_agent", "ai_eval_run", "demo_city"
     );
 
-    private static final Pattern FORBIDDEN_KEYWORDS = Pattern.compile(
-            "\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|GRANT|REVOKE|CALL|EXEC|EXECUTE|"
-                    + "LOAD_FILE|OUTFILE|DUMPFILE|SLEEP|BENCHMARK|INFORMATION_SCHEMA|PERFORMANCE_SCHEMA|MYSQL|SYS_USER|AI_MODEL_PROVIDER)\\b",
-            Pattern.CASE_INSENSITIVE
+    private static final Set<String> FORBIDDEN_FUNCTIONS = Set.of(
+            "sleep", "benchmark", "load_file", "get_lock", "release_lock",
+            "release_all_locks", "is_free_lock", "is_used_lock",
+            "updatexml", "extractvalue", "sys_exec", "sys_eval", "inet_aton"
     );
-
-    private static final Pattern TABLE_REF_PATTERN = Pattern.compile(
-            "\\b(?:FROM|JOIN)\\s+`?([a-zA-Z0-9_]+)`?",
-            Pattern.CASE_INSENSITIVE
-    );
-
-    private static final Pattern LIMIT_PATTERN = Pattern.compile("\\bLIMIT\\s+(\\d+)", Pattern.CASE_INSENSITIVE);
 
     private SafeSqlValidator() {
     }
 
+    /**
+     * Validates and normalizes a read-only SQL statement without tenant rewriting
+     * (suitable for non-tenant tables such as {@code demo_city} or structural unit tests).
+     */
     public static String validateAndNormalize(String rawSql) {
+        return validateAndNormalize(rawSql, null, false);
+    }
+
+    /**
+     * Validates and rewrites tenant-scoped tables with `user_id = tenantUserId`.
+     * Fails closed if any tenant-scoped table is queried when {@code tenantUserId} is null.
+     */
+    public static String validateForTenant(String rawSql, Long tenantUserId) {
+        return validateAndNormalize(rawSql, tenantUserId, true);
+    }
+
+    /**
+     * Validates, enforces AST-level multi-tenant row isolation (`user_id = tenantUserId`) on all
+     * tenant-scoped tables, and caps LIMIT/OFFSET on the AST.
+     */
+    public static String validateAndNormalize(String rawSql, Long tenantUserId) {
+        return validateAndNormalize(rawSql, tenantUserId, false);
+    }
+
+    private static String validateAndNormalize(String rawSql, Long tenantUserId, boolean requireTenantForScopedTables) {
         if (rawSql == null || rawSql.isBlank()) {
             throw new IllegalArgumentException("SQL 语句不能为空");
         }
         String sql = rawSql.trim();
-        // Strip single trailing semicolon
         if (sql.endsWith(";")) {
             sql = sql.substring(0, sql.length() - 1).trim();
         }
@@ -51,38 +103,185 @@ public final class SafeSqlValidator {
             throw new IllegalArgumentException("禁止在 SQL 中使用注释符号");
         }
         String upper = sql.toUpperCase(Locale.ROOT);
-        if (!upper.startsWith("SELECT ")) {
-            throw new IllegalArgumentException("仅允许执行只读 SELECT 查询语句");
-        }
-        Matcher forbidden = FORBIDDEN_KEYWORDS.matcher(sql);
-        if (forbidden.find()) {
-            throw new IllegalArgumentException("检测到禁止的关键字或敏感表: " + forbidden.group(1));
+        if (upper.contains("INTO OUTFILE") || upper.contains("INTO DUMPFILE")) {
+            throw new IllegalArgumentException("禁止使用 INTO OUTFILE / DUMPFILE 导出文件");
         }
 
-        // Verify all referenced tables belong to the strict allowlist
-        Matcher tableMatcher = TABLE_REF_PATTERN.matcher(sql);
-        int tableCount = 0;
-        while (tableMatcher.find()) {
-            tableCount++;
-            String table = tableMatcher.group(1).toLowerCase(Locale.ROOT);
-            if (!ALLOWED_TABLES.contains(table)) {
-                throw new IllegalArgumentException("表 `" + table + "` 不在允许的只读分析白名单内: " + ALLOWED_TABLES);
+        // 1. Parse full SQL into AST (rejects malformed or stacked statements)
+        Statement stmt;
+        try {
+            Statements parsed = CCJSqlParserUtil.parseStatements(sql);
+            if (parsed == null || parsed.size() != 1) {
+                throw new IllegalArgumentException("仅允许执行单条只读 SELECT 查询语句");
+            }
+            stmt = parsed.get(0);
+        } catch (IllegalArgumentException iae) {
+            throw iae;
+        } catch (JSQLParserException e) {
+            throw new IllegalArgumentException("SQL 语法解析失败或包含不支持的危险语法: " + e.getMessage(), e);
+        }
+
+        if (!(stmt instanceof Select select)) {
+            throw new IllegalArgumentException("仅允许执行只读 SELECT 查询语句（已拦截非查询语句）");
+        }
+
+        // 2. Reject locking reads (FOR UPDATE / FOR SHARE)
+        if (select.getForMode() != null || select.getForUpdateTable() != null) {
+            throw new IllegalArgumentException("禁止在只读分析查询中使用加锁读（FOR UPDATE / SHARE）");
+        }
+
+        // 3. Collect CTE aliases so legitimate WITH names are distinguished from physical tables
+        Set<String> cteNames = new HashSet<>();
+        List<WithItem<?>> withItems = select.getWithItemsList();
+        if (withItems != null) {
+            for (WithItem<?> item : withItems) {
+                if (item.getAlias() != null && item.getAlias().getName() != null) {
+                    cteNames.add(stripQuotes(item.getAlias().getName()).toLowerCase(Locale.ROOT));
+                }
             }
         }
-        if (tableCount == 0) {
+
+        // 4. Deep AST traversal: verify every PlainSelect, Function, and Table; collect PlainSelects for tenant rewrite
+        AtomicInteger physicalTableCount = new AtomicInteger(0);
+        List<PlainSelect> visitedPlainSelects = new ArrayList<>();
+
+        TablesNamesFinder<Void> astGuard = new TablesNamesFinder<>() {
+            @Override
+            public <S> Void visit(PlainSelect plainSelect, S context) {
+                if (plainSelect.getIntoTables() != null && !plainSelect.getIntoTables().isEmpty()) {
+                    throw new IllegalArgumentException("禁止使用 SELECT INTO 写入或导出数据");
+                }
+                if (plainSelect.getForMode() != null || plainSelect.getForUpdateTable() != null) {
+                    throw new IllegalArgumentException("禁止在只读分析查询中使用加锁读（FOR UPDATE / SHARE）");
+                }
+                visitedPlainSelects.add(plainSelect);
+                return super.visit(plainSelect, context);
+            }
+
+            @Override
+            public <S> Void visit(Function function, S context) {
+                if (function.getName() != null) {
+                    String fn = stripQuotes(function.getName()).toLowerCase(Locale.ROOT);
+                    if (FORBIDDEN_FUNCTIONS.contains(fn)) {
+                        throw new IllegalArgumentException("检测到禁止的高危函数: " + function.getName());
+                    }
+                }
+                return super.visit(function, context);
+            }
+
+            @Override
+            public <S> Void visit(Table table, S context) {
+                String schema = table.getSchemaName();
+                if (schema != null && !schema.isBlank()) {
+                    throw new IllegalArgumentException("禁止跨库或指定 Schema 查询: " + table.getFullyQualifiedName());
+                }
+                String name = stripQuotes(table.getName()).toLowerCase(Locale.ROOT);
+                if (!cteNames.contains(name)) {
+                    if (!ALLOWED_TABLES.contains(name)) {
+                        throw new IllegalArgumentException("表 `" + name + "` 不在允许的只读分析白名单内: " + ALLOWED_TABLES);
+                    }
+                    physicalTableCount.incrementAndGet();
+                }
+                return super.visit(table, context);
+            }
+        };
+        astGuard.getTables(stmt);
+
+        if (physicalTableCount.get() == 0) {
             throw new IllegalArgumentException("SELECT 查询必须指定白名单中的分析表");
         }
 
-        // Enforce row limit <= 50
-        Matcher lm = LIMIT_PATTERN.matcher(sql);
-        if (lm.find()) {
-            int limit = Integer.parseInt(lm.group(1));
-            if (limit > 50) {
-                sql = lm.replaceFirst("LIMIT 50");
+        // 5. AST-level Multi-Tenant Row Isolation: inject `<qualifier>.user_id = <tenantUserId>` into every PlainSelect
+        for (PlainSelect ps : visitedPlainSelects) {
+            injectTenantPredicate(ps, cteNames, tenantUserId, requireTenantForScopedTables);
+        }
+
+        // 6. Enforce safe LIMIT (<= 50) and OFFSET (<= 1000) directly on the AST
+        enforceAstLimitAndOffset(select);
+        return select.toString();
+    }
+
+    private static void injectTenantPredicate(PlainSelect ps, Set<String> cteNames,
+                                              Long tenantUserId, boolean requireTenantForScopedTables) {
+        List<Table> directTables = new ArrayList<>();
+        collectDirectTable(ps.getFromItem(), directTables);
+        if (ps.getJoins() != null) {
+            for (Join join : ps.getJoins()) {
+                collectDirectTable(join.getFromItem(), directTables);
+            }
+        }
+
+        Expression combinedTenantFilter = null;
+        for (Table t : directTables) {
+            String rawName = stripQuotes(t.getName()).toLowerCase(Locale.ROOT);
+            if (cteNames.contains(rawName) || !TENANT_SCOPED_TABLES.contains(rawName)) {
+                continue;
+            }
+            if (tenantUserId == null) {
+                if (requireTenantForScopedTables) {
+                    throw new IllegalArgumentException("访问多租户分析表 `" + rawName + "` 缺少租户身份上下文");
+                }
+                continue;
+            }
+            String qualifier = (t.getAlias() != null && t.getAlias().getName() != null && !t.getAlias().getName().isBlank())
+                    ? stripQuotes(t.getAlias().getName())
+                    : rawName;
+            EqualsTo eq = new EqualsTo(new Column(new Table(qualifier), "user_id"), new LongValue(tenantUserId));
+            combinedTenantFilter = (combinedTenantFilter == null) ? eq : new AndExpression(combinedTenantFilter, eq);
+        }
+
+        if (combinedTenantFilter == null) {
+            return;
+        }
+
+        Expression existingWhere = ps.getWhere();
+        if (existingWhere == null) {
+            ps.setWhere(combinedTenantFilter);
+        } else {
+            // Wrap original WHERE in parentheses so OR precedence can NEVER escape tenant isolation
+            ParenthesedExpressionList<Expression> wrapped = new ParenthesedExpressionList<>(existingWhere);
+            ps.setWhere(new AndExpression(wrapped, combinedTenantFilter));
+        }
+    }
+
+    private static void collectDirectTable(FromItem item, List<Table> out) {
+        if (item instanceof Table t) {
+            out.add(t);
+        }
+    }
+
+    private static void enforceAstLimitAndOffset(Select select) {
+        Offset topOffset = select.getOffset();
+        if (topOffset != null && topOffset.getOffset() instanceof LongValue lv && lv.getValue() > MAX_OFFSET) {
+            throw new IllegalArgumentException("分页偏移量 OFFSET 不允许超过 " + MAX_OFFSET);
+        }
+
+        Limit limit = select.getLimit();
+        if (limit == null) {
+            select.setLimit(new Limit().withRowCount(new LongValue(MAX_ROWS)));
+            return;
+        }
+        if (limit.getOffset() instanceof LongValue ov && ov.getValue() > MAX_OFFSET) {
+            throw new IllegalArgumentException("分页偏移量 OFFSET 不允许超过 " + MAX_OFFSET);
+        }
+        if (limit.isLimitAll() || limit.isLimitNull()) {
+            limit.setLimitAll(false);
+            limit.setLimitNull(false);
+            limit.setRowCount(new LongValue(MAX_ROWS));
+            return;
+        }
+        Expression rowCount = limit.getRowCount();
+        if (rowCount instanceof LongValue lv) {
+            if (lv.getValue() <= 0 || lv.getValue() > MAX_ROWS) {
+                limit.setRowCount(new LongValue(MAX_ROWS));
             }
         } else {
-            sql = sql + " LIMIT 50";
+            limit.setRowCount(new LongValue(MAX_ROWS));
         }
-        return sql;
+    }
+
+    private static String stripQuotes(String identifier) {
+        if (identifier == null) return "";
+        return identifier.replace("`", "").replace("\"", "").replace("'", "").trim();
     }
 }

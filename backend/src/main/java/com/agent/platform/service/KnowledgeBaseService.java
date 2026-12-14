@@ -11,6 +11,7 @@ import com.agent.platform.mapper.KnowledgeBaseMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Async;
@@ -22,6 +23,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 /**
@@ -46,6 +50,7 @@ public class KnowledgeBaseService {
     private final QdrantClientService qdrantClient;
     private final HybridSearchFusion hybridFusion;
     private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
+    private final Executor ragRetrievalExecutor;
     private final KnowledgeBaseService self;
 
     @Value("${app.kb.upload-dir:./data/kb/uploads}")
@@ -67,6 +72,7 @@ public class KnowledgeBaseService {
                                 QdrantClientService qdrantClient,
                                 HybridSearchFusion hybridFusion,
                                 io.micrometer.core.instrument.MeterRegistry meterRegistry,
+                                @Qualifier("ragRetrievalExecutor") Executor ragRetrievalExecutor,
                                 @Lazy KnowledgeBaseService self) {
         this.kbMapper = kbMapper;
         this.documentMapper = documentMapper;
@@ -78,6 +84,7 @@ public class KnowledgeBaseService {
         this.qdrantClient = qdrantClient;
         this.hybridFusion = hybridFusion;
         this.meterRegistry = meterRegistry;
+        this.ragRetrievalExecutor = ragRetrievalExecutor;
         this.self = self;
     }
 
@@ -281,21 +288,22 @@ public class KnowledgeBaseService {
         try {
             int candidateK = Math.max(topK * 3, 12);
 
-            List<HybridSearchFusion.RankedItem> vectorItems = List.of();
-            if (!"KEYWORD".equals(effectiveMode)) {
-                List<Double> qVec = embeddingService.embedQuery(query);
-                List<QdrantClientService.VectorHit> vHits = qdrantClient.search(qVec, userId, kbIds, candidateK, scoreThreshold);
-                vectorItems = vHits.stream()
-                        .map(h -> new HybridSearchFusion.RankedItem(
-                                h.getDocId() + ":" + h.getChunkIndex(),
-                                h.getDocId(), h.getKbId(), h.getFilename(),
-                                h.getChunkIndex(), h.getContent(), h.getScore()))
-                        .toList();
-            }
+            boolean needVector = !"KEYWORD".equals(effectiveMode);
+            boolean needLexical = !"VECTOR".equals(effectiveMode);
 
-            List<HybridSearchFusion.RankedItem> lexicalItems = List.of();
-            if (!"VECTOR".equals(effectiveMode)) {
-                lexicalItems = searchLexical(userId, kbIds, query, candidateK);
+            List<HybridSearchFusion.RankedItem> vectorItems;
+            List<HybridSearchFusion.RankedItem> lexicalItems;
+            if (needVector && needLexical) {
+                // Parallel Stage-1 recall: overlap MySQL lexical search behind Qdrant/Embedding RTT
+                CompletableFuture<List<HybridSearchFusion.RankedItem>> vecFuture =
+                        CompletableFuture.supplyAsync(() -> searchVector(userId, kbIds, query, candidateK, scoreThreshold), ragRetrievalExecutor);
+                CompletableFuture<List<HybridSearchFusion.RankedItem>> lexFuture =
+                        CompletableFuture.supplyAsync(() -> searchLexical(userId, kbIds, query, candidateK), ragRetrievalExecutor);
+                vectorItems = unwrapFuture(vecFuture);
+                lexicalItems = unwrapFuture(lexFuture);
+            } else {
+                vectorItems = needVector ? searchVector(userId, kbIds, query, candidateK, scoreThreshold) : List.of();
+                lexicalItems = needLexical ? searchLexical(userId, kbIds, query, candidateK) : List.of();
             }
 
             if ("VECTOR".equals(effectiveMode)) {
@@ -313,6 +321,29 @@ public class KnowledgeBaseService {
         } finally {
             meterRegistry.timer("agent.rag.search.duration", "mode", effectiveMode)
                     .record(System.nanoTime() - startNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private List<HybridSearchFusion.RankedItem> searchVector(Long userId, List<Long> kbIds, String query,
+                                                             int candidateK, double scoreThreshold) {
+        List<Double> qVec = embeddingService.embedQuery(query);
+        List<QdrantClientService.VectorHit> vHits = qdrantClient.search(qVec, userId, kbIds, candidateK, scoreThreshold);
+        return vHits.stream()
+                .map(h -> new HybridSearchFusion.RankedItem(
+                        h.getDocId() + ":" + h.getChunkIndex(),
+                        h.getDocId(), h.getKbId(), h.getFilename(),
+                        h.getChunkIndex(), h.getContent(), h.getScore()))
+                .toList();
+    }
+
+    private <T> T unwrapFuture(CompletableFuture<T> future) {
+        try {
+            return future.join();
+        } catch (CompletionException ce) {
+            if (ce.getCause() instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new BusinessException(ErrorCode.RAG_ERROR, "并发混合检索失败: " + ce.getMessage(), ce.getCause());
         }
     }
 

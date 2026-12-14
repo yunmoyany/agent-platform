@@ -77,10 +77,15 @@ public class ObservableToolCallback implements ToolCallback {
             aprEvent.put("source", toolSource);
             aprEvent.put("params", truncate(safeInput, 1000));
             aprEvent.put("timeoutSeconds", HitlApprovalService.DEFAULT_TIMEOUT_SECONDS);
-            ctx.emit("approval_required", aprEvent);
-
-            HitlApprovalService.ApprovalDecision decision = hitlApprovalService.awaitDecision(
-                    approvalId, HitlApprovalService.DEFAULT_TIMEOUT_SECONDS);
+            HitlApprovalService.ApprovalDecision decision;
+            try {
+                ctx.emit("approval_required", aprEvent);
+                decision = hitlApprovalService.awaitDecision(
+                        approvalId, HitlApprovalService.DEFAULT_TIMEOUT_SECONDS);
+            } catch (RuntimeException ex) {
+                hitlApprovalService.cancelPending(approvalId);
+                throw ex;
+            }
 
             Map<String, Object> resolvedEvent = new LinkedHashMap<>();
             resolvedEvent.put("approvalId", approvalId);
@@ -112,6 +117,7 @@ public class ObservableToolCallback implements ToolCallback {
             }
         }
 
+        ToolContextHolder.bind(ctx.getUserId());
         try {
             String result = delegate.call(toolInput);
             long costMs = System.currentTimeMillis() - start;
@@ -154,6 +160,8 @@ public class ObservableToolCallback implements ToolCallback {
                     toolName, toolSource, safeInput, null, "ERROR", errMsg, costMs);
 
             return "工具执行失败: " + errMsg;
+        } finally {
+            ToolContextHolder.clear();
         }
     }
 

@@ -5,32 +5,47 @@ import com.agent.platform.common.ErrorCode;
 import com.agent.platform.entity.AiApprovalRequest;
 import com.agent.platform.mapper.ApprovalRequestMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.*;
 
 /**
- * Human-in-the-Loop (HITL) Approval Coordinator for high-risk Agent tools.
- * Suspends the ReAct tool execution thread via CompletableFuture while the SSE stream delivers
- * an interactive Approve/Reject card to the frontend, and resumes immediately upon user decision.
+ * Distributed Human-in-the-Loop (HITL) Approval Coordinator for high-risk Agent tools.
+ *   - Suspends the ReAct tool execution thread via CompletableFuture while SSE delivers an approval card
+ *   - Uses DB conditional update (CAS: WHERE id=? AND user_id=? AND status='PENDING') to prevent concurrent double-decisions
+ *   - Broadcasts decision events over Redis Pub/Sub (`agent:hitl:resolved`) so multi-instance deployments
+ *     wake up the exact node holding the suspended CompletableFuture (gracefully degrades locally if Redis is absent)
  */
 @Slf4j
 @Service
 public class HitlApprovalService {
 
     public static final int DEFAULT_TIMEOUT_SECONDS = 120;
+    public static final String PUBSUB_CHANNEL = "agent:hitl:resolved";
 
     private final ApprovalRequestMapper approvalMapper;
+    private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, PendingHolder> pending = new ConcurrentHashMap<>();
 
-    public HitlApprovalService(ApprovalRequestMapper approvalMapper) {
+    @Autowired
+    public HitlApprovalService(ApprovalRequestMapper approvalMapper,
+                               @Autowired(required = false) StringRedisTemplate redisTemplate,
+                               ObjectMapper objectMapper) {
         this.approvalMapper = approvalMapper;
+        this.redisTemplate = redisTemplate;
+        this.objectMapper = objectMapper;
     }
 
     public String createPending(Long userId, Long sessionId, String traceId,
@@ -45,9 +60,15 @@ public class HitlApprovalService {
         row.setToolSource(toolSource);
         row.setToolParams(toolParams != null && toolParams.length() > 2000 ? toolParams.substring(0, 2000) : toolParams);
         row.setStatus("PENDING");
-        approvalMapper.insert(row);
-
+        // Register CompletableFuture BEFORE DB insert to establish happens-before ordering
+        // and eliminate lost-wakeup races if decide() arrives immediately after the row is visible.
         pending.put(id, new PendingHolder(userId, new CompletableFuture<>()));
+        try {
+            approvalMapper.insert(row);
+        } catch (RuntimeException ex) {
+            pending.remove(id);
+            throw ex;
+        }
         log.info("HITL approval created: id={}, user={}, tool={}", id, userId, toolName);
         return id;
     }
@@ -86,19 +107,63 @@ public class HitlApprovalService {
         }
 
         String finalStatus = approved ? "APPROVED" : "REJECTED";
-        row.setStatus(finalStatus);
-        row.setDecisionNote(note == null ? "" : note.trim());
-        row.setDecidedTime(LocalDateTime.now());
-        approvalMapper.updateById(row);
+        String cleanNote = note == null ? "" : note.trim();
+        LocalDateTime decidedTime = LocalDateTime.now();
 
-        // Complete without removing from `pending` so awaitDecision() always observes the completed
-        // future even if decide() arrives before awaitDecision() starts; awaitDecision's finally cleans up.
-        PendingHolder holder = pending.get(approvalId);
-        if (holder != null) {
-            holder.future.complete(new ApprovalDecision(approved, finalStatus, row.getDecisionNote()));
+        // Atomic CAS transition: prevents concurrent approve/reject race or timeout overwrite
+        int updated = approvalMapper.update(null,
+                Wrappers.<AiApprovalRequest>lambdaUpdate()
+                        .eq(AiApprovalRequest::getId, approvalId)
+                        .eq(AiApprovalRequest::getUserId, userId)
+                        .eq(AiApprovalRequest::getStatus, "PENDING")
+                        .set(AiApprovalRequest::getStatus, finalStatus)
+                        .set(AiApprovalRequest::getDecisionNote, cleanNote)
+                        .set(AiApprovalRequest::getDecidedTime, decidedTime));
+        if (updated == 0) {
+            throw new BusinessException(ErrorCode.CONFLICT, "该审批单已被并发处理或已超时");
         }
-        log.info("HITL approval decided: id={}, status={}", approvalId, finalStatus);
+
+        row.setStatus(finalStatus);
+        row.setDecisionNote(cleanNote);
+        row.setDecidedTime(decidedTime);
+
+        ApprovalDecision decision = new ApprovalDecision(approved, finalStatus, cleanNote);
+        // 1. Local fast-path wakeup (keeps entry in `pending` until awaitDecision's finally cleans up)
+        completeLocal(approvalId, decision);
+        // 2. Cross-instance Redis Pub/Sub broadcast for multi-replica deployments
+        publishDecision(approvalId, decision);
+
+        log.info("HITL approval decided (CAS + PubSub): id={}, status={}", approvalId, finalStatus);
         return row;
+    }
+
+    /**
+     * Redis Pub/Sub listener callback invoked on all backend instances when any node resolves an approval.
+     */
+    public void onPubSubMessage(String payload) {
+        if (payload == null || payload.isBlank()) return;
+        try {
+            JsonNode n = objectMapper.readTree(payload);
+            String approvalId = n.path("approvalId").asText("");
+            if (approvalId.isBlank()) return;
+            ApprovalDecision decision = new ApprovalDecision(
+                    n.path("approved").asBoolean(false),
+                    n.path("status").asText("REJECTED"),
+                    n.path("note").asText("")
+            );
+            completeLocal(approvalId, decision);
+        } catch (Exception e) {
+            log.warn("Failed to process HITL Pub/Sub message: {}", e.getMessage());
+        }
+    }
+
+    public void cancelPending(String approvalId) {
+        if (approvalId == null) return;
+        PendingHolder removed = pending.remove(approvalId);
+        if (removed != null && !removed.future.isDone()) {
+            removed.future.complete(new ApprovalDecision(false, "TIMEOUT", "审批流提前中止"));
+        }
+        markTimedOut(approvalId);
     }
 
     public List<AiApprovalRequest> listRecent(Long userId) {
@@ -109,14 +174,37 @@ public class HitlApprovalService {
                         .last("LIMIT 50"));
     }
 
+    private void completeLocal(String approvalId, ApprovalDecision decision) {
+        PendingHolder holder = pending.get(approvalId);
+        if (holder != null) {
+            holder.future.complete(decision);
+        }
+    }
+
+    private void publishDecision(String approvalId, ApprovalDecision decision) {
+        if (redisTemplate == null) return;
+        try {
+            String msg = objectMapper.writeValueAsString(Map.of(
+                    "approvalId", approvalId,
+                    "approved", decision.isApproved(),
+                    "status", decision.getStatus(),
+                    "note", decision.getNote() == null ? "" : decision.getNote()
+            ));
+            redisTemplate.convertAndSend(PUBSUB_CHANNEL, msg);
+        } catch (Exception e) {
+            log.warn("HITL Pub/Sub broadcast skipped (local wakeup already applied): {}", e.getMessage());
+        }
+    }
+
     private void markTimedOut(String approvalId) {
         try {
-            AiApprovalRequest patch = new AiApprovalRequest();
-            patch.setId(approvalId);
-            patch.setStatus("TIMEOUT");
-            patch.setDecisionNote("等待人工审批超时");
-            patch.setDecidedTime(LocalDateTime.now());
-            approvalMapper.updateById(patch);
+            approvalMapper.update(null,
+                    Wrappers.<AiApprovalRequest>lambdaUpdate()
+                            .eq(AiApprovalRequest::getId, approvalId)
+                            .eq(AiApprovalRequest::getStatus, "PENDING")
+                            .set(AiApprovalRequest::getStatus, "TIMEOUT")
+                            .set(AiApprovalRequest::getDecisionNote, "等待人工审批超时")
+                            .set(AiApprovalRequest::getDecidedTime, LocalDateTime.now()));
         } catch (Exception ignored) {
         }
     }

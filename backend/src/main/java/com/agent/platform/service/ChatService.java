@@ -23,11 +23,13 @@ import org.springframework.ai.tool.definition.DefaultToolDefinition;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -138,8 +140,9 @@ public class ChatService {
 
         // Run model stream on boundedElastic so blocking tool/HTTP calls never stall event loop
         Flux<ChatResponse> modelFlux = promptSpec.stream().chatResponse().subscribeOn(Schedulers.boundedElastic());
+        AtomicBoolean finalized = new AtomicBoolean(false);
 
-        modelFlux.subscribe(
+        Disposable upstream = modelFlux.subscribe(
                 chatResp -> {
                     if (chatResp.getMetadata() != null && chatResp.getMetadata().getUsage() != null) {
                         Usage usage = chatResp.getMetadata().getUsage();
@@ -159,17 +162,22 @@ public class ChatService {
                     }
                 },
                 err -> {
+                    if (!finalized.compareAndSet(false, true)) return;
                     long latency = System.currentTimeMillis() - startMs;
                     String msg = err.getMessage() == null ? "模型请求异常" : err.getMessage();
                     log.error("Chat stream error [session={}, trace={}]: {}", sessionId, finalTraceId, msg);
                     String persistedText = !fullText.isEmpty() ? fullText.toString() : ("抱歉，请求失败: " + msg);
-                    historyService.appendAssistantMessage(userId, sessionId, persistedText,
+                    AiMessage saved = historyService.appendAssistantMessage(userId, sessionId, persistedText,
                             toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
                             promptTokens.get(), completionTokens.get(), latency);
+                    if (saved != null) {
+                        toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
+                    }
                     ctx.emit("error", Map.of("code", 5001, "message", msg));
                     sink.tryEmitComplete();
                 },
                 () -> {
+                    if (!finalized.compareAndSet(false, true)) return;
                     long latency = System.currentTimeMillis() - startMs;
                     int pTok = promptTokens.get();
                     int cTok = completionTokens.get();
@@ -198,7 +206,24 @@ public class ChatService {
                 }
         );
 
-        return sink.asFlux();
+        // Cancel upstream LLM stream & interrupt any suspended HITL thread when the SSE client disconnects
+        return sink.asFlux().doOnCancel(() -> {
+            upstream.dispose();
+            if (finalized.compareAndSet(false, true)) {
+                long latency = System.currentTimeMillis() - startMs;
+                log.info("SSE client disconnected; disposed upstream stream [session={}, trace={}, partialChars={}]",
+                        sessionId, finalTraceId, fullText.length());
+                if (!fullText.isEmpty() || !ctx.getToolCalls().isEmpty()) {
+                    AiMessage saved = historyService.appendAssistantMessage(
+                            userId, sessionId, fullText.toString(),
+                            toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
+                            promptTokens.get(), completionTokens.get(), latency);
+                    if (saved != null) {
+                        toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
+                    }
+                }
+            }
+        });
     }
 
     private List<ToolCallback> buildTurnTools(Long userId, AiAgent agent, ToolExecutionContext ctx) {

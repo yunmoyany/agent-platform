@@ -3,6 +3,7 @@ package com.agent.platform.service;
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.CryptoUtil;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.SafeUrlValidator;
 import com.agent.platform.entity.AiModelProvider;
 import com.agent.platform.mapper.ModelProviderMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -66,6 +67,7 @@ public class ModelProviderService {
 
     public Map<String, Object> testConnectivity(Long userId, Long id) {
         AiModelProvider p = requireAccessible(userId, id, false);
+        SafeUrlValidator.validateModelBaseUrl(p.getBaseUrl(), p.getProviderType());
         String apiKey = decryptApiKey(p);
         if ((apiKey == null || apiKey.isBlank()) && !"OLLAMA".equalsIgnoreCase(p.getProviderType())) {
             throw new BusinessException(ErrorCode.MODEL_ERROR, "该供应商尚未填写 API Key");
@@ -210,6 +212,8 @@ public class ModelProviderService {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请先填写 Base URL");
         }
+        boolean looksOllama = baseUrl.contains(":11434");
+        SafeUrlValidator.validateModelBaseUrl(baseUrl, looksOllama ? "OLLAMA" : "CUSTOM");
         String cleanBase = baseUrl.trim().replaceAll("/+$", "");
         List<String> candidateUrls = cleanBase.endsWith("/v1") || cleanBase.endsWith("/v4")
                 ? List.of(cleanBase + "/models")
@@ -260,10 +264,13 @@ public class ModelProviderService {
     }
 
     private void applyFields(AiModelProvider p, SaveProviderReq req, boolean isCreate) {
+        String providerType = req.getProviderType() == null || req.getProviderType().isBlank()
+                ? "OPENAI_COMPATIBLE" : req.getProviderType().trim().toUpperCase();
+        String cleanBaseUrl = req.getBaseUrl().trim().replaceAll("/+$", "");
+        SafeUrlValidator.validateModelBaseUrl(cleanBaseUrl, providerType);
         p.setName(req.getName().trim());
-        p.setProviderType(req.getProviderType() == null || req.getProviderType().isBlank()
-                ? "OPENAI_COMPATIBLE" : req.getProviderType().trim().toUpperCase());
-        p.setBaseUrl(req.getBaseUrl().trim().replaceAll("/+$", ""));
+        p.setProviderType(providerType);
+        p.setBaseUrl(cleanBaseUrl);
         String path = (req.getCompletionsPath() == null || req.getCompletionsPath().isBlank())
                 ? "/v1/chat/completions" : req.getCompletionsPath().trim();
         if (!path.startsWith("/")) {

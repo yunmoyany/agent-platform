@@ -1,6 +1,6 @@
 # 系统架构与核心设计（Architecture & Design）
 
-本文档说明 **Agent Platform** 的整体技术架构、核心链路时序、数据模型与安全防线设计，便于从后端工程视角快速理解系统实现。
+本文档说明 **Agent Platform** 的整体技术架构、分布式 HITL 时序、并发两阶段 RAG 管道、纵深安全护栏与数据模型设计，便于从 Java 后端工程视角快速理解系统实现。
 
 ---
 
@@ -15,26 +15,28 @@ flowchart TB
     end
 
     subgraph Backend["Spring Boot 3.5 + Spring AI 1.1 (:8083)"]
-        FILTERS["过滤链：TraceIdFilter (MDC) → JwtAuthFilter → RateLimitFilter"]
-        ORCH["ChatService（ReAct 编排 & Typed SSE）"]
-        TOOL["ObservableToolCallback（统一装饰器）"]
-        HITL["HitlApprovalService（CompletableFuture 挂起/唤醒）"]
+        FILTERS["过滤链：TraceIdFilter (MDC) → JwtAuthFilter → RateLimitFilter (Lua ZSET)"]
+        ORCH["ChatService（ReAct 编排 + Typed SSE + doOnCancel 断连取消）"]
+        TOOL["ObservableToolCallback + ToolContextHolder（租户绑定与清理）"]
+        HITL["HitlApprovalService（DB CAS + Redis Pub/Sub 跨节点唤醒）"]
+        GUARD["安全护栏：SafeSqlValidator (JSqlParser AST) / SafeMathEvaluator / SafeUrlValidator (SSRF)"]
         MODEL["DynamicChatModelFactory（多模型动态路由）"]
-        RAG["KnowledgeBaseService（异步入库 + 两阶段检索）"]
+        RAG["KnowledgeBaseService（双线程池异步入库 + 并发两阶段检索）"]
         MCP_C["McpClientService（SSE / Streamable HTTP）"]
-        MCP_S["BuiltinMcpController（内置 JSON-RPC 2.0 Server）"]
+        MCP_S["BuiltinMcpController（回环锁死内置 JSON-RPC 2.0 Server）"]
 
         FILTERS --> ORCH
         ORCH --> MODEL
         ORCH --> TOOL
         TOOL --> HITL
+        TOOL --> GUARD
         TOOL --> RAG
         TOOL --> MCP_C
     end
 
     subgraph Infra["数据与基础设施"]
         MySQL[("MySQL 8.0 + Flyway<br/>14 张业务与审计表")]
-        Redis[("Redis 7<br/>Hash 会话缓存 / 限流 / JWT 黑名单 / 向量缓存")]
+        Redis[("Redis 7<br/>Lua 滑动窗口 / PubSub / Hash 缓存 / JWT 黑名单 / 向量缓存")]
         Qdrant[("Qdrant v1.13<br/>1024d HNSW Cosine + 多租户 Payload 索引")]
     end
 
@@ -51,6 +53,7 @@ flowchart TB
     RAG --> MySQL
     ORCH --> MySQL
     ORCH --> Redis
+    HITL --> Redis
     FILTERS --> Redis
     MCP_C --> EXT_MCP
     MCP_C --> MCP_S
@@ -58,83 +61,55 @@ flowchart TB
 
 ---
 
-## 2. ReAct 流式编排与 HITL 人工审批时序
+## 2. ReAct 流式编排与分布式 HITL 审批时序
 
-核心设计思路：
-- **统一装饰器拦截**：所有内置 `@Tool`、动态 RAG 工具与外部 MCP 工具均经 `ObservableToolCallback` 包装，实现 SSE 实时可观测、高危审批拦截与审计落库三合一。
-- **非阻塞响应式输出**：`ChatService` 使用 Project Reactor `Sinks.Many` 创建单播 SSE 流，并将 Spring AI 流式调用调度到 `Schedulers.boundedElastic()`，确保阻塞式工具调用或 HITL 挂起不会阻塞 Web 事件循环线程。
-- **竞态安全的挂起唤醒**：`HitlApprovalService` 在 `pending` Map 中保存 `CompletableFuture`，即使审批回调先于 `awaitDecision()` 到达，也不会丢失状态（由 `awaitDecision` 的 `finally` 块统一清理，避免内存泄漏）。
+核心并发与可靠性设计：
+- **非阻塞响应式桥接与断连取消**：`ChatService` 使用 Project Reactor `Sinks.Many` 汇聚模型流与工具事件，并将执行调度到 `Schedulers.boundedElastic()`；通过 `sink.asFlux().doOnCancel(upstream::dispose)` + `AtomicBoolean finalized` 守卫，保证客户端点击「停止」或关闭页面时立刻中断上游 LLM 请求与挂起等待，杜绝 Token 浪费与线程泄漏。
+- **消除唤醒丢失竞态（Happens-Before）**：`HitlApprovalService.createPending()` **先将 `CompletableFuture` 注册进 `pending` Map，再执行 `approvalMapper.insert()`**（写库异常时回滚移除），确保审批单对任意线程/节点可见的瞬间 Future 必已就绪；统一由 `awaitDecision()` 的 `finally` 清理，杜绝竞态与内存泄漏。
+- **多副本集群扩展（DB CAS + Redis Pub/Sub）**：审批决策通过 `WHERE id=? AND user_id=? AND status='PENDING'` 原子条件更新防止并发重复审批；成功后既执行本地快速唤醒，又通过 `RedisPubSubConfig` 向 `agent:hitl:resolved` 频道广播，负载均衡落到其他节点也能跨实例唤醒持有 `CompletableFuture` 的节点。
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User as 用户 / Vue 前端
-    participant Chat as ChatService (SSE)
-    participant AI as Spring AI ChatClient
-    participant CB as ObservableToolCallback
-    participant HITL as HitlApprovalService
-    participant Tool as 目标工具 (SQL / MCP)
-    participant DB as MySQL (ai_approval_request / ai_tool_log)
+    participant NodeA as Backend Node A (SSE + ReAct)
+    participant NodeB as Backend Node B (/decide)
+    participant Redis as Redis Pub/Sub (agent:hitl:resolved)
+    participant DB as MySQL (ai_approval_request)
 
-    User->>Chat: POST /api/chat/stream (JWT + sessionId + message)
-    Chat->>DB: 写入 user 消息并按 id < userMsgId 加载历史上下文
-    Chat-->>User: SSE event: meta (sessionId, model, traceId)
-    Chat->>AI: promptSpec.stream().chatResponse() [boundedElastic]
-    AI->>CB: 触发工具调用 (如 executeReadOnlySql)
-    CB-->>User: SSE event: tool_start
+    User->>NodeA: POST /api/chat/stream
+    NodeA-->>User: SSE event: meta / tool_start
+    Note over NodeA: 先 pending.put(id, future) 再 INSERT DB（防唤醒丢失）
+    NodeA->>DB: INSERT ai_approval_request (status=PENDING)
+    NodeA-->>User: SSE event: approval_required (approvalId, params)
+    Note over NodeA: 工具线程调用 future.get(120s) 挂起
 
-    alt 命中 Agent 高危审批策略
-        CB->>HITL: createPending() 写入审批单并注册 CompletableFuture
-        HITL->>DB: INSERT ai_approval_request (status=PENDING)
-        CB-->>User: SSE event: approval_required (approvalId, params, timeout)
-        CB->>HITL: awaitDecision(approvalId, 120s) [挂起当前工具线程]
-        User->>HITL: POST /api/approvals/{id}/decide (approved=true/false)
-        HITL->>DB: UPDATE status=APPROVED/REJECTED
-        HITL-->>CB: future.complete(decision) [立即唤醒]
-        CB-->>User: SSE event: approval_resolved
-    end
-
-    alt 审批通过（或无需审批）
-        CB->>Tool: delegate.call(toolInput)
-        Tool-->>CB: 工具返回结果
-        CB->>DB: INSERT ai_tool_log (status=SUCCESS, costTimeMs, traceId)
-        CB-->>User: SSE event: tool_end
-    else 审批拒绝 / 超时
-        CB->>DB: INSERT ai_tool_log (status=REJECTED/TIMEOUT)
-        CB-->>User: SSE event: tool_end
-        CB-->>AI: 返回拒绝提示（阻止重试）
-    end
-
-    AI-->>Chat: 流式生成最终回答 Token + Usage
-    Chat-->>User: SSE event: token (流式增量推送)
-    Chat->>DB: 写入 assistant 消息 + 按 traceId 回填 ai_tool_log.message_id
-    Chat-->>User: SSE event: done (messageId, tokens, latencyMs)
+    User->>NodeB: POST /api/approvals/{id}/decide (负载均衡命中任意节点)
+    NodeB->>DB: UPDATE ... WHERE id=? AND user_id=? AND status='PENDING' (CAS)
+    DB-->>NodeB: affectedRows = 1（若为 0 则抛出 409 CONFLICT）
+    NodeB->>Redis: PUBLISH agent:hitl:resolved {approvalId, approved, status, note}
+    Redis-->>NodeA: onPubSubMessage() -> future.complete(decision)
+    Note over NodeA: Node A 毫秒级唤醒，绑定 ToolContextHolder 执行受控工具
+    NodeA-->>User: SSE event: approval_resolved -> tool_end -> token -> done
 ```
 
 ---
 
-## 3. 两阶段混合 RAG 管道
+## 3. 双线程池异步入库与并发两阶段 RAG 管道
 
-### 3.1 异步入库管道（Offline Ingestion）
-1. **上传与校验**：`KnowledgeBaseService.uploadDocument()` 对文件名清洗防路径穿越（`savedPath.startsWith(dir)`），落盘并创建 `ai_document(status=PENDING)`，立即返回 HTTP 响应。
-2. **线程池异步执行**：通过自代理调用 `@Async("ragIngestionExecutor")`（核心 2 线程、最大 6 线程、队列 100、`CallerRunsPolicy`、优雅停机等待 30s），状态流转 `PENDING -> PROCESSING -> COMPLETED / FAILED`。
-3. **多格式解析与结构化切片**：
-   - `DocumentParserService` 支持 `.txt / .md`（UTF-8）、`.pdf`（Apache PDFBox 3）、`.docx`（Apache POI 5）。
-   - `TextChunker` 按 Markdown 标题与段落边界切分，结合滑窗重叠（默认 `chunkSize=450, overlap=80`）保持跨段语义连续性。
-4. **微批向量化与双写索引**：
-   - `QwenEmbeddingService.embedBatch()` 自动按 `<= 10` 条微批调用 `text-embedding-v4`（1024 维），严格满足 DashScope 单次批量上限。
-   - 双写至 **Qdrant**（HNSW Cosine 索引，附带 `user_id / kb_id / doc_id` Payload 索引）与 **MySQL** `ai_chunk` 表（支持词法检索、切片预览与级联清理）。
+### 3.1 异步入库管道（`ragIngestionExecutor`）
+1. **路径防穿越与落盘**：`KnowledgeBaseService.uploadDocument()` 清洗文件名并校验 `savedPath.startsWith(dir)`，创建 `ai_document(status=PENDING)` 后立即返回。
+2. **异步解析与切分**：通过自代理调用 `@Async("ragIngestionExecutor")`（核心 2 / 最大 6 / 队列 100 / `CallerRunsPolicy` / 30s 优雅停机），支持 `.txt / .md / .pdf (PDFBox 3) / .docx (POI 5)`，经 `TextChunker` 按标题与段落滑窗切分（默认 `450 / 80`）。
+3. **微批向量化与双写**：`QwenEmbeddingService.embedBatch()` 自动 `<= 10` 微批调用 `text-embedding-v4`（1024 维），双写 **Qdrant**（HNSW Cosine + `user_id / kb_id / doc_id` Payload 索引）与 **MySQL** `ai_chunk`。
 
-### 3.2 在线两阶段检索（Online Retrieval）
+### 3.2 并发两阶段在线检索（`ragRetrievalExecutor`）
 
 ```mermaid
 flowchart LR
-    Q["用户 Query"] --> EMB["QwenEmbeddingService<br/>Redis SHA-256 缓存 (24h)"]
-    Q --> LEX["extractTerms()<br/>技术词优先 + 中英文停用词过滤"]
-    EMB --> VEC["Qdrant HNSW 向量检索<br/>Payload Filter: user_id + kb_id"]
-    LEX --> SQL["MySQL ai_chunk 词法匹配<br/>命中率打分"]
-    VEC --> RRF["Stage-1: HybridSearchFusion<br/>加权 RRF (0.7/0.3, k=60) → Top-10"]
-    SQL --> RRF
+    Q["用户 Query"] --> P1["CompletableFuture 1<br/>QwenEmbeddingService (Redis 24h SHA-256)<br/>→ Qdrant HNSW (Payload: user_id + kb_id)"]
+    Q --> P2["CompletableFuture 2<br/>extractTerms (ASCII 技术词 + 停用词过滤)<br/>→ MySQL ai_chunk 词法匹配"]
+    P1 --> RRF["Stage-1: HybridSearchFusion<br/>并发双路汇合 · 加权 RRF (0.7/0.3, k=60) → Top-10"]
+    P2 --> RRF
     RRF --> RERANK["Stage-2: QwenRerankService<br/>gte-rerank-v2 交叉编码器精排 → Top-K"]
     RERANK -.->|"API 异常自动降级"| RRF
 ```
@@ -143,17 +118,15 @@ flowchart LR
 
 ---
 
-## 4. 安全与多租户隔离设计
+## 4. 纵深安全与多租户隔离设计
 
 | 防线维度 | 实现组件 | 核心机制 |
 | :--- | :--- | :--- |
-| **身份认证与吊销** | `SecurityConfig`、`JwtUtil`、`JwtAuthFilter`、`AuthService` | 无状态 HS256 JWT，登出后将 `jti` 写入 Redis 黑名单（TTL 与 Token 剩余有效期一致） |
-| **多租户数据隔离** | `KnowledgeBaseService`、`QdrantClientService`、`HistoryService` 等 | 全部业务查询按 `user_id` 强制归属校验；Qdrant 向量检索强制附加 `must: [{key: "user_id", value: userId}]` |
-| **密钥静态加密** | `CryptoUtil` | 模型供应商 API Key 采用 **AES-256-GCM**（随机 12B IV + 128-bit 认证标签）加密落库，前端返回脱敏掩码 |
-| **Text-to-SQL 护栏** | `SafeSqlValidator` | 仅允许单条 `SELECT`；阻断注释/多语句/DDL/DML/时间盲注；严格 8 张白名单分析表（屏蔽 `sys_user` 与 `ai_model_provider`）；强制 `LIMIT <= 50` |
-| **防表达式注入** | `SafeMathEvaluator` | 手写递归下降算术解析器替代 `SpelExpressionParser`，限制字符白名单、最大长度 256 与递归深度 32，彻底消除 Prompt Injection 导致的 SpEL RCE |
-| **接口限流** | `RateLimitFilter` | 基于 Redis 分钟级计数窗口限制 `/api/chat/*` 请求频率（按登录用户 ID 或客户端 IP 维度），Redis 异常时 Fail-Open 保障核心可用性 |
-| **缓存与高并发优化** | `HistoryService` | 会话上下文缓存使用 Redis Hash（`agent:ctx:session:{sessionId}`），淘汰时执行 `O(1)` `DEL`，彻底避免生产禁用命令 `KEYS *` |
+| **AST 级 Text-to-SQL + 行级重写** | `SafeSqlValidator`、`ToolContextHolder`、`AgentTools` | JSqlParser 5.2 深度遍历整棵 AST（含子查询/`UNION`/`WITH` CTE）：阻断非 `SELECT`、加锁读、跨库 Schema、高危函数与 `OFFSET > 1000`；对 7 张多租户分析表自动注入括号包裹的 `(orig_where) AND <alias>.user_id = ?` 防 `OR 1=1` 逃逸；在 `readOnly=true, timeout=5s` 事务中执行 |
+| **防 SpEL 表达式 RCE** | `SafeMathEvaluator` | 手写递归下降算术解析器替代 `SpelExpressionParser`，限制字符白名单、最大长度 256 与递归深度 32，彻底消除 Prompt Injection 导致的 RCE |
+| **SSRF 防护与回环锁死** | `SafeUrlValidator`、`BuiltinMcpController` | 对自定义模型 URL 与外部 MCP 端点强校验 `http/https`，解析 DNS 阻断云元数据（`169.254.169.254` / `100.100.100.200`）、Docker 内网服务（`mysql`/`redis`/`qdrant`）与私网 IP；内置 MCP 端点仅放行本机回环调用 |
+| **Redis Lua 原子滑动窗口限流** | `RateLimitFilter` | 单次 RTT 执行 ZSET 滑动窗口 Lua 脚本（`ZREMRANGEBYSCORE + ZCARD + ZADD + PEXPIRE`），消除 `INCR/EXPIRE` 竞态与临界突发，返回 `X-RateLimit-*` / `Retry-After`，Redis 异常时 Fail-Open |
+| **身份认证、加密与缓存治理** | `JwtAuthFilter`、`CryptoUtil`、`HistoryService` | 无状态 HS256 JWT + Redis `jti` 登出黑名单；模型 API Key 使用 **AES-256-GCM**（12B 随机 IV + 128-bit Tag）加密落库；热会话上下文使用 Redis Hash `O(1)` 精确 `DEL` 淘汰（严禁 `KEYS *`）；`GlobalExceptionHandler` 对 500 异常脱敏仅返 `TraceId` |
 
 ---
 
@@ -166,15 +139,15 @@ flowchart LR
 - **多租户知识库**：`ai_knowledge_base`、`ai_document`、`ai_chunk`（记录 Qdrant `point_id` 双向关联）
 - **可观测与 HITL 审计**：`ai_tool_log`（含 `trace_id` 与异步回填的 `message_id`）、`ai_approval_request`
 - **RAG 定量评测**：`ai_eval_dataset`、`ai_eval_case`（含 `reference_answer` 纯答案语料字段）、`ai_eval_run`
-- **演示只读表**：`demo_city`（内置城市数据查询与 Text-to-SQL 分析示例）
+- **演示只读表**：`demo_city`（公共演示城市数据表）
 
 ---
 
 ## 6. 可观测性体系
 
-- **全链路 TraceId**：`TraceIdFilter` 为每次请求注入 `traceId` 至 SLF4J MDC 与响应头 `X-Trace-Id`，贯穿日志、SSE `meta` 事件、`ai_tool_log` 与 `ai_approval_request`。
+- **全链路 TraceId**：`TraceIdFilter` 为每次请求注入 `traceId` 至 SLF4J MDC 与响应头 `X-Trace-Id`，贯穿日志、脱敏错误响应、SSE `meta` 事件、`ai_tool_log` 与 `ai_approval_request`。
 - **结构化审计与指标**：
-  - `ToolLogService` 每次工具调用自动落库并递增 Micrometer 指标 `agent_tool_calls_total{tool, source, status}`。
+  - `ToolLogService` 自动落库并递增 Micrometer 指标 `agent_tool_calls_total{tool, source, status}`。
   - `KnowledgeBaseService` 记录分模式检索耗时分布 `agent_rag_search_duration_seconds{mode}`。
-  - 通过 Spring Boot Actuator 暴露 `/actuator/prometheus`，支持直接接入 Prometheus + Grafana。
+  - Spring Boot Actuator 暴露 `/actuator/prometheus`，支持直接接入 Prometheus + Grafana。
 - **交互式 API 文档**：集成 `springdoc-openapi` 暴露 `/swagger-ui/index.html`，内置 Bearer JWT 认证调试方案。

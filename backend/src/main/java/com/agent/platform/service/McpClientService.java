@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.SafeUrlValidator;
 import com.agent.platform.entity.AiMcpServer;
 import com.agent.platform.mapper.McpServerMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -159,6 +160,7 @@ public class McpClientService {
     }
 
     private List<McpToolMeta> discoverTools(AiMcpServer server) throws Exception {
+        SafeUrlValidator.validateMcpEndpoint(server.getEndpointUrl());
         Map<String, String> headers = parseHeaders(server.getHeadersJson());
         JsonNode listResult = "STREAMABLE_HTTP".equalsIgnoreCase(server.getTransportType())
                 ? executeStreamableHttp(server.getEndpointUrl(), headers, "tools/list", Map.of())
@@ -182,6 +184,7 @@ public class McpClientService {
 
     private String invokeRemoteTool(AiMcpServer server, String remoteToolName, String toolInputJson) {
         try {
+            SafeUrlValidator.validateMcpEndpoint(server.getEndpointUrl());
             Map<String, Object> args = (toolInputJson == null || toolInputJson.isBlank())
                     ? Map.of()
                     : objectMapper.readValue(toolInputJson, new TypeReference<>() {});
@@ -350,11 +353,13 @@ public class McpClientService {
     }
 
     private void applyFields(AiMcpServer s, SaveMcpReq req) {
+        String cleanUrl = req.getEndpointUrl().trim();
+        SafeUrlValidator.validateMcpEndpoint(cleanUrl);
         s.setName(req.getName().trim());
         s.setDescription(req.getDescription() == null ? "" : req.getDescription().trim());
         s.setTransportType(req.getTransportType() == null || req.getTransportType().isBlank()
                 ? "SSE" : req.getTransportType().trim().toUpperCase());
-        s.setEndpointUrl(req.getEndpointUrl().trim());
+        s.setEndpointUrl(cleanUrl);
         s.setEnabled(req.getEnabled() == null ? 1 : (req.getEnabled() ? 1 : 0));
         try {
             s.setHeadersJson(objectMapper.writeValueAsString(req.getHeaders() == null ? Map.of() : req.getHeaders()));

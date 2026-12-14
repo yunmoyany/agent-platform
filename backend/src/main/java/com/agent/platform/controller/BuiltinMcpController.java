@@ -1,7 +1,10 @@
 package com.agent.platform.controller;
 
+import com.agent.platform.common.BusinessException;
+import com.agent.platform.common.ErrorCode;
 import com.agent.platform.service.QdrantClientService;
 import com.agent.platform.service.QwenEmbeddingService;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -34,7 +37,11 @@ public class BuiltinMcpController {
     }
 
     @PostMapping("/rpc")
-    public Map<String, Object> handleRpc(@RequestBody Map<String, Object> req) {
+    public Map<String, Object> handleRpc(@RequestBody Map<String, Object> req, HttpServletRequest httpRequest) {
+        String remoteAddr = httpRequest == null ? "" : httpRequest.getRemoteAddr();
+        if (!"127.0.0.1".equals(remoteAddr) && !"0:0:0:0:0:0:0:1".equals(remoteAddr) && !"::1".equals(remoteAddr)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "内置运维 MCP 仅允许本机回环调用");
+        }
         Object id = req.get("id");
         String method = String.valueOf(req.getOrDefault("method", ""));
         @SuppressWarnings("unchecked")

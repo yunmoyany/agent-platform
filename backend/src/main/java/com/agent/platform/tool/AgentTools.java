@@ -13,6 +13,8 @@ import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
@@ -42,12 +44,19 @@ public class AgentTools {
 
     private final CityMapper cityMapper;
     private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate readOnlyTxTemplate;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
 
-    public AgentTools(CityMapper cityMapper, JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
+    public AgentTools(CityMapper cityMapper,
+                      JdbcTemplate jdbcTemplate,
+                      PlatformTransactionManager transactionManager,
+                      ObjectMapper objectMapper) {
         this.cityMapper = cityMapper;
         this.jdbcTemplate = jdbcTemplate;
+        this.readOnlyTxTemplate = new TransactionTemplate(transactionManager);
+        this.readOnlyTxTemplate.setReadOnly(true);
+        this.readOnlyTxTemplate.setTimeout(5);
         this.objectMapper = objectMapper;
         SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
         f.setConnectTimeout(5_000);
@@ -150,12 +159,13 @@ public class AgentTools {
                 """;
     }
 
-    @Tool(description = "执行受控只读 SQL（仅允许白名单分析表的单条 SELECT 语句，自动限制最多返回 50 行）。执行前建议先调用 inspectAnalyticsTables 确认字段名。")
+    @Tool(description = "执行受控只读 SQL（仅允许白名单分析表的单条 SELECT 语句，自动注入当前租户隔离条件并限制最多返回 50 行）。执行前建议先调用 inspectAnalyticsTables 确认字段名。")
     public String executeReadOnlySql(@ToolParam(description = "标准 MySQL 只读 SELECT 查询语句，如 SELECT tool_name, COUNT(*) AS cnt FROM ai_tool_log GROUP BY tool_name") String sql) {
         try {
-            String safeSql = SafeSqlValidator.validateAndNormalize(sql);
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(safeSql);
-            if (rows.isEmpty()) {
+            Long tenantUserId = ToolContextHolder.currentUserId();
+            String safeSql = SafeSqlValidator.validateForTenant(sql, tenantUserId);
+            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> jdbcTemplate.queryForList(safeSql));
+            if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }
             List<String> cols = new ArrayList<>(rows.get(0).keySet());
