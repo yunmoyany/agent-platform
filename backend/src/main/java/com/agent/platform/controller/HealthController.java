@@ -52,11 +52,13 @@ public class HealthController {
         components.put("embedding", Map.of(
                 "model", embeddingService.getModel(),
                 "dimensions", embeddingService.getDimensions(),
-                "configured", embeddingService.isConfigured()
+                "configured", embeddingService.isConfigured(),
+                "cache", embeddingService.cacheStats()
         ));
         components.put("rerank", Map.of(
                 "model", rerankService.getModel(),
-                "enabled", rerankService.isAvailable()
+                "enabled", rerankService.isAvailable(),
+                "circuitState", rerankService.getCircuitState()
         ));
 
         Map<String, Object> data = new LinkedHashMap<>();

@@ -13,7 +13,7 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
-[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [部署与开发指南](./docs/deployment.md) · [核心源码导航](#项目目录与核心源码导航)
+[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [性能与容错报告](./docs/performance.md) · [部署与开发指南](./docs/deployment.md)
 
 <br />
 
@@ -34,10 +34,10 @@
 | 生产落地痛点 | 本项目工程解法 | 核心源码 |
 | :--- | :--- | :--- |
 | **高危工具调用不可控** | ReAct 流式拦截 + **分布式 HITL 人工审批**（`CompletableFuture` + DB CAS 乐观锁 + **Redis Pub/Sub 跨节点唤醒** + SSE 断连自动取消） | [`ObservableToolCallback.java`](backend/src/main/java/com/agent/platform/tool/ObservableToolCallback.java) / [`HitlApprovalService.java`](backend/src/main/java/com/agent/platform/service/HitlApprovalService.java) |
-| **RAG 效果黑盒难量化** | 异步多格式入库 + **并发 Stage-1 混合粗排（Vector ‖ Lexical RRF）→ Stage-2 `gte-rerank-v2` 精排** + 24 题防偏置量化评测台 | [`KnowledgeBaseService.java`](backend/src/main/java/com/agent/platform/service/KnowledgeBaseService.java) / [`RagEvalService.java`](backend/src/main/java/com/agent/platform/service/RagEvalService.java) |
+| **RAG 效果黑盒与上游抖动雪崩** | 异步多格式入库 + **并发 Stage-1 混合粗排 → Stage-2 `gte-rerank-v2` 精排（Resilience4j 熔断 `<1ms` 降级）** + **Caffeine L1 / Redis L2 + Single-Flight 防击穿** + 24 题防偏置评测 | [`KnowledgeBaseService.java`](backend/src/main/java/com/agent/platform/service/KnowledgeBaseService.java) / [`QwenEmbeddingService.java`](backend/src/main/java/com/agent/platform/service/QwenEmbeddingService.java) / [`QwenRerankService.java`](backend/src/main/java/com/agent/platform/service/QwenRerankService.java) |
 | **Prompt Injection / SSRF 安全风险** | **JSqlParser 5.2 AST 级只读 SQL 护栏 + 多租户行级 `WHERE` 自动重写**（防 `OR 1=1` 逃逸 + 5s 只读事务）；手写递归下降计算器防 SpEL RCE；**SSRF 护栏**阻断云元数据与内网 | [`SafeSqlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeSqlValidator.java) / [`SafeMathEvaluator.java`](backend/src/main/java/com/agent/platform/common/SafeMathEvaluator.java) / [`SafeUrlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeUrlValidator.java) |
 | **高并发限流与多模型扩展** | **Redis Lua ZSET 原子滑动窗口限流**（单次 RTT + `X-RateLimit-*` + Fail-Open）；运行时动态构造 OpenAI 兼容 `ChatClient`；双向 **MCP 协议**（Client + 回环内置 Server） | [`RateLimitFilter.java`](backend/src/main/java/com/agent/platform/common/RateLimitFilter.java) / [`DynamicChatModelFactory.java`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) / [`McpClientService.java`](backend/src/main/java/com/agent/platform/service/McpClientService.java) |
-| **链路黑盒与多租户隔离** | 全链路 MDC `TraceId` + 审计异步回填 `message_id` + Prometheus 指标；MySQL / Qdrant / Text-to-SQL 三层 `user_id` 隔离 + AES-256-GCM 密钥加密 | [`TraceIdFilter.java`](backend/src/main/java/com/agent/platform/common/TraceIdFilter.java) / [`CryptoUtil.java`](backend/src/main/java/com/agent/platform/common/CryptoUtil.java) |
+| **链路黑盒与多租户隔离** | 全链路 MDC `TraceId` + **Flyway V4 覆盖索引 SQL 聚合下推** + Prometheus（含熔断/缓存指标）；MySQL / Qdrant / Text-to-SQL 三层隔离 + AES-256-GCM 加密 | [`ToolLogService.java`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) / [`ResilienceConfig.java`](backend/src/main/java/com/agent/platform/config/ResilienceConfig.java) / [`CryptoUtil.java`](backend/src/main/java/com/agent/platform/common/CryptoUtil.java) |
 
 ---
 
@@ -99,8 +99,8 @@ flowchart TB
 ### 2. 并发两阶段异步混合 RAG 与防偏置量化评测台
 - **异步多格式入库管道**：支持 `.txt / .md / .pdf / .docx` 上传（Apache PDFBox 3 + POI 5），通过独立 `@Async("ragIngestionExecutor")` 线程池（`CallerRunsPolicy` + 30s 优雅停机）执行「结构化滑窗切分 → 千问 `text-embedding-v4` 1024 维自动 `<=10` 微批向量化 → Qdrant HNSW + MySQL 双写」，支持失败文档幂等重试与三端级联清理。
 - **并发两阶段检索引擎**：
-  - **Stage-1 并发粗排**：通过 `ragRetrievalExecutor` + `CompletableFuture` **并发执行** Qdrant HNSW 向量检索（配合 Redis 24h SHA-256 查询向量缓存 + 多租户 Payload 过滤）与 MySQL 停用词过滤词法检索，重叠双路 I/O 延迟后经加权 RRF（`0.7/0.3, k=60`）融合召回 Top-10。
-  - **Stage-2 精排**：[`QwenRerankService`](backend/src/main/java/com/agent/platform/service/QwenRerankService.java) 调用阿里云百炼 **`gte-rerank-v2`** 交叉编码器对 `(query, passage)` 联合打分输出 Top-K，远端异常时自动降级回 Stage-1 RRF。
+  - **Stage-1 并发粗排 + 多级缓存防击穿**：通过 `ragRetrievalExecutor` + `CompletableFuture` **并发执行** Qdrant HNSW 向量检索与 MySQL 停用词过滤词法检索。[`QwenEmbeddingService`](backend/src/main/java/com/agent/platform/service/QwenEmbeddingService.java) 内置 **Caffeine L1（10m）+ Redis L2（24h）多级缓存**、**Single-Flight 请求合并**（50 并发冷查询合并为 1 次上游调用，省 98% API 开销）及 Resilience4j 指数退避重试。
+  - **Stage-2 精排与熔断保护**：[`QwenRerankService`](backend/src/main/java/com/agent/platform/service/QwenRerankService.java) 调用阿里云百炼 **`gte-rerank-v2`** 交叉编码器对 `(query, passage)` 联合打分，外层由 **Resilience4j CircuitBreaker** 保护，上游异常跳闸后 **`<1 ms` 快速降级**回 Stage-1 RRF，防止线程池雪崩（实时熔断状态暴露于 `/api/health` 与 Prometheus）。
 - **防泄露、消偏置量化评测台**：内置 24 题 Java 全栈与 RAG 基准集（[`JavaBenchmark`](backend/src/main/java/com/agent/platform/service/JavaBenchmark.java)），支持**纯参考答案语料导出（防题干泄露）**与**奇偶交替冷启动（消除 Redis 缓存偏置）**。清空缓存后 24 切片公平实测演进对比（Top-5，`threshold=0.25`，详见 [**docs/rag-evaluation.md**](./docs/rag-evaluation.md)）：
 
 | 检索策略（迭代演进） | Recall@5 | MRR@5 | 平均耗时（公平交替实测） |
@@ -116,8 +116,8 @@ flowchart TB
 - **原子滑动窗口限流与密钥加密**：[`RateLimitFilter`](backend/src/main/java/com/agent/platform/common/RateLimitFilter.java) 通过单次 RTT **Redis Lua ZSET 滑动窗口脚本**实现精准限流（输出标准 `X-RateLimit-*` / `Retry-After` 响应头，Redis 异常 Fail-Open）；无状态 HS256 JWT 配合 Redis `jti` 登出黑名单；模型 API Key 经 **AES-256-GCM**（随机 12B IV + 128-bit Auth Tag）静态加密存储。
 
 ### 4. 动态多模型路由、MCP 协议、可观测与工程化
-- **自由多模型接入与标准 MCP 双向实现**：[`DynamicChatModelFactory`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) 运行时按供应商动态构造 `ChatClient`，支持 DeepSeek / 通义千问 / 智谱 / OpenAI / 本地 Ollama 等任意 OpenAI 兼容接口（一键拉取 `/models`、连通性探测、对话内热切换）；[`McpClientService`](backend/src/main/java/com/agent/platform/service/McpClientService.java) 兼容 SSE / Streamable HTTP 外部工具发现，内置回环运维 MCP Server（[`/api/mcp-builtin/rpc`](backend/src/main/java/com/agent/platform/controller/BuiltinMcpController.java)）。
-- **可观测与工程质量**：SLF4J MDC `TraceId` 贯穿日志、异常脱敏响应与工具审计表（流结束按 `traceId` 回填 `message_id`）；暴露 Micrometer Prometheus 自定义指标与 Swagger OpenAPI 3 UI；前端按需注册 `highlight.js/lib/core` 将 `ChatView` 主包压缩 **79.5%**（`1,133 kB → 232 kB`）；配套 GitHub Actions CI 与 **30 项后端 JUnit 5 + 3 项前端 Node 自动化单测**。
+- **自由多模型接入与客户端池化**：[`DynamicChatModelFactory`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) 通过有界 Caffeine 缓存按 `(endpoint, apiKeyDigest, model, temperature)` 池化复用 `ChatClient`，支持 DeepSeek / 通义千问 / 智谱 / OpenAI / 本地 Ollama 等任意 OpenAI 兼容接口（一键拉取 `/models`、连通性探测、对话内热切换）；[`McpClientService`](backend/src/main/java/com/agent/platform/service/McpClientService.java) 兼容 SSE / Streamable HTTP 外部工具发现，内置回环运维 MCP Server（[`/api/mcp-builtin/rpc`](backend/src/main/java/com/agent/platform/controller/BuiltinMcpController.java)）。
+- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId` 贯穿日志、脱敏响应与工具审计表；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试与缓存分级命中率）与 Swagger OpenAPI 3；前端按需注册 `highlight.js/lib/core` 将 `ChatView` 主包压缩 **79.5%**（`1,133 kB → 232 kB`）；配套 GitHub Actions CI、[**Java 21 性能基准报告**](./docs/performance.md) 与 **38 项后端 JUnit 5 + 3 项前端 Node 自动化单测**。
 
 ---
 
@@ -125,7 +125,7 @@ flowchart TB
 
 | 分层 | 核心技术选型 |
 | :--- | :--- |
-| **后端核心** | Java 21、Spring Boot 3.5、Spring AI 1.1、Spring Security、Project Reactor (SSE)、JSqlParser 5.2 |
+| **后端核心** | Java 21、Spring Boot 3.5、Spring AI 1.1、Spring Security、Project Reactor (SSE)、JSqlParser 5.2、Resilience4j 2.3、Caffeine 3 |
 | **数据与检索引擎** | MySQL 8.0、MyBatis-Plus 3.5、Flyway、Redis 7（Lua / PubSub / Hash）、Qdrant v1.13 (HNSW)、DashScope (`text-embedding-v4` / `gte-rerank-v2`) |
 | **文档解析与可观测** | Apache PDFBox 3、Apache POI 5、Micrometer + Prometheus、SpringDoc OpenAPI 3、SLF4J MDC |
 | **前端工作台** | Vue 3.5、Pinia、Vue Router 4、Element Plus、Vite 6、markdown-it + DOMPurify + highlight.js |
@@ -141,15 +141,16 @@ agent-platform/
 │   ├── src/main/java/com/agent/platform/
 │   │   ├── common/                         # SafeSqlValidator (AST) / SafeMathEvaluator / SafeUrlValidator (SSRF) /
 │   │   │                                   # RateLimitFilter (Lua ZSET) / CryptoUtil (AES-GCM) / TraceIdFilter
-│   │   ├── config/                         # AsyncConfig (双线程池) / RedisPubSubConfig / BootstrapDataInitializer / OpenApiConfig
+│   │   ├── config/                         # AsyncConfig (双线程池) / ResilienceConfig / RedisPubSubConfig / BootstrapDataInitializer / OpenApiConfig
 │   │   ├── controller/                     # Chat / Agent / Kb / Approval / Eval / ModelProvider / Mcp / BuiltinMcp / Log / Auth / Health
 │   │   ├── security/                       # SecurityConfig / JwtAuthFilter / JwtUtil / AuthUser
 │   │   ├── service/                        # ChatService / HitlApprovalService (CAS+PubSub) / KnowledgeBaseService (并发两阶段 RAG) /
-│   │   │                                   # QdrantClientService / QwenEmbeddingService / QwenRerankService / HybridSearchFusion /
-│   │   │                                   # RagEvalService / DynamicChatModelFactory / McpClientService / HistoryService / ToolLogService
+│   │   │                                   # QwenEmbeddingService (L1/L2+SingleFlight) / QwenRerankService (CircuitBreaker) /
+│   │   │                                   # DynamicChatModelFactory (Caffeine 池化) / QdrantClientService / HybridSearchFusion /
+│   │   │                                   # RagEvalService / McpClientService / HistoryService / ToolLogService (SQL 下推)
 │   │   └── tool/                           # AgentTools (只读事务 SQL) / ObservableToolCallback / ToolContextHolder / ToolExecutionContext
-│   ├── src/main/resources/db/migration/    # Flyway V1–V3 增量迁移脚本（14 张表）
-│   └── src/test/java/                      # 30 项 JUnit 5 单元测试（AST 多租户重写 / Lua 限流 / 分布式 HITL / SSRF / RRF / 评测）
+│   ├── src/main/resources/db/migration/    # Flyway V1–V4 增量迁移脚本（14 张表 + V4 覆盖索引）
+│   └── src/test/java/                      # 38 项 JUnit 5 单测与微基准（Single-Flight / 熔断 / AST 多租户 / Lua 限流 / 分布式 HITL / SSRF）
 ├── frontend/                               # Vue 3.5 + Vite 6 前端工作台
 │   ├── src/views/                          # chat / agents / knowledge / eval / logs / settings / login
 │   ├── src/components/                     # ProviderIcon（15 家模型供应商内联 SVG）
@@ -190,7 +191,7 @@ docker compose ps
 ## 本地测试
 
 ```bash
-# 后端单元测试（JUnit 5，共 30 项）
+# 后端单元测试与微基准（JUnit 5，共 38 项）
 cd backend && mvn test
 
 # 前端单元测试与生产构建（Node Test 3 项 + Vite Build）

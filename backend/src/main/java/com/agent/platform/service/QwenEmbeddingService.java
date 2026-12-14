@@ -5,7 +5,13 @@ import com.agent.platform.common.ErrorCode;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.resilience4j.retry.Retry;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
@@ -20,12 +26,17 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * OpenAI-compatible Embedding client configured for Alibaba DashScope Qwen (text-embedding-v4, 1024-dim).
- * Features:
+ * Production engineering features:
+ *   - Two-level query vector cache: L1 Caffeine (local sub-ms, 10m TTL) + L2 Redis (distributed 24h TTL)
+ *   - Single-Flight request coalescing (`inFlight`) to eliminate cache stampede on concurrent cold queries
+ *   - Resilience4j exponential-backoff retry for transient 429/5xx/network errors
  *   - Automatic micro-batching (<= 10 texts per request to comply with DashScope batch limits)
- *   - Redis query embedding cache to cut latency & API costs for repeated semantic queries
  */
 @Slf4j
 @Service
@@ -34,25 +45,41 @@ public class QwenEmbeddingService {
     private final RestClient restClient;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final Retry embeddingRetry;
+    private final MeterRegistry meterRegistry;
+
+    private final Cache<String, List<Double>> l1Cache = Caffeine.newBuilder()
+            .maximumSize(2_000)
+            .expireAfterWrite(Duration.ofMinutes(10))
+            .recordStats()
+            .build();
+
+    private final ConcurrentHashMap<String, CompletableFuture<List<Double>>> inFlight = new ConcurrentHashMap<>();
 
     @Value("${app.embedding.base-url:https://dashscope.aliyuncs.com/compatible-mode/v1}")
-    private String baseUrl;
+    private String baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1";
 
     @Value("${app.embedding.api-key:}")
-    private String apiKey;
+    private String apiKey = "";
 
     @Value("${app.embedding.model:text-embedding-v4}")
-    private String model;
+    private String model = "text-embedding-v4";
 
     @Value("${app.embedding.dimensions:1024}")
-    private int dimensions;
+    private int dimensions = 1024;
 
     @Value("${app.embedding.batch-size:10}")
-    private int batchSize;
+    private int batchSize = 10;
 
-    public QwenEmbeddingService(StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
+    @Autowired
+    public QwenEmbeddingService(StringRedisTemplate redisTemplate,
+                                ObjectMapper objectMapper,
+                                @Autowired(required = false) @Qualifier("qwenEmbeddingRetry") Retry embeddingRetry,
+                                @Autowired(required = false) MeterRegistry meterRegistry) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.embeddingRetry = embeddingRetry;
+        this.meterRegistry = meterRegistry;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(10_000);
         factory.setReadTimeout(60_000);
@@ -72,26 +99,47 @@ public class QwenEmbeddingService {
     }
 
     /**
-     * Embeds a single search query with Redis caching (TTL 24h).
+     * Embeds a single search query with L1 Caffeine + L2 Redis caching and Single-Flight stampede protection.
      */
     public List<Double> embedQuery(String query) {
         String cacheKey = "agent:emb:q:" + model + ":" + dimensions + ":" + sha256(query);
-        try {
-            String cached = redisTemplate.opsForValue().get(cacheKey);
-            if (cached != null && !cached.isBlank()) {
-                return objectMapper.readValue(cached, new TypeReference<>() {});
-            }
-        } catch (Exception e) {
-            log.debug("Redis embedding cache read skipped: {}", e.getMessage());
+
+        // 1. L1 local Caffeine cache (sub-millisecond hit, zero network RTT)
+        List<Double> l1Hit = l1Cache.getIfPresent(cacheKey);
+        if (l1Hit != null) {
+            recordCacheTier("l1");
+            return l1Hit;
         }
 
-        List<Double> vector = embedBatch(List.of(query)).get(0);
-        try {
-            redisTemplate.opsForValue().set(cacheKey, objectMapper.writeValueAsString(vector), Duration.ofHours(24));
-        } catch (Exception e) {
-            log.debug("Redis embedding cache write skipped: {}", e.getMessage());
+        // 2. L2 distributed Redis cache (24h TTL shared across replicas)
+        List<Double> l2Hit = readRedisCache(cacheKey);
+        if (l2Hit != null) {
+            l1Cache.put(cacheKey, l2Hit);
+            recordCacheTier("l2");
+            return l2Hit;
         }
-        return vector;
+
+        // 3. Single-Flight request coalescing: concurrent cold misses share ONE upstream API call
+        CompletableFuture<List<Double>> created = new CompletableFuture<>();
+        CompletableFuture<List<Double>> existing = inFlight.putIfAbsent(cacheKey, created);
+        if (existing != null) {
+            recordCacheTier("coalesced");
+            return joinCoalesced(existing);
+        }
+
+        recordCacheTier("miss");
+        try {
+            List<Double> vector = embedBatch(List.of(query)).get(0);
+            l1Cache.put(cacheKey, vector);
+            writeRedisCache(cacheKey, vector);
+            created.complete(vector);
+            return vector;
+        } catch (Throwable t) {
+            created.completeExceptionally(t);
+            throw t;
+        } finally {
+            inFlight.remove(cacheKey, created);
+        }
     }
 
     /**
@@ -101,62 +149,125 @@ public class QwenEmbeddingService {
         if (texts == null || texts.isEmpty()) {
             return List.of();
         }
-        if (apiKey == null || apiKey.isBlank()) {
-            throw new BusinessException(ErrorCode.EMBEDDING_ERROR,
-                    "未配置千问向量模型 API Key（EMBEDDING_API_KEY），无法执行向量化");
-        }
-
-        String url = baseUrl.replaceAll("/+$", "") + "/embeddings";
         List<List<Double>> allVectors = new ArrayList<>(texts.size());
         int step = Math.max(1, batchSize);
 
         for (int i = 0; i < texts.size(); i += step) {
             List<String> sub = texts.subList(i, Math.min(texts.size(), i + step));
-            long t0 = System.currentTimeMillis();
-            try {
-                Map<String, Object> body = Map.of(
-                        "model", model,
-                        "input", sub,
-                        "dimensions", dimensions
-                );
-                JsonNode resp = restClient.post()
-                        .uri(url)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .header("Authorization", "Bearer " + apiKey.trim())
-                        .body(body)
-                        .retrieve()
-                        .body(JsonNode.class);
-
-                JsonNode dataArr = resp == null ? null : resp.path("data");
-                if (dataArr == null || !dataArr.isArray() || dataArr.size() != sub.size()) {
-                    throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量接口返回条数不匹配");
-                }
-
-                // Sort by index to guarantee deterministic ordering
-                List<List<Double>> batchVectors = new ArrayList<>(sub.size());
-                for (int k = 0; k < sub.size(); k++) {
-                    batchVectors.add(null);
-                }
-                for (JsonNode item : dataArr) {
-                    int idx = item.path("index").asInt();
-                    JsonNode embNode = item.path("embedding");
-                    List<Double> vec = new ArrayList<>(embNode.size());
-                    for (JsonNode v : embNode) {
-                        vec.add(v.asDouble());
-                    }
-                    batchVectors.set(idx, vec);
-                }
-                allVectors.addAll(batchVectors);
-                log.info("Qwen embedding batch done: model={}, count={}, dim={}, cost={}ms",
-                        model, sub.size(), batchVectors.get(0).size(), System.currentTimeMillis() - t0);
-            } catch (BusinessException be) {
-                throw be;
-            } catch (Exception e) {
-                log.error("Qwen embedding call failed: {}", e.getMessage());
-                throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量化调用失败: " + e.getMessage(), e);
-            }
+            List<List<Double>> batchVectors = executeBatchWithRetry(sub);
+            allVectors.addAll(batchVectors);
         }
         return allVectors;
+    }
+
+    private List<List<Double>> executeBatchWithRetry(List<String> sub) {
+        if (embeddingRetry == null) {
+            return callRemoteEmbeddingApi(sub);
+        }
+        return Retry.decorateSupplier(embeddingRetry, () -> callRemoteEmbeddingApi(sub)).get();
+    }
+
+    protected List<List<Double>> callRemoteEmbeddingApi(List<String> sub) {
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new BusinessException(ErrorCode.EMBEDDING_ERROR,
+                    "未配置千问向量模型 API Key（EMBEDDING_API_KEY），无法执行向量化");
+        }
+        String url = baseUrl.replaceAll("/+$", "") + "/embeddings";
+        long t0 = System.currentTimeMillis();
+        try {
+            Map<String, Object> body = Map.of(
+                    "model", model,
+                    "input", sub,
+                    "dimensions", dimensions
+            );
+            JsonNode resp = restClient.post()
+                    .uri(url)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .header("Authorization", "Bearer " + apiKey.trim())
+                    .body(body)
+                    .retrieve()
+                    .body(JsonNode.class);
+
+            JsonNode dataArr = resp == null ? null : resp.path("data");
+            if (dataArr == null || !dataArr.isArray() || dataArr.size() != sub.size()) {
+                throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量接口返回条数不匹配");
+            }
+
+            // Sort by index to guarantee deterministic ordering
+            List<List<Double>> batchVectors = new ArrayList<>(sub.size());
+            for (int k = 0; k < sub.size(); k++) {
+                batchVectors.add(null);
+            }
+            for (JsonNode item : dataArr) {
+                int idx = item.path("index").asInt();
+                JsonNode embNode = item.path("embedding");
+                List<Double> vec = new ArrayList<>(embNode.size());
+                for (JsonNode v : embNode) {
+                    vec.add(v.asDouble());
+                }
+                batchVectors.set(idx, vec);
+            }
+            log.info("Qwen embedding batch done: model={}, count={}, dim={}, cost={}ms",
+                    model, sub.size(), batchVectors.get(0).size(), System.currentTimeMillis() - t0);
+            return batchVectors;
+        } catch (BusinessException be) {
+            throw be;
+        } catch (RuntimeException re) {
+            log.warn("Qwen embedding transient call failure: {}", re.getMessage());
+            throw re;
+        } catch (Exception e) {
+            log.error("Qwen embedding call failed: {}", e.getMessage());
+            throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量化调用失败: " + e.getMessage(), e);
+        }
+    }
+
+    public Map<String, Object> cacheStats() {
+        var s = l1Cache.stats();
+        return Map.of(
+                "l1Size", l1Cache.estimatedSize(),
+                "l1HitRate", Math.round(s.hitRate() * 10000.0) / 100.0,
+                "l1Hits", s.hitCount(),
+                "l1Misses", s.missCount()
+        );
+    }
+
+    private List<Double> readRedisCache(String cacheKey) {
+        if (redisTemplate == null) return null;
+        try {
+            String cached = redisTemplate.opsForValue().get(cacheKey);
+            if (cached != null && !cached.isBlank()) {
+                return objectMapper.readValue(cached, new TypeReference<>() {});
+            }
+        } catch (Exception e) {
+            log.debug("Redis L2 embedding cache read skipped: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    private void writeRedisCache(String cacheKey, List<Double> vector) {
+        if (redisTemplate == null) return;
+        try {
+            redisTemplate.opsForValue().set(cacheKey, objectMapper.writeValueAsString(vector), Duration.ofHours(24));
+        } catch (Exception e) {
+            log.debug("Redis L2 embedding cache write skipped: {}", e.getMessage());
+        }
+    }
+
+    private List<Double> joinCoalesced(CompletableFuture<List<Double>> future) {
+        try {
+            return future.join();
+        } catch (CompletionException ce) {
+            if (ce.getCause() instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "并发向量化合并等待失败: " + ce.getMessage(), ce.getCause());
+        }
+    }
+
+    private void recordCacheTier(String tier) {
+        if (meterRegistry != null) {
+            meterRegistry.counter("agent.embedding.cache.requests", "tier", tier).increment();
+        }
     }
 
     private String sha256(String text) {

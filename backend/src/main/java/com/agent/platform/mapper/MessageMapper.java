@@ -2,10 +2,22 @@ package com.agent.platform.mapper;
 
 import com.agent.platform.entity.AiMessage;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
-/**
- * 消息表 Mapper
- * 继承 MyBatis-Plus BaseMapper,单表 CRUD 自动获得,无需手写 SQL
- */
+import java.util.Map;
+
+@Mapper
 public interface MessageMapper extends BaseMapper<AiMessage> {
+
+    @Select("""
+            SELECT
+                COUNT(*) AS totalMessages,
+                COALESCE(SUM(prompt_tokens), 0) AS promptTokens,
+                COALESCE(SUM(completion_tokens), 0) AS completionTokens
+            FROM ai_message
+            WHERE user_id = #{userId} AND role = 'assistant'
+            """)
+    Map<String, Object> summarizeAssistantTokensByUser(@Param("userId") Long userId);
 }

@@ -1,6 +1,5 @@
 package com.agent.platform.service;
 
-import com.agent.platform.entity.AiMessage;
 import com.agent.platform.entity.AiToolLog;
 import com.agent.platform.mapper.MessageMapper;
 import com.agent.platform.mapper.ToolLogMapper;
@@ -10,7 +9,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -86,48 +84,60 @@ public class ToolLogService {
         return toolLogMapper.selectPage(new Page<>(Math.max(1, pageNum), Math.min(100, Math.max(1, pageSize))), wrapper);
     }
 
+    /**
+     * Computes observability KPIs via SQL push-down aggregation backed by V4 covering indexes,
+     * avoiding full-row LONGTEXT deserialization into JVM heap.
+     */
     public Map<String, Object> stats(Long userId) {
-        List<AiToolLog> logs = toolLogMapper.selectList(
-                Wrappers.<AiToolLog>lambdaQuery()
-                        .eq(AiToolLog::getUserId, userId)
-                        .orderByDesc(AiToolLog::getId)
-                        .last("LIMIT 1000"));
-
-        long totalCalls = logs.size();
-        long successCalls = logs.stream().filter(l -> "SUCCESS".equals(l.getStatus())).count();
+        Map<String, Object> toolSummary = toolLogMapper.summarizeByUser(userId);
+        long totalCalls = toLong(toolSummary, "totalCalls");
+        long successCalls = toLong(toolSummary, "successCalls");
+        long avgLatencyMs = toLong(toolSummary, "avgLatencyMs");
         double successRate = totalCalls == 0 ? 100.0 : Math.round((successCalls * 1000.0) / totalCalls) / 10.0;
-        long avgLatencyMs = totalCalls == 0 ? 0
-                : Math.round(logs.stream().mapToLong(l -> l.getCostTimeMs() == null ? 0 : l.getCostTimeMs()).average().orElse(0));
 
-        Map<String, Long> byTool = logs.stream()
-                .collect(Collectors.groupingBy(AiToolLog::getToolName, Collectors.counting()));
-        List<Map<String, Object>> topTools = byTool.entrySet().stream()
-                .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
-                .limit(8)
-                .map(e -> Map.<String, Object>of("toolName", e.getKey(), "count", e.getValue()))
+        List<Map<String, Object>> rawTop = toolLogMapper.topToolsByUser(userId);
+        List<Map<String, Object>> topTools = (rawTop == null ? List.<Map<String, Object>>of() : rawTop).stream()
+                .map(row -> Map.<String, Object>of(
+                        "toolName", String.valueOf(row.getOrDefault("toolName", "unknown")),
+                        "count", toLong(row, "cnt")))
                 .toList();
 
-        // Aggregate assistant token usage from ai_message
-        List<AiMessage> msgs = messageMapper.selectList(
-                Wrappers.<AiMessage>lambdaQuery()
-                        .eq(AiMessage::getUserId, userId)
-                        .eq(AiMessage::getRole, "assistant")
-                        .orderByDesc(AiMessage::getId)
-                        .last("LIMIT 1000"));
-        long promptTokens = msgs.stream().mapToLong(m -> m.getPromptTokens() == null ? 0 : m.getPromptTokens()).sum();
-        long completionTokens = msgs.stream().mapToLong(m -> m.getCompletionTokens() == null ? 0 : m.getCompletionTokens()).sum();
+        Map<String, Object> msgSummary = messageMapper.summarizeAssistantTokensByUser(userId);
+        long totalMessages = toLong(msgSummary, "totalMessages");
+        long promptTokens = toLong(msgSummary, "promptTokens");
+        long completionTokens = toLong(msgSummary, "completionTokens");
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("totalCalls", totalCalls);
         res.put("successCalls", successCalls);
         res.put("successRate", successRate);
         res.put("avgLatencyMs", avgLatencyMs);
-        res.put("totalMessages", msgs.size());
+        res.put("totalMessages", totalMessages);
         res.put("promptTokens", promptTokens);
         res.put("completionTokens", completionTokens);
         res.put("totalTokens", promptTokens + completionTokens);
         res.put("topTools", topTools);
         return res;
+    }
+
+    private long toLong(Map<String, Object> row, String key) {
+        if (row == null) return 0L;
+        Object val = row.get(key);
+        if (val == null) {
+            // Handle case-insensitive JDBC drivers / column aliases
+            for (var e : row.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase(key) && e.getValue() != null) {
+                    val = e.getValue();
+                    break;
+                }
+            }
+        }
+        if (val instanceof Number n) return n.longValue();
+        try {
+            return val == null ? 0L : Long.parseLong(val.toString());
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     private String truncate(String s, int max) {

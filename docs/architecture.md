@@ -130,24 +130,21 @@ flowchart LR
 
 ---
 
-## 5. 数据库设计概览（Flyway V1–V3）
+## 5. 数据库设计概览（Flyway V1–V4）
 
-全部表结构由 Flyway 增量脚本管理（`backend/src/main/resources/db/migration/`），共 **14 张表**：
+全部表结构与覆盖索引由 Flyway 增量脚本管理（`backend/src/main/resources/db/migration/`），共 **14 张表 + V4 联合覆盖索引**：
 
 - **认证与模型扩展**：`sys_user`、`ai_model_provider`、`ai_mcp_server`
-- **智能体与多轮对话**：`ai_agent`（含 `approval_tools_json`）、`ai_session`、`ai_message`（持久化 `tool_calls_json`、`citations_json`、Token 用量与耗时）
+- **智能体与多轮对话**：`ai_agent`（含 `approval_tools_json`）、`ai_session`、`ai_message`（持久化 `tool_calls_json`、`citations_json`、Token 用量与耗时；V4 覆盖索引 `idx_msg_user_role_tokens` 支撑零 `LONGTEXT` 回表聚合）
 - **多租户知识库**：`ai_knowledge_base`、`ai_document`、`ai_chunk`（记录 Qdrant `point_id` 双向关联）
-- **可观测与 HITL 审计**：`ai_tool_log`（含 `trace_id` 与异步回填的 `message_id`）、`ai_approval_request`
+- **可观测与 HITL 审计**：`ai_tool_log`（V4 覆盖索引 `idx_tool_log_user_stats` 与 `idx_tool_log_backfill` 支撑 SQL 聚合下推与快速回填 `message_id`）、`ai_approval_request`
 - **RAG 定量评测**：`ai_eval_dataset`、`ai_eval_case`（含 `reference_answer` 纯答案语料字段）、`ai_eval_run`
 - **演示只读表**：`demo_city`（公共演示城市数据表）
 
 ---
 
-## 6. 可观测性体系
+## 6. 高可用容错、多级缓存与可观测性体系
 
-- **全链路 TraceId**：`TraceIdFilter` 为每次请求注入 `traceId` 至 SLF4J MDC 与响应头 `X-Trace-Id`，贯穿日志、脱敏错误响应、SSE `meta` 事件、`ai_tool_log` 与 `ai_approval_request`。
-- **结构化审计与指标**：
-  - `ToolLogService` 自动落库并递增 Micrometer 指标 `agent_tool_calls_total{tool, source, status}`。
-  - `KnowledgeBaseService` 记录分模式检索耗时分布 `agent_rag_search_duration_seconds{mode}`。
-  - Spring Boot Actuator 暴露 `/actuator/prometheus`，支持直接接入 Prometheus + Grafana。
-- **交互式 API 文档**：集成 `springdoc-openapi` 暴露 `/swagger-ui/index.html`，内置 Bearer JWT 认证调试方案。
+- **多级缓存与防击穿**：`QwenEmbeddingService` 实现 **Caffeine L1（10m）+ Redis L2（24h）+ Single-Flight 请求合并**（50 并发冷查询仅触发 1 次上游 API 调用）；`DynamicChatModelFactory` 使用有界 Caffeine 池化复用 `ChatClient`。
+- **熔断与重试（Resilience4j）**：`ResilienceConfig` 为 Stage-2 `gte-rerank-v2` 挂载计数滑动窗口 `CircuitBreaker`（失败率 ≥ 50% 跳闸后 `<1 ms` 降级回 Stage-1 RRF），为 `QwenEmbeddingService` 挂载指数退避随机抖动 `Retry`，全量指标自动绑定 Micrometer 暴露至 Prometheus，且实时熔断状态同步透出至 `/api/health`。
+- **全链路 TraceId 与指标**：`TraceIdFilter` 注入 MDC `traceId`；暴露 `agent_tool_calls_total`、`agent_rag_search_duration_seconds`、`agent_embedding_cache_requests_total`、`agent_rerank_fallback_total` 及 Resilience4j 标准指标；集成 `springdoc-openapi` 提供 Bearer JWT 调试界面。详细压测与微基准结果见 [performance.md](./performance.md)。
