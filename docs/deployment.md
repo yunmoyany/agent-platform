@@ -101,4 +101,13 @@ npm run build
 | **聚合健康检查** | `http://localhost:8083/api/health` | 返回 MySQL / Redis / Qdrant / Embedding / Rerank 实时状态 |
 | **Swagger UI (OpenAPI 3)** | `http://localhost:8083/swagger-ui/index.html` | 支持 Bearer JWT 认证调试全部 REST 接口 |
 | **Prometheus 指标** | `http://localhost:8083/actuator/prometheus` | 暴露 JVM 指标及自定义业务指标（RAG 检索耗时、工具调用计数） |
-| **内置 MCP Server** | `http://localhost:8083/api/mcp-builtin/rpc` | 标准 Streamable HTTP JSON-RPC 2.0 运维工具端点 |
+| **内置 MCP Server** | `http://localhost:8083/api/mcp-builtin/rpc` | 标准 Streamable HTTP JSON-RPC 2.0 运维工具端点（仅允许本机回环调用） |
+
+---
+
+## 6. 监控与告警接入（Prometheus + Grafana）
+
+仓库 `ops/` 目录内置开箱即用的生产可观测配置：
+- [`ops/prometheus.yml`](../ops/prometheus.yml)：采集 `backend:8083/actuator/prometheus` 全部业务与 JVM 指标
+- [`ops/alert-rules.yml`](../ops/alert-rules.yml)：内置 4 条 SLO 告警规则（`QwenRerankCircuitBreakerOpen`、`HighRagSearchLatency`、`HighAgentToolErrorRate`、`HighJvmHeapUsage`）
+- [`ops/grafana-dashboard.json`](../ops/grafana-dashboard.json)：直接导入 Grafana 即可展示 Rerank 熔断状态、工具调用成功率、Embedding L1/L2/Single-Flight 缓存命中拆解、分模式 RAG 延迟与 JVM 堆内存曲线

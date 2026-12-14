@@ -117,7 +117,7 @@ flowchart TB
 
 ### 4. 动态多模型路由、MCP 协议、可观测与工程化
 - **自由多模型接入与客户端池化**：[`DynamicChatModelFactory`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) 通过有界 Caffeine 缓存按 `(endpoint, apiKeyDigest, model, temperature)` 池化复用 `ChatClient`，支持 DeepSeek / 通义千问 / 智谱 / OpenAI / 本地 Ollama 等任意 OpenAI 兼容接口（一键拉取 `/models`、连通性探测、对话内热切换）；[`McpClientService`](backend/src/main/java/com/agent/platform/service/McpClientService.java) 兼容 SSE / Streamable HTTP 外部工具发现，内置回环运维 MCP Server（[`/api/mcp-builtin/rpc`](backend/src/main/java/com/agent/platform/controller/BuiltinMcpController.java)）。
-- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId` 贯穿日志、脱敏响应与工具审计表；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试与缓存分级命中率）与 Swagger OpenAPI 3；前端按需注册 `highlight.js/lib/core` 将 `ChatView` 主包压缩 **79.5%**（`1,133 kB → 232 kB`）；配套 GitHub Actions CI、[**Java 21 性能基准报告**](./docs/performance.md) 与 **38 项后端 JUnit 5 + 3 项前端 Node 自动化单测**。
+- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId`（防 CRLF 日志注入）贯穿日志、脱敏响应与工具审计表；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试与缓存分级命中率），并配套 [`ops/`](./ops) Prometheus 采集配置、告警规则与 Grafana 看板模板；容器采用非 root 运行 + 优雅停机 + Nginx 安全头；前端按需注册 `highlight.js/lib/core` 将 `ChatView` 主包压缩 **79.5%**（`1,133 kB → 232 kB`）；配套 GitHub Actions CI、[**Java 21 性能基准报告**](./docs/performance.md) 与 **40 项后端 JUnit 5 + 3 项前端 Node 自动化单测**。
 
 ---
 
@@ -150,12 +150,13 @@ agent-platform/
 │   │   │                                   # RagEvalService / McpClientService / HistoryService / ToolLogService (SQL 下推)
 │   │   └── tool/                           # AgentTools (只读事务 SQL) / ObservableToolCallback / ToolContextHolder / ToolExecutionContext
 │   ├── src/main/resources/db/migration/    # Flyway V1–V4 增量迁移脚本（14 张表 + V4 覆盖索引）
-│   └── src/test/java/                      # 38 项 JUnit 5 单测与微基准（Single-Flight / 熔断 / AST 多租户 / Lua 限流 / 分布式 HITL / SSRF）
+│   └── src/test/java/                      # 40 项 JUnit 5 单测与微基准（Single-Flight / 熔断 / AST 多租户 / Lua 限流 / 分布式 HITL / SSRF / Log Forging）
 ├── frontend/                               # Vue 3.5 + Vite 6 前端工作台
 │   ├── src/views/                          # chat / agents / knowledge / eval / logs / settings / login
 │   ├── src/components/                     # ProviderIcon（15 家模型供应商内联 SVG）
 │   └── src/utils/                          # markdown（按需 highlight.js）/ evalExport + 3 项 Node 单元测试
-├── docs/                                   # 架构设计 / RAG 评测报告 / 部署开发文档 / UI 截图
+├── ops/                                    # Prometheus 采集配置 / 告警规则 (alert-rules.yml) / Grafana 监控看板 JSON
+├── docs/                                   # 架构设计 / RAG 评测报告 / 性能基准报告 / 部署开发文档 / UI 截图
 │   └── images/                             # chat-hitl.png / rag-eval.png / observability-logs.png / models-mcp.png
 ├── .github/workflows/ci.yml                # 后端测试 + 前端测试构建 + Compose 校验 CI
 ├── docker-compose.yml                      # MySQL 8 + Redis 7 + Qdrant + Backend + Frontend 一键编排
@@ -191,7 +192,7 @@ docker compose ps
 ## 本地测试
 
 ```bash
-# 后端单元测试与微基准（JUnit 5，共 38 项）
+# 后端单元测试与微基准（JUnit 5，共 40 项）
 cd backend && mvn test
 
 # 前端单元测试与生产构建（Node Test 3 项 + Vite Build）

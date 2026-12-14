@@ -72,7 +72,7 @@ public class KbController {
             @RequestParam(value = "kbIds", required = false) List<Long> kbIds,
             @RequestParam(value = "topK", defaultValue = "5") int topK,
             @RequestParam(value = "threshold", defaultValue = "0.35") double threshold,
-            @RequestParam(value = "mode", defaultValue = "HYBRID") String mode) {
+            @RequestParam(value = "mode", defaultValue = "HYBRID_RERANK") String mode) {
         return Result.ok(kbService.search(SecurityUtils.currentUserId(), kbIds, q, topK, threshold, mode));
     }
 }

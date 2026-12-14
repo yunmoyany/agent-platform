@@ -1,0 +1,54 @@
+groups:
+  - name: agent-platform-slos
+    rules:
+      - alert: QwenRerankCircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{name="qwenRerank",state="open"} == 1
+        for: 30s
+        labels:
+          severity: warning
+          component: rag-rerank
+        annotations:
+          summary: "Stage-2 gte-rerank-v2 circuit breaker is OPEN"
+          description: "Resilience4j tripped qwenRerank circuit breaker; traffic is fast-falling back (<1ms) to Stage-1 Hybrid RRF."
+
+      - alert: HighRagSearchLatency
+        expr: |
+          (
+            rate(agent_rag_search_duration_seconds_sum[5m])
+            / clamp_min(rate(agent_rag_search_duration_seconds_count[5m]), 0.001)
+          ) > 1.5
+        for: 2m
+        labels:
+          severity: warning
+          component: rag-retrieval
+        annotations:
+          summary: "Average RAG search latency exceeded 1.5s ({{ $labels.mode }})"
+          description: "Check Qdrant HNSW latency, DashScope Embedding/Rerank RTT, and L1/L2 cache hit rate."
+
+      - alert: HighAgentToolErrorRate
+        expr: |
+          (
+            sum(rate(agent_tool_calls_total{status="ERROR"}[5m]))
+            / clamp_min(sum(rate(agent_tool_calls_total[5m])), 0.001)
+          ) > 0.10
+        for: 3m
+        labels:
+          severity: critical
+          component: agent-tools
+        annotations:
+          summary: "Agent tool execution error rate > 10% over 5m"
+          description: "Inspect ai_tool_log and backend MDC traceId logs for failing Built-in / RAG / MCP tools."
+
+      - alert: HighJvmHeapUsage
+        expr: |
+          (
+            sum(jvm_memory_used_bytes{area="heap"})
+            / clamp_min(sum(jvm_memory_max_bytes{area="heap"}), 1)
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+          component: jvm
+        annotations:
+          summary: "Agent Platform JVM heap usage above 85%"
+          description: "Inspect Caffeine cache sizes, SSE active streams, and G1GC pause metrics."

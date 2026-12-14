@@ -22,13 +22,17 @@ RUN mvn dependency:go-offline -B
 COPY src ./src
 RUN mvn clean package -DskipTests -B
 
-# Stage 2: Minimal JRE 21 Runtime
+# Stage 2: Minimal Non-Root JRE 21 Runtime
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-RUN apk add --no-cache tzdata wget && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo "Asia/Shanghai" > /etc/timezone
+RUN apk add --no-cache tzdata wget \
+    && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+    && echo "Asia/Shanghai" > /etc/timezone \
+    && addgroup -S app && adduser -S app -G app
 
 COPY --from=builder /build/target/*.jar /app/app.jar
-RUN mkdir -p /app/data/kb/uploads
+RUN mkdir -p /app/data/kb/uploads && chown -R app:app /app
 
+USER app
 EXPOSE 8083
 ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -Dfile.encoding=UTF-8 -jar /app/app.jar"]

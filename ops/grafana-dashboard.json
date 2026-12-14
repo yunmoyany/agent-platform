@@ -1,0 +1,110 @@
+{
+  "title": "Agent Platform · Observability & RAG Resilience",
+  "uid": "agent-platform-v28",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["agent-platform", "spring-ai", "rag", "resilience4j"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Rerank CircuitBreaker State (0=OK, 1=OPEN)",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "resilience4j_circuitbreaker_state{name=\"qwenRerank\",state=\"open\"}",
+          "legendFormat": "qwenRerank OPEN"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Tool Call Success Rate (5m)",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "100 * sum(rate(agent_tool_calls_total{status=\"SUCCESS\"}[5m])) / clamp_min(sum(rate(agent_tool_calls_total[5m])), 0.001)",
+          "legendFormat": "Success %"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Embedding Cache Hit + Coalesced Ratio (5m)",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "100 * sum(rate(agent_embedding_cache_requests_total{tier=~\"l1|l2|coalesced\"}[5m])) / clamp_min(sum(rate(agent_embedding_cache_requests_total[5m])), 0.001)",
+          "legendFormat": "Saved Upstream %"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Rerank Fast-Fallbacks (15m)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(increase(agent_rerank_fallback_total[15m]))",
+          "legendFormat": "Fallbacks"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "RAG Search Avg Latency by Mode (s)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "rate(agent_rag_search_duration_seconds_sum[5m]) / clamp_min(rate(agent_rag_search_duration_seconds_count[5m]), 0.001)",
+          "legendFormat": "{{mode}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Embedding Cache Breakdown (L1 / L2 / Coalesced / Miss)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (tier) (rate(agent_embedding_cache_requests_total[5m]))",
+          "legendFormat": "{{tier}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Agent Tool Calls Rate by Tool & Status",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum by (tool, status) (rate(agent_tool_calls_total[5m]))",
+          "legendFormat": "{{tool}} [{{status}}]"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "JVM Heap Memory Used vs Max",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "sum(jvm_memory_used_bytes{area=\"heap\"})",
+          "legendFormat": "Heap Used"
+        },
+        {
+          "expr": "sum(jvm_memory_max_bytes{area=\"heap\"})",
+          "legendFormat": "Heap Max"
+        }
+      ]
+    }
+  ]
+}
