@@ -25,7 +25,8 @@ RUN mvn clean package -DskipTests -B
 # Stage 2: Minimal Non-Root JRE 21 Runtime
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
-RUN apk add --no-cache tzdata wget \
+RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories \
+    && apk add --no-cache tzdata wget \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
     && addgroup -S app && adduser -S app -G app
