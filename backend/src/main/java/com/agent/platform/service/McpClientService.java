@@ -9,6 +9,8 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -408,9 +410,14 @@ public class McpClientService {
 
     @Data
     public static class SaveMcpReq {
+        @NotBlank(message = "MCP 服务名称不能为空")
+        @Size(max = 100, message = "服务名称最长 100 字符")
         private String name;
+        @Size(max = 255, message = "描述最长 255 字符")
         private String description;
         private String transportType;
+        @NotBlank(message = "Endpoint URL 不能为空")
+        @Size(max = 500, message = "Endpoint URL 最长 500 字符")
         private String endpointUrl;
         private Map<String, String> headers;
         private Boolean enabled;

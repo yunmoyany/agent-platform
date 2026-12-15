@@ -7,6 +7,8 @@ import com.agent.platform.mapper.AgentMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 import org.springframework.stereotype.Service;
 
@@ -161,8 +163,11 @@ public class AgentService {
 
     @Data
     public static class SaveAgentReq {
+        @NotBlank(message = "智能体名称不能为空")
+        @Size(max = 100, message = "智能体名称最长 100 字符")
         private String name;
         private String avatar;
+        @Size(max = 300, message = "描述最长 300 字符")
         private String description;
         private String systemPrompt;
         private Long providerId;

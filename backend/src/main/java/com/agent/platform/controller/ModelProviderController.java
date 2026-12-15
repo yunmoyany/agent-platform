@@ -3,6 +3,7 @@ package com.agent.platform.controller;
 import com.agent.platform.common.Result;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.ModelProviderService;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -29,13 +30,13 @@ public class ModelProviderController {
     }
 
     @PostMapping
-    public Result<ModelProviderService.ProviderVO> create(@RequestBody ModelProviderService.SaveProviderReq req) {
+    public Result<ModelProviderService.ProviderVO> create(@Valid @RequestBody ModelProviderService.SaveProviderReq req) {
         return Result.ok(providerService.create(SecurityUtils.currentUserId(), req));
     }
 
     @PutMapping("/{id}")
     public Result<ModelProviderService.ProviderVO> update(@PathVariable Long id,
-                                                          @RequestBody ModelProviderService.SaveProviderReq req) {
+                                                          @Valid @RequestBody ModelProviderService.SaveProviderReq req) {
         return Result.ok(providerService.update(SecurityUtils.currentUserId(), id, req));
     }
 

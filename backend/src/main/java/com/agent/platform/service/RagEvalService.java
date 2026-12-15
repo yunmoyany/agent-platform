@@ -12,6 +12,9 @@ import com.agent.platform.mapper.EvalRunMapper;
 import com.agent.platform.mapper.KnowledgeBaseMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
@@ -324,14 +327,22 @@ public class RagEvalService {
 
     @Data
     public static class CreateDatasetReq {
+        @NotNull(message = "请选择目标知识库")
         private Long kbId;
+        @NotBlank(message = "评测集名称不能为空")
+        @Size(max = 120, message = "评测集名称最长 120 字符")
         private String name;
+        @Size(max = 300, message = "描述最长 300 字符")
         private String description;
     }
 
     @Data
     public static class AddCaseReq {
+        @NotBlank(message = "评测问题不能为空")
+        @Size(max = 500, message = "评测问题最长 500 字符")
         private String query;
+        @NotBlank(message = "期望命中关键词不能为空")
+        @Size(max = 255, message = "关键词最长 255 字符")
         private String expectedKeyword;
         private String expectedDocName;
         private String referenceAnswer;

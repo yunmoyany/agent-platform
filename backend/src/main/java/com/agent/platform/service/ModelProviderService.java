@@ -9,6 +9,8 @@ import com.agent.platform.mapper.ModelProviderMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -323,11 +325,17 @@ public class ModelProviderService {
 
     @Data
     public static class SaveProviderReq {
+        @NotBlank(message = "供应商名称不能为空")
+        @Size(max = 100, message = "供应商名称最长 100 字符")
         private String name;
         private String providerType;
+        @NotBlank(message = "Base URL 不能为空")
+        @Size(max = 255, message = "Base URL 最长 255 字符")
         private String baseUrl;
         private String completionsPath;
         private String apiKey;
+        @NotBlank(message = "默认模型名不能为空")
+        @Size(max = 100, message = "默认模型名最长 100 字符")
         private String defaultModel;
         private List<String> models;
         private Boolean enabled;

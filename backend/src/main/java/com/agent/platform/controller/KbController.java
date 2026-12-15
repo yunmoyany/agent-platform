@@ -7,6 +7,7 @@ import com.agent.platform.entity.AiKnowledgeBase;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.HybridSearchFusion;
 import com.agent.platform.service.KnowledgeBaseService;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -29,7 +30,7 @@ public class KbController {
     }
 
     @PostMapping("/bases")
-    public Result<AiKnowledgeBase> createBase(@RequestBody KnowledgeBaseService.SaveKbReq req) {
+    public Result<AiKnowledgeBase> createBase(@Valid @RequestBody KnowledgeBaseService.SaveKbReq req) {
         return Result.ok(kbService.createKb(SecurityUtils.currentUserId(), req));
     }
 

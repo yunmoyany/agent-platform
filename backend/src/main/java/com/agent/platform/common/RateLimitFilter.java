@@ -21,10 +21,13 @@ import java.util.Collections;
 import java.util.UUID;
 
 /**
- * Atomic Redis Lua ZSET Sliding-Window Rate Limiter for chat streaming endpoints.
- *   - Eliminates fixed-window boundary burst & INCR/EXPIRE crash race via a single atomic Lua RTT
- *   - Emits standard X-RateLimit-Limit / X-RateLimit-Remaining / Retry-After headers
- *   - Fails open if Redis is temporarily unreachable so core availability is preserved
+ * Route-Tiered Atomic Redis Lua ZSET Sliding-Window Rate Limiter:
+ *   - `auth` tier (`/api/auth/login`, `/api/auth/register`): IP-scoped brute-force & spam guard (default 10/min)
+ *   - `eval` tier (`/api/eval/datasets/{id}/run`): user-scoped Embedding/Rerank billing-burst guard (default 6/min)
+ *   - `chat` tier (`/api/chat/**`): user/IP-scoped streaming chat guard (default 30/min)
+ *
+ * Eliminates fixed-window boundary burst & INCR/EXPIRE crash race via a single atomic Lua RTT,
+ * emits standard `X-RateLimit-*` / `Retry-After` headers, and fails open if Redis is temporarily unreachable.
  */
 @Slf4j
 @Component
@@ -70,6 +73,12 @@ public class RateLimitFilter extends OncePerRequestFilter {
     @Value("${app.security.rate-limit-chat-per-minute:30}")
     private int chatLimitPerMinute = 30;
 
+    @Value("${app.security.rate-limit-auth-per-minute:10}")
+    private int authLimitPerMinute = 10;
+
+    @Value("${app.security.rate-limit-eval-per-minute:6}")
+    private int evalLimitPerMinute = 6;
+
     public RateLimitFilter(StringRedisTemplate redisTemplate, ObjectMapper objectMapper) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
@@ -77,16 +86,20 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        return uri == null || !uri.startsWith("/api/chat/");
+        return resolveRule(request) == null;
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        String subject = resolveSubject(request);
-        String key = "agent:rl:chat:sw:" + subject;
+        RateRule rule = resolveRule(request);
+        if (rule == null) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+        String subject = rule.ipOnly ? resolveClientIp(request) : resolveSubject(request);
+        String key = "agent:rl:" + rule.tier + ":sw:" + subject;
         long nowMs = System.currentTimeMillis();
         String member = nowMs + "-" + UUID.randomUUID().toString().substring(0, 8);
 
@@ -96,10 +109,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
                     Collections.singletonList(key),
                     String.valueOf(nowMs),
                     String.valueOf(WINDOW_MS),
-                    String.valueOf(chatLimitPerMinute),
+                    String.valueOf(rule.limitPerMinute),
                     member
             );
-            response.setHeader("X-RateLimit-Limit", String.valueOf(chatLimitPerMinute));
+            response.setHeader("X-RateLimit-Policy", rule.tier + ";" + rule.limitPerMinute + ";w=60");
+            response.setHeader("X-RateLimit-Limit", String.valueOf(rule.limitPerMinute));
             if (remaining != null && remaining < 0) {
                 response.setHeader("X-RateLimit-Remaining", "0");
                 response.setHeader("Retry-After", "60");
@@ -108,16 +122,33 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 response.setCharacterEncoding("UTF-8");
                 response.getWriter().write(objectMapper.writeValueAsString(
                         Result.fail(ErrorCode.TOO_MANY_REQUESTS,
-                                "对话请求过于频繁（滑动窗口限制 " + chatLimitPerMinute + " 次/分钟），请稍后再试")));
+                                rule.label + "请求过于频繁（滑动窗口限制 " + rule.limitPerMinute + " 次/分钟），请稍后再试")));
                 return;
             }
             if (remaining != null) {
                 response.setHeader("X-RateLimit-Remaining", String.valueOf(remaining));
             }
         } catch (Exception e) {
-            log.warn("Redis sliding-window rate limit skipped (fail-open): {}", e.getMessage());
+            log.warn("Redis sliding-window rate limit skipped [tier={}] (fail-open): {}", rule.tier, e.getMessage());
         }
         filterChain.doFilter(request, response);
+    }
+
+    private RateRule resolveRule(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        if (uri == null) return null;
+        if (uri.startsWith("/api/chat/")) {
+            return new RateRule("chat", "对话", chatLimitPerMinute, false);
+        }
+        if ("POST".equalsIgnoreCase(request.getMethod())
+                && ("/api/auth/login".equals(uri) || "/api/auth/register".equals(uri))) {
+            return new RateRule("auth", "认证", authLimitPerMinute, true);
+        }
+        if ("POST".equalsIgnoreCase(request.getMethod())
+                && uri.startsWith("/api/eval/datasets/") && uri.endsWith("/run")) {
+            return new RateRule("eval", "评测任务", evalLimitPerMinute, false);
+        }
+        return null;
     }
 
     private String resolveSubject(HttpServletRequest request) {
@@ -125,10 +156,17 @@ public class RateLimitFilter extends OncePerRequestFilter {
         if (auth != null && auth.getPrincipal() instanceof AuthUser u) {
             return "u" + u.getUserId();
         }
+        return resolveClientIp(request);
+    }
+
+    private String resolveClientIp(HttpServletRequest request) {
         String ip = request.getHeader("X-Forwarded-For");
         if (ip != null && !ip.isBlank()) {
             return ip.split(",")[0].trim();
         }
         return request.getRemoteAddr();
+    }
+
+    private record RateRule(String tier, String label, int limitPerMinute, boolean ipOnly) {
     }
 }

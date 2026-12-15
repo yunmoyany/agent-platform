@@ -3,6 +3,7 @@ package com.agent.platform.controller;
 import com.agent.platform.common.Result;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.AgentService;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -23,13 +24,13 @@ public class AgentController {
     }
 
     @PostMapping
-    public Result<AgentService.AgentVO> create(@RequestBody AgentService.SaveAgentReq req) {
+    public Result<AgentService.AgentVO> create(@Valid @RequestBody AgentService.SaveAgentReq req) {
         return Result.ok(agentService.create(SecurityUtils.currentUserId(), req));
     }
 
     @PutMapping("/{id}")
     public Result<AgentService.AgentVO> update(@PathVariable Long id,
-                                               @RequestBody AgentService.SaveAgentReq req) {
+                                               @Valid @RequestBody AgentService.SaveAgentReq req) {
         return Result.ok(agentService.update(SecurityUtils.currentUserId(), id, req));
     }
 

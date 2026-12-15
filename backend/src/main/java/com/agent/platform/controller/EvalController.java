@@ -6,6 +6,7 @@ import com.agent.platform.entity.AiEvalDataset;
 import com.agent.platform.entity.AiEvalRun;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.RagEvalService;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -26,7 +27,7 @@ public class EvalController {
     }
 
     @PostMapping("/datasets")
-    public Result<AiEvalDataset> createDataset(@RequestBody RagEvalService.CreateDatasetReq req) {
+    public Result<AiEvalDataset> createDataset(@Valid @RequestBody RagEvalService.CreateDatasetReq req) {
         return Result.ok(evalService.createDataset(SecurityUtils.currentUserId(), req));
     }
 
@@ -47,7 +48,7 @@ public class EvalController {
     }
 
     @PostMapping("/datasets/{id}/cases")
-    public Result<AiEvalCase> addCase(@PathVariable Long id, @RequestBody RagEvalService.AddCaseReq req) {
+    public Result<AiEvalCase> addCase(@PathVariable Long id, @Valid @RequestBody RagEvalService.AddCaseReq req) {
         return Result.ok(evalService.addCase(SecurityUtils.currentUserId(), id, req));
     }
 

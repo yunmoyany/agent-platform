@@ -9,6 +9,8 @@ import com.agent.platform.mapper.ChunkMapper;
 import com.agent.platform.mapper.DocumentMapper;
 import com.agent.platform.mapper.KnowledgeBaseMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -463,7 +465,10 @@ public class KnowledgeBaseService {
 
     @Data
     public static class SaveKbReq {
+        @NotBlank(message = "知识库名称不能为空")
+        @Size(max = 100, message = "知识库名称最长 100 字符")
         private String name;
+        @Size(max = 300, message = "描述最长 300 字符")
         private String description;
         private Integer chunkSize;
         private Integer chunkOverlap;

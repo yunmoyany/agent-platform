@@ -3,6 +3,7 @@ package com.agent.platform.controller;
 import com.agent.platform.common.Result;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.McpClientService;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -23,13 +24,13 @@ public class McpServerController {
     }
 
     @PostMapping
-    public Result<McpClientService.McpServerVO> create(@RequestBody McpClientService.SaveMcpReq req) {
+    public Result<McpClientService.McpServerVO> create(@Valid @RequestBody McpClientService.SaveMcpReq req) {
         return Result.ok(mcpClientService.create(SecurityUtils.currentUserId(), req));
     }
 
     @PutMapping("/{id}")
     public Result<McpClientService.McpServerVO> update(@PathVariable Long id,
-                                                       @RequestBody McpClientService.SaveMcpReq req) {
+                                                       @Valid @RequestBody McpClientService.SaveMcpReq req) {
         return Result.ok(mcpClientService.update(SecurityUtils.currentUserId(), id, req));
     }
 

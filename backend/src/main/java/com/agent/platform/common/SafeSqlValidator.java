@@ -264,19 +264,18 @@ public final class SafeSqlValidator {
         if (limit.getOffset() instanceof LongValue ov && ov.getValue() > MAX_OFFSET) {
             throw new IllegalArgumentException("分页偏移量 OFFSET 不允许超过 " + MAX_OFFSET);
         }
-        if (limit.isLimitAll() || limit.isLimitNull()) {
-            limit.setLimitAll(false);
-            limit.setLimitNull(false);
-            limit.setRowCount(new LongValue(MAX_ROWS));
-            return;
-        }
         Expression rowCount = limit.getRowCount();
         if (rowCount instanceof LongValue lv) {
             if (lv.getValue() <= 0 || lv.getValue() > MAX_ROWS) {
                 limit.setRowCount(new LongValue(MAX_ROWS));
             }
         } else {
-            limit.setRowCount(new LongValue(MAX_ROWS));
+            // Normalizes LIMIT ALL / LIMIT NULL / expression row counts to a fresh safe LIMIT 50
+            Limit safeLimit = new Limit().withRowCount(new LongValue(MAX_ROWS));
+            if (limit.getOffset() instanceof LongValue ov && ov.getValue() >= 0) {
+                safeLimit.setOffset(ov);
+            }
+            select.setLimit(safeLimit);
         }
     }
 

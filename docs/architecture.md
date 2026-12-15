@@ -125,7 +125,7 @@ flowchart LR
 | **AST 级 Text-to-SQL + 行级重写** | `SafeSqlValidator`、`ToolContextHolder`、`AgentTools` | JSqlParser 5.2 深度遍历整棵 AST（含子查询/`UNION`/`WITH` CTE）：阻断非 `SELECT`、加锁读、跨库 Schema、高危函数与 `OFFSET > 1000`；对 7 张多租户分析表自动注入括号包裹的 `(orig_where) AND <alias>.user_id = ?` 防 `OR 1=1` 逃逸；在 `readOnly=true, timeout=5s` 事务中执行 |
 | **防 SpEL 表达式 RCE** | `SafeMathEvaluator` | 手写递归下降算术解析器替代 `SpelExpressionParser`，限制字符白名单、最大长度 256 与递归深度 32，彻底消除 Prompt Injection 导致的 RCE |
 | **SSRF 防护与回环锁死** | `SafeUrlValidator`、`BuiltinMcpController` | 对自定义模型 URL 与外部 MCP 端点强校验 `http/https`，解析 DNS 阻断云元数据（`169.254.169.254` / `100.100.100.200`）、Docker 内网服务（`mysql`/`redis`/`qdrant`）与私网 IP；内置 MCP 端点仅放行本机回环调用 |
-| **Redis Lua 原子滑动窗口限流** | `RateLimitFilter` | 单次 RTT 执行 ZSET 滑动窗口 Lua 脚本（`ZREMRANGEBYSCORE + ZCARD + ZADD + PEXPIRE`），消除 `INCR/EXPIRE` 竞态与临界突发，返回 `X-RateLimit-*` / `Retry-After`，Redis 异常时 Fail-Open |
+| **路由分级 Redis Lua 滑动窗口限流** | `RateLimitFilter` | 单次 RTT 执行 ZSET 滑动窗口 Lua 脚本（`ZREMRANGEBYSCORE + ZCARD + ZADD + PEXPIRE`），按 `auth`（IP 级 10/min 防爆破）、`eval`（6/min 防刷费）、`chat`（30/min）分级隔离限流，返回 `X-RateLimit-Policy / Limit / Remaining / Retry-After`，Redis 异常时 Fail-Open |
 | **身份认证、加密与缓存治理** | `JwtAuthFilter`、`CryptoUtil`、`HistoryService` | 无状态 HS256 JWT + Redis `jti` 登出黑名单；模型 API Key 使用 **AES-256-GCM**（12B 随机 IV + 128-bit Tag）加密落库；热会话上下文使用 Redis Hash `O(1)` 精确 `DEL` 淘汰（严禁 `KEYS *`）；`GlobalExceptionHandler` 对 500 异常脱敏仅返 `TraceId` |
 
 ---

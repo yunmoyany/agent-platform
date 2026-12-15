@@ -5,6 +5,9 @@ import com.agent.platform.entity.AiMessage;
 import com.agent.platform.entity.AiSession;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.HistoryService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 import org.springframework.web.bind.annotation.*;
 
@@ -33,7 +36,7 @@ public class SessionController {
     }
 
     @PutMapping("/{id}/title")
-    public Result<AiSession> rename(@PathVariable Long id, @RequestBody RenameReq req) {
+    public Result<AiSession> rename(@PathVariable Long id, @Valid @RequestBody RenameReq req) {
         return Result.ok(historyService.renameSession(SecurityUtils.currentUserId(), id, req.getTitle()));
     }
 
@@ -56,6 +59,8 @@ public class SessionController {
 
     @Data
     public static class RenameReq {
+        @NotBlank(message = "会话标题不能为空")
+        @Size(max = 100, message = "会话标题最长 100 字符")
         private String title;
     }
 }

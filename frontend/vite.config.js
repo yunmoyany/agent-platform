@@ -24,7 +24,8 @@ export default defineConfig({
       output: {
         // 生产构建手动分包:UI 库与 Vue 生态各自一个 chunk,减小主包体积、提升缓存命中
         manualChunks: {
-          'element-plus': ['element-plus', '@element-plus/icons-vue'],
+          'element-plus': ['element-plus'],
+          'element-icons': ['@element-plus/icons-vue'],
           vue: ['vue', 'vue-router', 'pinia'],
         },
       },
