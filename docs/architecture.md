@@ -73,7 +73,7 @@ sequenceDiagram
     autonumber
     actor User as 用户 / Vue 前端
     participant NodeA as Backend Node A (SSE + ReAct)
-    participant NodeB as Backend Node B (/decide)
+    participant NodeB as Backend Node B (/decision)
     participant Redis as Redis Pub/Sub (agent:hitl:resolved)
     participant DB as MySQL (ai_approval_request)
 
@@ -84,7 +84,7 @@ sequenceDiagram
     NodeA-->>User: SSE event: approval_required (approvalId, params)
     Note over NodeA: 工具线程调用 future.get(120s) 挂起
 
-    User->>NodeB: POST /api/approvals/{id}/decide (负载均衡命中任意节点)
+    User->>NodeB: POST /api/approvals/{id}/decision (负载均衡命中任意节点)
     NodeB->>DB: UPDATE ... WHERE id=? AND user_id=? AND status='PENDING' (CAS)
     DB-->>NodeB: affectedRows = 1（若为 0 则抛出 409 CONFLICT）
     NodeB->>Redis: PUBLISH agent:hitl:resolved {approvalId, approved, status, note}

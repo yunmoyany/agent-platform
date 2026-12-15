@@ -4,6 +4,9 @@ import com.agent.platform.common.Result;
 import com.agent.platform.entity.AiApprovalRequest;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.HitlApprovalService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import lombok.Data;
 import org.springframework.web.bind.annotation.*;
 
@@ -25,14 +28,16 @@ public class ApprovalController {
     }
 
     @PostMapping("/{id}/decision")
-    public Result<AiApprovalRequest> decide(@PathVariable String id, @RequestBody DecisionReq req) {
+    public Result<AiApprovalRequest> decide(@PathVariable String id, @Valid @RequestBody DecisionReq req) {
         return Result.ok(approvalService.decide(
                 SecurityUtils.currentUserId(), id, Boolean.TRUE.equals(req.getApproved()), req.getNote()));
     }
 
     @Data
     public static class DecisionReq {
+        @NotNull(message = "请明确指定审批结论 approved (true/false)")
         private Boolean approved;
+        @Size(max = 300, message = "审批备注最长 300 字符")
         private String note;
     }
 }
