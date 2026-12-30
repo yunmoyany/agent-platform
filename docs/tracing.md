@@ -21,7 +21,7 @@ flowchart LR
 
 - **入口观测**：Spring Boot 自动装配的 `ServerHttpObservationFilter` 为每个 HTTP 请求建立服务端 Span，默认使用 **W3C Trace Context** 传播（解析 `traceparent` / `tracestate` 请求头）。
 - **业务埋点**：独立切面 `AgentTracingAspect` 围绕 RAG / 向量 / 精排 / 对话等方法创建分层 `Observation`，由 OTel 桥接翻译成 Span。
-- **异步传播**：RAG 入库 / 召回线程池通过 `TaskDecorator` 把调用线程的 MDC 与父 `Observation` 快照传到池线程，任务结束后还原 MDC，避免 traceId 串号。
+- **异步传播**：RAG 入库 / 召回线程池通过 `TaskDecorator` 把调用线程的 MDC、父 `Observation` 与当前 OpenTelemetry `Context` 快照传到池线程；任务结束后清理观测持有者、关闭 OTel `Scope`、还原 MDC，避免 traceId 串号与父子 Span 断链。
 - **导出**：Span 经 OTLP 协议发往 Collector，再转发 Jaeger；本地无 Collector 时导出器默认关闭，不会发起连接、不刷报错日志。
 
 ---
@@ -83,9 +83,10 @@ backend --OTLP HTTP--> otel-collector --OTLP HTTP--> jaeger
 ### 异步链路
 
 - `ragIngestionExecutor`（文档入库）、`ragRetrievalExecutor`（召回）两个线程池由 `TracingContextConfig` 的 `BeanPostProcessor` 注入追踪装饰器：
-  - 提交时快照 MDC 与当前父 `Observation`；
-  - 池线程执行前还原 MDC、绑定父 Span；
-  - 任务结束后还原池线程原有 MDC，防止不同请求的 traceId 互相残留。
+  - 提交时快照 MDC map、当前父 `Observation` 与 `io.opentelemetry.context.Context`；
+  - 池线程执行前还原 MDC、把快照的 OTel `Context` `makeCurrent()` 为当前上下文（打开 `Scope`），使池线程内新建的子 Span 继承相同 traceId 与父 spanId；
+  - 任务结束后在 `finally` 中先清空观测持有者、再 `scope.close()`、最后还原池线程原有 MDC，防止不同请求的 MDC / 父 Span 在池化线程上残留。
+- **Reactor 调度切换**：模型流经 `subscribeOn(boundedElastic())` 切换线程。`application.yml` 设置 `spring.reactor.context-propagation: auto`，启用 Reactor 自动上下文传播 Hook（`Hooks.enableAutomaticContextPropagation()`），使 OTel / MDC ThreadLocal 跨调度器传播；该开关独立于 OTLP 导出是否开启，导出关闭时 traceId 关联传播仍生效。
 
 ---
 
@@ -118,6 +119,8 @@ backend --OTLP HTTP--> otel-collector --OTLP HTTP--> jaeger
 | `TracingContextPropagationTest` | 线程池 MDC 快照传播、执行后 MDC 清理、装饰器仅作用于命名 RAG 线程池 |
 | `AgentTracingAspectTest` | 切面拦截 `rag.search` / `llm.embedding` / `rag.rerank` / `llm.client.build` / `agent.chat.turn`；标签正确；异常记录 error 并重新抛出；`Flux` 契约与取消传播保持；AspectJ 代理真实 `KnowledgeBaseService` 生效 |
 | `TracingW3cPropagationTest` | W3C `traceparent` 解析出匹配的 traceId/spanId；非法头得到无效上下文；过滤器 MDC 清理；默认配置 OTLP 导出关闭、采样默认值 |
+| `AsyncOtelSpanPropagationTest` | 20 个并发 `CompletableFuture` 子 Span 共享父 traceId、`parentSpanId` 指回父 Span；池化线程复用时上一轮的 MDC / 观测持有者 / 活跃 Span 不泄漏到下一轮 |
+| `ReactorContextPropagationTest` | yml 中 `spring.reactor.context-propagation=auto`；自动 Hook 开启后 MDC 跨 `subscribeOn(boundedElastic())` 传播 |
 
 运行：
 
