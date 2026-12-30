@@ -2,14 +2,20 @@ package com.agent.platform.tool;
 
 import com.agent.platform.common.SafeMathEvaluator;
 import com.agent.platform.common.SafeSqlValidator;
+import com.agent.platform.common.SqlResultMasker;
+import com.agent.platform.common.SqlToolTableGuard;
+import com.agent.platform.config.SqlToolProperties;
 import com.agent.platform.entity.City;
 import com.agent.platform.mapper.CityMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,6 +30,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -47,15 +54,33 @@ public class AgentTools {
     private final TransactionTemplate readOnlyTxTemplate;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final SqlToolProperties sqlToolProperties;
+    private final MeterRegistry meterRegistry;
 
+    /**
+     * Backward-compatible constructor used by existing unit tests; defaults to built-in
+     * read-only SQL settings and a no-op in-memory registry.
+     */
     public AgentTools(CityMapper cityMapper,
                       @Qualifier("sqlToolJdbcTemplate") JdbcTemplate sqlToolJdbcTemplate,
                       @Qualifier("sqlToolTxTemplate") TransactionTemplate readOnlyTxTemplate,
                       ObjectMapper objectMapper) {
+        this(cityMapper, sqlToolJdbcTemplate, readOnlyTxTemplate, objectMapper, null, null);
+    }
+
+    @Autowired
+    public AgentTools(CityMapper cityMapper,
+                      @Qualifier("sqlToolJdbcTemplate") JdbcTemplate sqlToolJdbcTemplate,
+                      @Qualifier("sqlToolTxTemplate") TransactionTemplate readOnlyTxTemplate,
+                      ObjectMapper objectMapper,
+                      SqlToolProperties sqlToolProperties,
+                      @Autowired(required = false) MeterRegistry meterRegistry) {
         this.cityMapper = cityMapper;
         this.sqlToolJdbcTemplate = sqlToolJdbcTemplate;
         this.readOnlyTxTemplate = readOnlyTxTemplate;
         this.objectMapper = objectMapper;
+        this.sqlToolProperties = sqlToolProperties != null ? sqlToolProperties : new SqlToolProperties();
+        this.meterRegistry = meterRegistry != null ? meterRegistry : new SimpleMeterRegistry();
         SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
         f.setConnectTimeout(5_000);
         f.setReadTimeout(12_000);
@@ -161,10 +186,18 @@ public class AgentTools {
 
     @Tool(description = "执行受控只读 SQL（仅允许白名单分析表的单条 SELECT 语句，自动注入当前租户隔离条件并限制最多返回 50 行）。执行前建议先调用 inspectAnalyticsTables 确认字段名。")
     public String executeReadOnlySql(@ToolParam(description = "标准 MySQL 只读 SELECT 查询语句，如 SELECT tool_name, COUNT(*) AS cnt FROM ai_tool_log GROUP BY tool_name") String sql) {
+        long startNanos = System.nanoTime();
+        String outcome = "success";
+        int sqlLength = sql == null ? 0 : sql.length();
         try {
             Long tenantUserId = ToolContextHolder.currentUserId();
             String safeSql = SafeSqlValidator.validateForTenant(sql, tenantUserId);
+            // Second-layer guard: configurable dynamic allowlist + hard-deny sensitive tables,
+            // enforced after the validator passes and before any JDBC execution.
+            SqlToolTableGuard.checkAllowed(safeSql, sqlToolProperties.normalizedAllowedTables());
             List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> sqlToolJdbcTemplate.queryForList(safeSql));
+            // Mask sensitive columns by name before rows are rendered back to the LLM.
+            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns());
             if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }
@@ -182,7 +215,26 @@ public class AgentTools {
             }
             return sb.toString();
         } catch (Exception e) {
+            outcome = "error";
             return "SQL 安全校验或执行失败: " + e.getMessage();
+        } finally {
+            recordSqlToolMetrics(startNanos, outcome, sqlLength);
+        }
+    }
+
+    /**
+     * Records the query timer and slow-query counter. The WARN log for slow queries carries only
+     * elapsed time and SQL length — never the SQL text, bound parameters or result contents.
+     */
+    private void recordSqlToolMetrics(long startNanos, String outcome, int sqlLength) {
+        long elapsedNanos = System.nanoTime() - startNanos;
+        meterRegistry.timer("sql.tool.query", "outcome", outcome)
+                .record(elapsedNanos, TimeUnit.NANOSECONDS);
+        long slowThresholdNanos = TimeUnit.MILLISECONDS.toNanos(sqlToolProperties.getSlowQueryMs());
+        if (elapsedNanos >= slowThresholdNanos) {
+            meterRegistry.counter("sql.tool.slow").increment();
+            log.warn("SQL tool slow query: elapsedMs={}, sqlLength={}",
+                    elapsedNanos / 1_000_000, sqlLength);
         }
     }
 

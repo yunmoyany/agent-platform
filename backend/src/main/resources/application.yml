@@ -109,6 +109,12 @@ app:
     # Text-to-SQL 专属只读数据源；专用账号未显式配置时自动安全回退主数据源只读模式
     enabled: ${SQL_TOOL_ENABLED:true}
     query-timeout-seconds: ${SQL_TOOL_QUERY_TIMEOUT_SECONDS:5}
+    # 动态表白名单（逗号分隔）；sys_user / ai_model_provider 为硬禁表，误配也会被拒绝
+    allowed-tables: ${SQL_TOOL_ALLOWED_TABLES:ai_session,ai_message,ai_knowledge_base,ai_document,ai_tool_log,ai_agent,ai_eval_run,demo_city}
+    # 结果自动脱敏列（逗号分隔，按列名归一化匹配，命中列值替换为 ***MASKED***）
+    masked-columns: ${SQL_TOOL_MASKED_COLUMNS:password,api_key,apikey,secret,token,access_key,phone,email}
+    # 慢查询阈值（毫秒），超过则计数 sql.tool.slow 并打 WARN 摘要日志（不含 SQL 明文）
+    slow-query-ms: ${SQL_TOOL_SLOW_QUERY_MS:2000}
     datasource:
       url: ${DB_URL:jdbc:mysql://localhost:3306/agent_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}
       username: ${SQL_READONLY_DB_USERNAME:}

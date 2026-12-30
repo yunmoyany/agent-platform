@@ -62,7 +62,10 @@
 | 配置键 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `app.sql-tool.enabled` | `SQL_TOOL_ENABLED` | `true` | 是否启用专用只读连接池 |
-| `app.sql-tool.query-timeout-seconds` | `SQL_TOOL_QUERY_TIMEOUT_SECONDS` | `5` | 语句查询超时（秒），同时作用于 JDBC 模板与事务超时 |
+| `app.sql-tool.query-timeout-seconds` | `SQL_TOOL_QUERY_TIMEOUT_SECONDS` | `5` | 语句查询超时（秒），同时作用于 JDBC 模板与事务超时；`0`/负数回退默认 `5`，超过 `30` 秒封顶 |
+| `app.sql-tool.allowed-tables` | `SQL_TOOL_ALLOWED_TABLES` | 上述 8 张分析表 | 动态表白名单（逗号分隔），第二道 AST 护栏校验；`sys_user` / `ai_model_provider` 为硬禁表，误配也会被拒绝 |
+| `app.sql-tool.masked-columns` | `SQL_TOOL_MASKED_COLUMNS` | `password,api_key,apikey,secret,token,access_key,phone,email` | 结果自动脱敏列（逗号分隔），按列名归一化匹配，命中列值替换为 `***MASKED***` |
+| `app.sql-tool.slow-query-ms` | `SQL_TOOL_SLOW_QUERY_MS` | `2000` | 慢查询阈值（毫秒），超过则计数 `sql.tool.slow` 并打 WARN 摘要日志（不含 SQL 明文/参数/结果） |
 | `app.sql-tool.datasource.url` | `DB_URL` | 主库 URL | 专用池 JDBC URL |
 | `app.sql-tool.datasource.username` | `SQL_READONLY_DB_USERNAME` | 空 | 专用只读账号；**留空即回退主数据源** |
 | `app.sql-tool.datasource.password` | `SQL_READONLY_DB_PASSWORD` | 空 | 专用只读账号密码 |
@@ -129,3 +132,41 @@ SHOW GRANTS FOR 'agent_readonly'@'%';
 - **工具报“SQL 安全校验或执行失败”且账号为 `agent_readonly`**：先确认授权脚本已执行、`SHOW GRANTS` 只含 8 张白名单表；再检查专用池环境变量是否与库内账号一致。
 - **启动后其它业务注入 `JdbcTemplate` 报候选歧义/缺失**：确认主 `JdbcTemplate` Bean 保持 `@Primary`（`SqlToolDataSourceConfig` 内已声明），且未额外注册 `PlatformTransactionManager` Bean。
 - **无 MySQL 的本地单测环境**：专用池懒建连，不会在启动期连库；回退主数据源模式下也只在真正执行查询时获取连接。
+
+## 7. 生产加固：动态白名单、敏感列脱敏与慢查询指标
+
+在第一道 `SafeSqlValidator` AST 校验之后、JDBC 执行之前，叠加以下应用层加固（`SafeSqlValidator` 本身保持不变）：
+
+### 7.1 动态表白名单 + 硬禁敏感表兜底
+
+- 第二道护栏 `SqlToolTableGuard` 复用 JSqlParser 重新遍历完整 AST（JOIN、派生表、IN/EXISTS 子查询、WITH CTE），要求每张物理表都落在 `app.sql-tool.allowed-tables` 动态白名单内。
+- 硬禁集合 `HARD_DENIED_TABLES = {sys_user, ai_model_provider}` **不可通过配置放开**：即使管理员误把它们写进白名单，或使用 schema 前缀（`agent_platform.sys_user`）、反引号包裹、大小写/下划线/连字符变体，也会被拒绝，避免密码哈希、供应商加密密钥泄露。
+- 表名匹配归一化：去 schema 前缀、去反引号/引号、忽略大小写、忽略下划线/连字符/空格。
+
+### 7.2 敏感列结果脱敏
+
+- `SqlResultMasker` 在结果行返回 LLM 之前按**列名**脱敏：命中 `masked-columns` 的列值统一替换为 `***MASKED***`，非敏感列及其原值不动；敏感列的 `NULL` 同样掩码，避免推断密钥是否存在。
+- 按列名匹配，因此 `SELECT *` 同样生效（结果集携带具体列名即可命中）。列名匹配同样做大小写/下划线/连字符归一化（`api_key`、`APIKEY`、`Api-Key` 视为同一列）。
+
+### 7.3 查询超时、行数上限与慢查询指标
+
+- 语句超时取 `query-timeout-seconds` 并做安全钳制：`0`/负数回退默认 `5` 秒，超过 `30` 秒封顶；同时作用于 JDBC 模板 `Statement.setQueryTimeout` 与只读事务超时。
+- JDBC 模板设置行数上限 `setMaxRows(50)`，与 AST `LIMIT ≤ 50` 互为兜底；连接与事务均标记只读（`Connection.setReadOnly(true)` + 只读 `REQUIRES_NEW` 事务）。
+- 可选注入 `MeterRegistry`（为空时回退内存空实现，不影响启动与执行）：
+
+| 指标名 | 类型 | 标签 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `sql.tool.query` | Timer | `outcome=success\|error` | 单次只读 SQL 执行耗时 |
+| `sql.tool.slow` | Counter | — | 达到 `slow-query-ms` 阈值的慢查询计数 |
+
+- 慢查询仅打 WARN 摘要日志：耗时（ms）与 SQL 长度，**不打印 SQL 明文、绑定参数或敏感结果**。
+
+### 7.4 相关测试
+
+| 测试类 | 覆盖点 |
+| :--- | :--- |
+| `common/SqlToolTableGuardTest.java` | 动态白名单放行/拒绝、硬禁表 schema/反引号/大小写绕过、CTE 与子查询、非 SELECT 与语法失败 fail-closed |
+| `common/SqlResultMaskerTest.java` | 敏感列掩码、列名归一化变体、`NULL` 处理、多行结果、`SELECT *` 按列名命中 |
+| `config/SqlToolPropertiesTest.java` | 默认白名单/脱敏列集合、超时钳制边界、归一化匹配 |
+| `config/SqlToolDataSourceHardeningTest.java` | JDBC 行数上限、超时钳制（0/负数/超 30s）、只读事务标记 |
+| `tool/AgentToolsSqlHardeningTest.java` | 成功/失败计时器标签、失败零 DB 交互、窄白名单拒绝、慢查询计数、旧构造器空依赖兼容 |

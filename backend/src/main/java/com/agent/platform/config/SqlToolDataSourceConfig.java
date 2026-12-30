@@ -1,5 +1,6 @@
 package com.agent.platform.config;
 
+import com.agent.platform.common.SafeSqlValidator;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import lombok.extern.slf4j.Slf4j;
@@ -85,18 +86,22 @@ public class SqlToolDataSourceConfig {
         return new HikariDataSource(pool);
     }
 
-    /** Read-only JdbcTemplate for the SQL tool, with the configured query timeout enforced per statement. */
+    /**
+     * Read-only JdbcTemplate for the SQL tool, with a clamped per-statement query timeout and a
+     * hard row-count backstop (mirroring the AST {@code LIMIT} cap).
+     */
     @Bean(name = "sqlToolJdbcTemplate")
     public JdbcTemplate sqlToolJdbcTemplate(@Qualifier("sqlToolDataSource") DataSource dataSource,
                                            SqlToolProperties properties) {
         JdbcTemplate template = new JdbcTemplate(dataSource);
-        template.setQueryTimeout(properties.getQueryTimeoutSeconds());
+        template.setQueryTimeout(properties.safeQueryTimeoutSeconds());
+        template.setMaxRows(SafeSqlValidator.MAX_ROWS);
         return template;
     }
 
     /**
      * Read-only transaction template used only by the SQL tool: {@code PROPAGATION_REQUIRES_NEW},
-     * read-only, bounded by the configured query timeout. The local transaction manager is never
+     * read-only, bounded by the clamped query timeout. The local transaction manager is never
      * registered as a top-level {@code PlatformTransactionManager} bean.
      */
     @Bean(name = "sqlToolTxTemplate")
@@ -105,7 +110,7 @@ public class SqlToolDataSourceConfig {
         DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         template.setReadOnly(true);
-        template.setTimeout(properties.getQueryTimeoutSeconds());
+        template.setTimeout(properties.safeQueryTimeoutSeconds());
         template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         return template;
     }
