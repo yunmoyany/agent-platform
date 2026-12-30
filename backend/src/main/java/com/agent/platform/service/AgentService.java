@@ -3,10 +3,9 @@ package com.agent.platform.service;
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
 import com.agent.platform.entity.AiAgent;
-import com.agent.platform.entity.AiKnowledgeBase;
-import com.agent.platform.entity.AiModelProvider;
 import com.agent.platform.mapper.AgentMapper;
 import com.agent.platform.mapper.KnowledgeBaseMapper;
+import com.agent.platform.mapper.McpServerMapper;
 import com.agent.platform.mapper.ModelProviderMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -15,6 +14,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -27,6 +27,8 @@ public class AgentService {
     private final KnowledgeBaseMapper knowledgeBaseMapper;
     private final ModelProviderMapper modelProviderMapper;
     private final ObjectMapper objectMapper;
+    /** Optional, setter-injected to keep the existing 4-arg constructor and callers compatible. */
+    private McpServerMapper mcpServerMapper;
 
     public AgentService(AgentMapper agentMapper,
                         KnowledgeBaseMapper knowledgeBaseMapper,
@@ -36,6 +38,11 @@ public class AgentService {
         this.knowledgeBaseMapper = knowledgeBaseMapper;
         this.modelProviderMapper = modelProviderMapper;
         this.objectMapper = objectMapper;
+    }
+
+    @Autowired(required = false)
+    public void setMcpServerMapper(McpServerMapper mcpServerMapper) {
+        this.mcpServerMapper = mcpServerMapper;
     }
 
     public List<AgentVO> listForUser(Long userId) {
@@ -130,6 +137,7 @@ public class AgentService {
     private void applyFields(Long userId, AiAgent a, SaveAgentReq req) {
         validateKbOwnership(userId, req.getKbIds());
         validateProviderOwnership(userId, req.getProviderId());
+        validateMcpOwnership(userId, req.getMcpServerIds());
         a.setName(req.getName().trim());
         a.setAvatar((req.getAvatar() == null || req.getAvatar().isBlank()) ? "Bot" : req.getAvatar().trim());
         a.setDescription(req.getDescription() == null ? "" : req.getDescription().trim());
@@ -152,20 +160,7 @@ public class AgentService {
      * a record not found in DB is left to runtime filtering (warn only) so we never block on a stale/unknown id.
      */
     private void validateKbOwnership(Long userId, List<Long> kbIds) {
-        if (kbIds == null || kbIds.isEmpty()) {
-            return;
-        }
-        for (Long kbId : kbIds) {
-            if (kbId == null) continue;
-            AiKnowledgeBase kb = knowledgeBaseMapper.selectById(kbId);
-            if (kb == null) {
-                log.warn("Agent bind kbId={} not found, skipped ownership check (userId={})", kbId, userId);
-                continue;
-            }
-            if (kb.getUserId() == null || !kb.getUserId().equals(userId)) {
-                throw new BusinessException(ErrorCode.FORBIDDEN, "无权绑定他人私有知识库（kbId=" + kbId + "）");
-            }
-        }
+        AgentResourceOwnershipGuard.checkKbOwnership(userId, kbIds, knowledgeBaseMapper);
     }
 
     /**
@@ -173,19 +168,16 @@ public class AgentService {
      * runtime resolution (which falls back to an owned or system provider).
      */
     private void validateProviderOwnership(Long userId, Long providerId) {
-        if (providerId == null) {
-            return;
-        }
-        AiModelProvider provider = modelProviderMapper.selectById(providerId);
-        if (provider == null) {
-            log.warn("Agent bind providerId={} not found, skipped ownership check (userId={})", providerId, userId);
-            return;
-        }
-        boolean system = Integer.valueOf(1).equals(provider.getIsSystem());
-        boolean owned = provider.getUserId() != null && provider.getUserId().equals(userId);
-        if (!system && !owned) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, "无权绑定他人私有模型供应商（providerId=" + providerId + "）");
-        }
+        AgentResourceOwnershipGuard.checkProviderOwnership(userId, providerId, modelProviderMapper);
+    }
+
+    /**
+     * Reject binding MCP servers that clearly belong to another user. MCP rows are private (no system
+     * flag); a record not found in DB is left to runtime filtering (warn only) so we never block on a
+     * stale/unknown id.
+     */
+    private void validateMcpOwnership(Long userId, List<Long> mcpServerIds) {
+        AgentResourceOwnershipGuard.checkMcpOwnership(userId, mcpServerIds, mcpServerMapper);
     }
 
     private String writeJson(Object list) {
