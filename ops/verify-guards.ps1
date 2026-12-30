@@ -8,7 +8,7 @@
 #   1. node scripts/check-contracts.mjs --strict
 #   2. node scripts/validate-env-compose.mjs --strict
 #   3. node ops/validate-ops.mjs
-#   4. docker compose config -q 静态校验：基础文件；+tracing；+mirrors（若存在）；+prebuilt（若存在）
+#   4. docker compose config -q 静态校验：基础文件；+tracing；+mirrors（若存在）；+sandbox（若存在）；+prebuilt（若存在）
 #
 # 任一环节非零退出码：立即打印失败项并以非零码退出；全部通过打印 ALL GUARDS PASSED 并 exit 0。
 # 纯只读检查：不启动容器、不执行测试构建、不读取/打印 .env 密钥内容。
@@ -67,6 +67,7 @@ if (-not $docker) {
         @{ Label = '基础 docker-compose.yml';              Files = @('docker-compose.yml') },
         @{ Label = 'docker-compose.yml + tracing 覆盖';     Files = @('docker-compose.yml', 'docker-compose.tracing.yml') },
         @{ Label = 'docker-compose.yml + mirrors 覆盖';    Files = @('docker-compose.yml', 'docker-compose.mirrors.yml') },
+        @{ Label = 'docker-compose.yml + sandbox 覆盖';    Files = @('docker-compose.yml', 'docker-compose.sandbox.yml') },
         @{ Label = 'docker-compose.yml + prebuilt 覆盖';   Files = @('docker-compose.yml', 'docker-compose.prebuilt.yml') }
     )
 
