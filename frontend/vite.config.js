@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { resolveManualChunk } from './src/utils/manualChunks.js'
 
 // AI 智能体平台前端:Vite + Vue3 + Element Plus
 // dev 端口 5175,代理 /api 到后端 8083
@@ -22,12 +23,10 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        // 生产构建手动分包:UI 库与 Vue 生态各自一个 chunk,减小主包体积、提升缓存命中
-        manualChunks: {
-          'element-plus': ['element-plus'],
-          'element-icons': ['@element-plus/icons-vue'],
-          vue: ['vue', 'vue-router', 'pinia'],
-        },
+        // 生产构建手动分包:Vue 生态 / Element Plus / 其叶子依赖 / Markdown 渲染链 / axios
+        // 各自独立成 chunk,便于长期缓存并减小单 chunk 体积;分组规则见
+        // src/utils/manualChunks.js(纯函数,带单测覆盖 Windows 反斜杠与 Unix 路径)
+        manualChunks: resolveManualChunk,
       },
     },
   },
