@@ -1,0 +1,46 @@
+# =====================================================================
+# Distributed tracing observability override (OTel Collector + Jaeger).
+#
+# Combined usage (always together with the base compose file):
+#   docker compose -f docker-compose.yml -f docker-compose.tracing.yml up -d --build
+#
+# Trace flow:
+#   backend --OTLP HTTP--> otel-collector --OTLP HTTP--> jaeger
+#
+# Jaeger UI: http://localhost:16686
+#
+# This file only adds collector/jaeger services and flips the backend's OTLP exporter on;
+# it does not modify docker-compose.yml.
+# =====================================================================
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.119.0
+    container_name: agent-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yml"]
+    volumes:
+      - ./ops/otel-collector-config.yml:/etc/otelcol-contrib/config.yml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      - jaeger
+    networks:
+      - agent-net
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: agent-jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"
+    networks:
+      - agent-net
+
+  backend:
+    environment:
+      # Enable the OTLP span exporter and point it at the collector (internal network DNS).
+      OTLP_TRACING_ENABLED: "true"
+      OTLP_TRACING_ENDPOINT: http://otel-collector:4318/v1/traces
