@@ -316,8 +316,15 @@ public class AgentCheckpointService {
                 Wrappers.<AiAgentCheckpoint>lambdaQuery()
                         .eq(AiAgentCheckpoint::getCheckpointKey, checkpointKey)
                         .eq(AiAgentCheckpoint::getUserId, userId));
-        if (row == null) {
+        // Defense-in-depth ownership re-check after fetch (the DB wrapper already filters by
+        // userId; do not trust the row alone).
+        if (row == null || !userId.equals(row.getUserId())) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "恢复任务不存在或无权访问");
+        }
+        // Pre-CAS whitelist gate: a non-resumable tool must never claim the RESUMING slot or
+        // bind the tenant context, even if a rogue row somehow reached an approved state.
+        if (!RESUMABLE_TOOLS.contains(row.getToolName())) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "不可恢复执行的工具: " + row.getToolName());
         }
         if (row.getExpireAt() != null && row.getExpireAt().isBefore(LocalDateTime.now())) {
             throw new BusinessException(ErrorCode.CONFLICT, "任务已过期，请重新发起");
@@ -397,7 +404,8 @@ public class AgentCheckpointService {
                 Wrappers.<AiAgentCheckpoint>lambdaQuery()
                         .eq(AiAgentCheckpoint::getCheckpointKey, checkpointKey)
                         .eq(AiAgentCheckpoint::getUserId, userId));
-        if (row == null) {
+        // Defense-in-depth ownership re-check after fetch (the DB wrapper already filters by userId).
+        if (row == null || !userId.equals(row.getUserId())) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "恢复任务不存在或无权访问");
         }
         return row;
