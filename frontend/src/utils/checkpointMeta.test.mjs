@@ -9,6 +9,8 @@ import {
   isActiveState,
   parseParamsPreview,
   formatParamsDetail,
+  formatCheckpointTime,
+  checkpointDateMs,
   STATE_FILTER_OPTIONS,
 } from './checkpointMeta.js'
 
@@ -45,6 +47,18 @@ test('isTerminalState 终态判断与 isActiveState 互斥', () => {
     assert.equal(isActiveState(s), true)
   }
   assert.equal(isTerminalState(undefined), false)
+})
+
+test('checkpoint 日期兼容 ISO 字符串与 Jackson 数组格式', () => {
+  assert.equal(formatCheckpointTime('2026-12-30T18:05:09'), '2026-12-30 18:05:09')
+  assert.equal(formatCheckpointTime([2026, 12, 30, 18, 5, 9]), '2026-12-30 18:05:09')
+  assert.equal(formatCheckpointTime([2026, 12, 30, 18, 5]), '2026-12-30 18:05:00')
+  assert.equal(formatCheckpointTime('2026-12-30 18:05:09'), '2026-12-30 18:05:09')
+  assert.equal(formatCheckpointTime(null), '—')
+  assert.equal(formatCheckpointTime([1, 2]), '—')
+  assert.ok(Number.isNaN(checkpointDateMs('not-a-date')))
+  assert.equal(checkpointDateMs([2026, 12, 30, 18, 5, 9]), new Date('2026-12-30T18:05:09').getTime())
+  assert.equal(checkpointDateMs('2026-12-30 18:05:09'), new Date('2026-12-30T18:05:09').getTime())
 })
 
 test('isResumable 仅认可 APPROVED_PENDING_RESUME 记录', () => {

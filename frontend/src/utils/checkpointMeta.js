@@ -101,3 +101,39 @@ export function formatParamsDetail(paramsJson) {
     return String(paramsJson)
   }
 }
+
+function pad2(n) {
+  return String(n).padStart(2, '0')
+}
+
+/** 兼容数组/ISO字符串/epoch时间戳转为毫秒；无法解析返回 NaN。 */
+export function checkpointDateMs(value) {
+  if (value == null || value === '') return NaN
+  if (Array.isArray(value)) {
+    if (value.length < 3 || value.some((n) => typeof n !== 'number')) return NaN
+    const [y, m, d, hh = 0, mm = 0, ss = 0] = value
+    return new Date(y, m - 1, d, hh, mm, ss).getTime()
+  }
+  if (typeof value === 'number') {
+    const ms = value < 1e11 ? value * 1000 : value
+    return new Date(ms).getTime()
+  }
+  const s = String(value).trim()
+  // 'yyyy-MM-dd HH:mm:ss' 转为 ISO T 分隔，避免部分浏览器解析歧义
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) ? s.replace(' ', 'T') : s
+  const ms = new Date(normalized).getTime()
+  return ms
+}
+
+/** 兼容字符串/数组/时间戳的时间显示，统一返回 `YYYY-MM-DD HH:mm:ss`，失败回退 '—'。 */
+export function formatCheckpointTime(value) {
+  if (value == null || value === '') return '—'
+  if (typeof value === 'string' && !/^\d+$/.test(value.trim())) {
+    const t = value.trim().replace('T', ' ')
+    return t.length > 19 && t[10] === ' ' ? t.slice(0, 19) : t
+  }
+  const ms = checkpointDateMs(value)
+  if (Number.isNaN(ms)) return '—'
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}

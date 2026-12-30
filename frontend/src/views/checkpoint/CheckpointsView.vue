@@ -127,6 +127,8 @@ import {
   isActiveState,
   parseParamsPreview,
   formatParamsDetail,
+  formatCheckpointTime,
+  checkpointDateMs,
 } from '../../utils/checkpointMeta'
 
 const POLL_INTERVAL = 5000
@@ -154,13 +156,12 @@ function paramsPreview(row) {
 }
 
 function formatTime(value) {
-  if (!value) return '—'
-  return String(value).replace('T', ' ')
+  return formatCheckpointTime(value)
 }
 
 function remainText(row) {
   if (!row.expireAt || isActiveState(row.state) === false) return ''
-  const remain = new Date(row.expireAt).getTime() - Date.now()
+  const remain = checkpointDateMs(row.expireAt) - Date.now()
   if (Number.isNaN(remain)) return ''
   if (remain <= 0) return '（已过期）'
   const min = Math.floor(remain / 60000)
