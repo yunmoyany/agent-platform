@@ -37,7 +37,7 @@ class ObservableToolCallbackFixTest {
 
     @BeforeAll
     static void init() {
-        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new Configuration(), ""), AiApprovalRequest.class);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), AiApprovalRequest.class);
     }
 
     private ToolExecutionContext newCtx() {
