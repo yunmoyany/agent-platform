@@ -1,7 +1,9 @@
 package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
+import com.agent.platform.common.CryptoUtil;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.McpHeaderGuard;
 import com.agent.platform.common.SafeUrlValidator;
 import com.agent.platform.entity.AiMcpServer;
 import com.agent.platform.mapper.McpServerMapper;
@@ -53,8 +55,20 @@ public class McpClientService {
 
     private static final Set<String> SUPPORTED_TRANSPORTS = Set.of("SSE", "STREAMABLE_HTTP");
 
+    /** Plaintext headers JSON ceiling before encryption; the TEXT column (65535 B) leaves headroom for Base64/IV growth. */
+    private static final int MAX_HEADERS_PLAINTEXT_BYTES = 32 * 1024;
+
+    /** Fallback crypto secret matching {@code CryptoUtil}'s {@code @Value} default; replaced by the Spring-injected bean when available. */
+    private static final String DEFAULT_CRYPTO_SECRET = "AgentPlatformAes256SecretKey2026";
+
     private final McpServerMapper mcpServerMapper;
     private final ObjectMapper objectMapper;
+
+    /**
+     * AES-256-GCM cipher for headers at rest. Field-level default keeps legacy {@code new McpClientService(...)}
+     * test construction working without a Spring context; the optional setter lets Spring inject the configured bean.
+     */
+    private CryptoUtil cryptoUtil = new CryptoUtil(DEFAULT_CRYPTO_SECRET);
 
     /** Max pooled SSE sessions (global bounded pool). Beyond this cap the LRU session is evicted. */
     private final int maxSessions;
@@ -88,6 +102,14 @@ public class McpClientService {
         this.idleTimeoutMs = Math.max(100L, idleTimeoutSeconds * 1_000L);
     }
 
+    /** Optional Spring override; legacy direct construction leaves the default-key cipher in place. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCryptoUtil(CryptoUtil cryptoUtil) {
+        if (cryptoUtil != null) {
+            this.cryptoUtil = cryptoUtil;
+        }
+    }
+
     public List<McpServerVO> listForUser(Long userId) {
         return mcpServerMapper.selectList(
                 Wrappers.<AiMcpServer>lambdaQuery()
@@ -100,6 +122,7 @@ public class McpClientService {
         AiMcpServer s = new AiMcpServer();
         s.setUserId(userId);
         applyFields(s, req);
+        s.setHeadersJson(encryptHeaderMap(req.getHeaders()));
         s.setLastSyncStatus("UNCHECKED");
         mcpServerMapper.insert(s);
         return toVO(s);
@@ -108,7 +131,12 @@ public class McpClientService {
     public McpServerVO update(Long userId, Long id, SaveMcpReq req) {
         AiMcpServer s = requireOwned(userId, id);
         invalidateSession(s);
+        // Decrypt the stored plaintext headers first, then run the mask/keep-original merge against the real secrets,
+        // and re-encrypt the merged result. A submitted mask (`******`) or absent header keeps the stored original.
+        Map<String, String> stored = decryptHeaderMap(s.getHeadersJson());
+        Map<String, String> merged = McpHeaderGuard.mergeForUpdate(req.getHeaders(), stored);
         applyFields(s, req);
+        s.setHeadersJson(encryptHeaderMap(merged));
         mcpServerMapper.updateById(s);
         return toVO(s);
     }
@@ -544,19 +572,53 @@ public class McpClientService {
         s.setTransportType(transport);
         s.setEndpointUrl(cleanUrl);
         s.setEnabled(req.getEnabled() == null ? 1 : (req.getEnabled() ? 1 : 0));
+    }
+
+    /**
+     * Decrypts the persisted headers envelope (legacy plaintext rows pass through transparently) and parses it
+     * into the runtime header map. Used both for controller-facing VOs and for real outbound MCP calls.
+     */
+    private Map<String, String> parseHeaders(String stored) {
+        String plain = decryptStoredHeaders(stored);
+        if (plain == null || plain.isBlank()) return Map.of();
         try {
-            s.setHeadersJson(objectMapper.writeValueAsString(req.getHeaders() == null ? Map.of() : req.getHeaders()));
+            return objectMapper.readValue(plain, new TypeReference<>() {});
         } catch (Exception e) {
-            s.setHeadersJson("{}");
+            return Map.of();
         }
     }
 
-    private Map<String, String> parseHeaders(String json) {
-        if (json == null || json.isBlank()) return Map.of();
+    /** Decrypts a persisted headers JSON envelope; plaintext rows are returned unchanged for backward compatibility. */
+    private String decryptStoredHeaders(String stored) {
+        if (stored == null || stored.isBlank()) return "";
         try {
-            return objectMapper.readValue(json, new TypeReference<>() {});
+            return cryptoUtil.decrypt(stored);
         } catch (Exception e) {
-            return Map.of();
+            // Corrupt/undecryptable envelope: do not fall back to a plaintext write path; surface a generic business error.
+            throw new BusinessException(ErrorCode.MCP_ERROR, "MCP 请求头存储数据损坏，请重新配置");
+        }
+    }
+
+    private Map<String, String> decryptHeaderMap(String stored) {
+        return McpHeaderGuard.parseHeaders(decryptStoredHeaders(stored), objectMapper);
+    }
+
+    /** Serializes and encrypts the merged header map for persistence. Never degrades to plaintext on encrypt failure. */
+    private String encryptHeaderMap(Map<String, String> headers) {
+        Map<String, String> safe = headers == null ? Map.of() : headers;
+        String json;
+        try {
+            json = objectMapper.writeValueAsString(safe);
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.MCP_ERROR, "MCP 请求头序列化失败");
+        }
+        if (json.getBytes(StandardCharsets.UTF_8).length > MAX_HEADERS_PLAINTEXT_BYTES) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "自定义请求头过大，请精简后再保存");
+        }
+        try {
+            return cryptoUtil.encrypt(json);
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.MCP_ERROR, "MCP 请求头加密失败");
         }
     }
 
