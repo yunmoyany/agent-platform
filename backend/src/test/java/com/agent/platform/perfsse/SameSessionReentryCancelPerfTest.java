@@ -103,7 +103,8 @@ class SameSessionReentryCancelPerfTest {
 
     @Test
     void cancelStormReleasesUpstreamAndLocksWithoutDeadlock() throws Exception {
-        PerfFixture fx = PerfFixture.create(1, 2_000);
+        // Generous hold duration so streams stay open until all 50 have subscribed, even under heavy CI load.
+        PerfFixture fx = PerfFixture.create(1, 15_000);
 
         int streams = 50;
         ExecutorService pool = Executors.newFixedThreadPool(streams);
@@ -118,10 +119,13 @@ class SameSessionReentryCancelPerfTest {
                 disposables.add(d);
             }
 
-            // Let every slow stream settle mid-flight before disconnecting the clients.
-            Thread.sleep(150);
+            // Deterministically wait until all 50 streams are subscribed mid-flight (bounded poll, no fixed sleep race).
+            long readyDeadline = System.currentTimeMillis() + 10_000;
+            while (fx.model.activeSubscriptions() < streams && System.currentTimeMillis() < readyDeadline) {
+                Thread.sleep(20);
+            }
             assertTrue(fx.model.activeSubscriptions() >= streams - 1,
-                    "most streams should be active before cancel");
+                    "most streams should be active before cancel, active=" + fx.model.activeSubscriptions());
 
             // Simulate 50 clients disconnecting mid-flight.
             disposables.forEach(Disposable::dispose);
