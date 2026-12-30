@@ -311,6 +311,7 @@ import {
   validateProviderForm,
   validateMcpForm,
 } from '../../utils/formRules'
+import { isMaskedSecret } from '../../utils/settingsGuard.mjs'
 
 const activeTab = ref('providers')
 const providers = ref([])
@@ -323,6 +324,8 @@ const savingProvider = ref(false)
 const savingMcp = ref(false)
 const newModelInput = ref('')
 let loadSeq = 0
+// 供应商配置表单会话序号：切换厂商/编辑目标时自增，用于丢弃在途的旧目标响应（防串表单）。
+let pFormSeq = 0
 
 const pDialog = ref(false)
 const modalStep = ref('pick')
@@ -440,6 +443,7 @@ async function loadAll() {
 }
 
 function openVendorPicker() {
+  pFormSeq += 1
   pEditId.value = null
   vendorQuery.value = ''
   activeCategory.value = 'ALL'
@@ -448,6 +452,7 @@ function openVendorPicker() {
 }
 
 function selectPresetAndConfigure(preset) {
+  pFormSeq += 1
   pEditId.value = null
   newModelInput.value = ''
   const models = Array.isArray(preset.models) ? [...preset.models] : preset.defaultModel ? [preset.defaultModel] : []
@@ -478,6 +483,7 @@ function startCustomVendor() {
 }
 
 function openEditProvider(row) {
+  pFormSeq += 1
   pEditId.value = row.id
   newModelInput.value = ''
   const models = Array.isArray(row.models) && row.models.length ? [...row.models] : row.defaultModel ? [row.defaultModel] : []
@@ -523,12 +529,16 @@ async function fetchRemoteModels() {
     ElMessage.warning('请先填写 API Base URL')
     return
   }
+  const session = pFormSeq
   fetchingModels.value = true
   try {
     const list = (await request.post('/providers/fetch-models', {
       baseUrl: pForm.baseUrl.trim(),
-      apiKey: pForm.apiKey.trim(),
+      // 掩码占位不是真实 Key：不随拉模型请求回传
+      apiKey: isMaskedSecret(pForm.apiKey) ? '' : pForm.apiKey.trim(),
     })) || []
+    // 等待期间已切换厂商/编辑目标：丢弃旧响应，避免把旧目标的模型合并进新表单
+    if (session !== pFormSeq) return
     if (!list.length) {
       ElMessage.warning('远端未返回可用模型，请手动输入模型 ID')
       return
@@ -552,6 +562,8 @@ async function saveProvider() {
   }
   // 编辑时空 API Key 会被剔除（保留原密钥），避免误清空；字段统一 trim / 去重
   const payload = sanitizeProviderPayload(pForm, { isEdit: !!pEditId.value })
+  // 后端回传的掩码占位（xxxx****xxxx / ****）视为未改动：从载荷剔除，绝不当新 Key 覆盖真 Key
+  if (isMaskedSecret(payload.apiKey)) delete payload.apiKey
   savingProvider.value = true
   try {
     if (pEditId.value) await request.put(`/providers/${pEditId.value}`, payload)
