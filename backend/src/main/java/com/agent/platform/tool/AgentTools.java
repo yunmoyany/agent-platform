@@ -192,12 +192,14 @@ public class AgentTools {
         try {
             Long tenantUserId = ToolContextHolder.currentUserId();
             String safeSql = SafeSqlValidator.validateForTenant(sql, tenantUserId);
-            // Second-layer guard: configurable dynamic allowlist + hard-deny sensitive tables,
-            // enforced after the validator passes and before any JDBC execution.
-            SqlToolTableGuard.checkAllowed(safeSql, sqlToolProperties.normalizedAllowedTables());
+            // Second-layer guard: configurable dynamic allowlist + hard-deny sensitive tables
+            // + anti-bypass check preventing sensitive columns from being returned under aliases.
+            SqlToolTableGuard.checkAllowed(safeSql, sqlToolProperties.normalizedAllowedTables(),
+                    sqlToolProperties.normalizedMaskedColumns());
             List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> sqlToolJdbcTemplate.queryForList(safeSql));
-            // Mask sensitive columns by name before rows are rendered back to the LLM.
-            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns());
+            // Mask sensitive columns by output label AND AST-resolved source column name before returning to LLM.
+            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns(),
+                    SqlToolTableGuard.deriveSourceColumnsByLabel(safeSql));
             if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }
@@ -209,14 +211,24 @@ public class AgentTools {
             for (int i = 0; i < limit; i++) {
                 Map<String, Object> r = rows.get(i);
                 List<String> vals = cols.stream()
-                        .map(c -> String.valueOf(r.getOrDefault(c, "")).replace("\n", " "))
+                        .map(c -> String.valueOf(r.getOrDefault(c, ""))
+                                .replace("|", "\\|").replace("\r", " ").replace("\n", " "))
                         .toList();
                 sb.append("| ").append(String.join(" | ", vals)).append(" |\n");
             }
             return sb.toString();
+        } catch (IllegalArgumentException iae) {
+            outcome = "error";
+            // Fixed developer-authored message only: never echo SQL fragments, table names or parser tokens.
+            return "SQL 安全校验或执行失败：查询未通过只读安全策略（仅允许白名单分析表的单条只读 SELECT，"
+                    + "禁止越权访问、危险函数及敏感列改名绕过脱敏）。";
         } catch (Exception e) {
             outcome = "error";
-            return "SQL 安全校验或执行失败: " + e.getMessage();
+            // Full stack trace stays in server logs only — never leak JDBC URLs, hosts, DB names or credentials
+            // to the LLM context, SSE tool_end previews, or persisted tool logs.
+            log.warn("Read-only SQL tool execution failed: {}", e.getClass().getSimpleName(), e);
+            return "SQL 安全校验或执行失败：数据库执行异常（内部原因已记录服务端日志），"
+                    + "请核对表名与列名是否符合 inspectAnalyticsTables 说明后重试。";
         } finally {
             recordSqlToolMetrics(startNanos, outcome, sqlLength);
         }

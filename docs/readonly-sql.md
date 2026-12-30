@@ -170,3 +170,10 @@ SHOW GRANTS FOR 'agent_readonly'@'%';
 | `config/SqlToolPropertiesTest.java` | 默认白名单/脱敏列集合、超时钳制边界、归一化匹配 |
 | `config/SqlToolDataSourceHardeningTest.java` | JDBC 行数上限、超时钳制（0/负数/超 30s）、只读事务标记 |
 | `tool/AgentToolsSqlHardeningTest.java` | 成功/失败计时器标签、失败零 DB 交互、窄白名单拒绝、慢查询计数、旧构造器空依赖兼容 |
+
+## Wave 3 安全加固补充（`fix/sql-tenant-guard-bypass`）
+
+1. **CTE 词法作用域隔离（修复高危跨租户与硬黑名单绕过）**：新增 `SqlAstScopeWalker` 统一驱动 `SafeSqlValidator` 与 `SqlToolTableGuard`，CTE 名称严格按 SQL 词法可见范围解析（仅对同一 `WITH` 列表中**已声明**的 CTE 及外层作用域可见；非递归 CTE 在自身定义体内以及前序 CTE 对后序 CTE 的前向引用一律按**物理表**处理）。彻底封堵 `WITH a AS (SELECT * FROM ai_message), ai_message AS (SELECT id FROM demo_city) SELECT * FROM a` 等绕过租户 `user_id` 注入或访问 `sys_user` / `ai_model_provider` 的攻击。同时拦截 `TABLE <t>` 简写、`INTO TEMPORARY TABLE`、PIVOT/非标准 FROM 结构（失败关闭）。
+2. **敏感列反别名绕过**：`SqlToolTableGuard.checkAllowed(sql, allowed, masked)` 新增 AST 投影检查——敏感列（或表达式中引用的敏感列）不得以未脱敏的别名或表达式标签返回（`SELECT phone AS p`、`CONCAT(phone,'') AS x`、标量子查询改名均拒绝；直接写原列名、`COUNT(phone)`、`SELECT *` 正常允许，结果集仍由 `SqlResultMasker` 二次兜底脱敏）。
+3. **默认脱敏列扩充**：`DEFAULT_MASKED_COLUMNS` 补齐真实密码列与密文列 `password_hash`、`api_key_enc` 以及可能包含用户密钥/工具入参/代码输出的 `tool_params`、`tool_result`（共 12 项）。
+4. **错误信息零泄露**：`executeReadOnlySql` 校验失败与数据库执行异常均返回**固定开发者文案**（完整堆栈仅写服务端日志），不再向模型 / SSE `tool_end` 预览 / `ai_tool_log` 回传 JDBC URL、内网 IP、库名表名或连接串密码参数。

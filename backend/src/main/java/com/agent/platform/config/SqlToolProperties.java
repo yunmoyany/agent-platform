@@ -25,7 +25,8 @@ public class SqlToolProperties {
 
     /** Default sensitive columns masked in query results (normalized case/underscore match). */
     public static final List<String> DEFAULT_MASKED_COLUMNS = List.of(
-            "password", "api_key", "apikey", "secret", "token", "access_key", "phone", "email");
+            "password", "password_hash", "api_key", "api_key_enc", "apikey", "secret",
+            "token", "access_key", "phone", "email", "tool_params", "tool_result");
 
     /** Upper safety cap on per-statement query timeout (seconds); configured values above are clamped. */
     public static final int MAX_QUERY_TIMEOUT_SECONDS = 30;
