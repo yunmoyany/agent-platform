@@ -6,6 +6,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -15,6 +16,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Slf4j
 @Component
@@ -24,6 +26,15 @@ public class JwtAuthFilter extends OncePerRequestFilter {
 
     private final JwtUtil jwtUtil;
     private final StringRedisTemplate redisTemplate;
+
+    /**
+     * When Redis is unavailable for the blacklist check, fail-open (allow the token) to avoid
+     * taking the whole app offline on a Redis outage; set {@code false} to fail-closed.
+     */
+    @Value("${app.security.jwt-blacklist-fail-open:true}")
+    private boolean blacklistFailOpen = true;
+
+    private final AtomicLong blacklistLookupErrors = new AtomicLong();
 
     public JwtAuthFilter(JwtUtil jwtUtil, StringRedisTemplate redisTemplate) {
         this.jwtUtil = jwtUtil;
@@ -64,8 +75,11 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         try {
             return Boolean.TRUE.equals(redisTemplate.hasKey(BLACKLIST_PREFIX + jti));
         } catch (Exception e) {
-            log.warn("Redis unavailable for JWT blacklist check: {}", e.getMessage());
-            return false;
+            long errors = blacklistLookupErrors.incrementAndGet();
+            log.error("Redis unavailable for JWT blacklist check [failOpen={}, consecutiveErrors={}]: {}",
+                    blacklistFailOpen, errors, e.getMessage());
+            // Fail-open: assume token valid; fail-closed: treat as revoked and drop authentication.
+            return !blacklistFailOpen;
         }
     }
 }

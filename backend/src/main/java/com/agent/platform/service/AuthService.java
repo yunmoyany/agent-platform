@@ -12,6 +12,7 @@ import com.agent.platform.security.JwtUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,6 +29,13 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
     private final StringRedisTemplate redisTemplate;
+
+    /**
+     * Fixed BCrypt hash used to equalize login timing when the username does not exist, so the
+     * response latency does not leak whether the account exists (user-enumeration timing oracle).
+     */
+    private static final String DUMMY_BCRYPT_HASH =
+            new BCryptPasswordEncoder().encode("dummy-nonce-for-constant-time-comparison");
 
     public AuthService(UserMapper userMapper,
                        KnowledgeBaseMapper kbMapper,
@@ -71,7 +79,12 @@ public class AuthService {
     public Map<String, Object> login(String username, String password) {
         SysUser user = userMapper.selectOne(
                 Wrappers.<SysUser>lambdaQuery().eq(SysUser::getUsername, username.trim().toLowerCase()));
-        if (user == null || !passwordEncoder.matches(password, user.getPasswordHash())) {
+        boolean passwordMatches = user != null && passwordEncoder.matches(password, user.getPasswordHash());
+        if (user == null) {
+            // Run a BCrypt comparison against a dummy hash so the timing matches the real-user case.
+            passwordEncoder.matches(password, DUMMY_BCRYPT_HASH);
+        }
+        if (!passwordMatches) {
             throw new BusinessException(ErrorCode.UNAUTHORIZED, "用户名或密码错误");
         }
         return buildAuthPayload(user);
@@ -87,7 +100,10 @@ public class AuthService {
                     "1",
                     Duration.ofSeconds(jwtUtil.getExpirationSeconds()));
         } catch (Exception e) {
-            log.warn("Failed to record JWT logout blacklist in Redis: {}", e.getMessage());
+            // Do not silently report success: the revocation must be surfaced so the caller knows
+            // the old token may still be valid until natural expiry.
+            log.error("Failed to record JWT logout blacklist in Redis: {}", e.getMessage());
+            throw new BusinessException(ErrorCode.INTERNAL_ERROR, "令牌吊销失败，请稍后重试");
         }
     }
 
