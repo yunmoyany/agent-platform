@@ -1,0 +1,13 @@
+# =====================================================================
+# npm 国内镜像配置模板（可选）。
+#
+# 用法: 复制本文件为前端目录下的 .npmrc 后生效（.npmrc 仅含 registry 配置，不含密钥）:
+#   cp .npmrc.example frontend/.npmrc   # Windows: copy .npmrc.example frontend\.npmrc
+#
+# 说明: 前端 Dockerfile 已在镜像构建阶段执行 npm config set registry npmmirror；
+# 本文件仅用于本机直接 npm install / npm ci 的加速场景，不影响默认 npm 行为。
+# 如需恢复官方源，删除或注释下一行即可。
+# =====================================================================
+
+registry=https://registry.npmmirror.com
+# registry=https://registry.npmjs.org

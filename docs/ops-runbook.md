@@ -169,3 +169,62 @@ docker compose logs -f backend
 - `.env` 已被 `.gitignore` 忽略，严禁提交；生产环境必须替换 `docker-compose.yml` 中全部内置默认密码与 `JWT_SECRET` / `CRYPTO_SECRET`，并设置 `ENFORCE_STRONG_SECRETS=true` 启动期强校验。
 - 恢复操作属高危变更：先备份现状、确认备份来源与目标环境，再带 `--confirm` 执行。
 - 备份目录含业务数据，访问权限按最小可读原则收敛，并定期异地副本。
+
+## 5. 一键开发脚本与国内镜像加速
+
+### 5.1 `ops/dev.ps1` 一键开发 / 运维入口
+
+PowerShell 5.1 / 7 兼容；所有路径基于脚本所在目录解析，不依赖调用时的当前目录。
+
+```powershell
+# 部署前综合自检（Docker CLI 探测 + compose 静态校验 + preflight 自检 + Node 守护脚本）
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action check
+
+# 仅跑静态 + Node 守护脚本（秒级，默认不触发前后端构建/测试）
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action test
+
+# 显式跑前端 / 后端测试（后端需本机 JDK 21 + Maven；缺省跳过）
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action test -Frontend
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action test -Backend
+
+# 启动 / 停止 / 重启 / 日志 / 状态（透传给 docker compose；up 默认不自动 build，加 -Build 才 --build）
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action up -Prod -Tracing -Build
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action logs
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action ps
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action restart
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action down
+```
+
+参数说明：
+
+| 参数 | 作用 |
+| :--- | :--- |
+| `-Action` | `check`（默认）/ `test` / `up` / `down` / `restart` / `logs` / `ps` / `config` |
+| `-Prod` | 叠加 `docker-compose.prod.yml`（生产强密钥校验） |
+| `-Tracing` | 叠加 `docker-compose.tracing.yml`（OTel Collector + Jaeger） |
+| `-Mirrors` | 叠加 `docker-compose.mirrors.yml`（仅当该文件存在时；国内镜像可选覆盖层） |
+| `-EnvFile` | 显式指定 env 文件；缺省优先 `.env`，其次 `.env.example`（脚本不读取、不打印真实密钥内容） |
+| `-Backend` / `-Frontend` | `test` 动作下分别启用后端 Maven 测试 / 前端 npm 测试 |
+| `-Build` | `up` 动作附带 `--build` |
+
+### 5.2 `ops/verify-guards.ps1` 三层门禁串行校验
+
+串行执行契约交叉校验、环境变量/配置一致性校验、可观测配置校验，并对 compose 基础编排及存在的可选覆盖（tracing / mirrors / prebuilt）做 `config -q` 静态校验；任一环节非零即失败退出，全部通过输出 `ALL GUARDS PASSED`。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ops/verify-guards.ps1
+```
+
+### 5.3 国内镜像加速配置（可选叠加，不改动生产 Dockerfile）
+
+- **Maven（本机直接构建后端时）**：`ops/maven-settings-cn.xml` 配置阿里云中央仓库镜像，用法：
+
+  ```bash
+  mvn -s ops/maven-settings-cn.xml -B package -DskipTests
+  ```
+
+  后端 `backend/Dockerfile` 已在镜像构建阶段内置阿里云 Maven 镜像，容器构建无需挂载本文件；该 settings 主要用于本机 `mvn` 直接构建与离线排查。
+
+- **npm（本机直接安装前端依赖时）**：复制模板 `.npmrc.example` 为 `frontend/.npmrc` 后生效（`registry=https://registry.npmmirror.com`）；前端 `frontend/Dockerfile` 已在构建阶段切换 npmmirror 源，无需额外 compose 覆盖。
+
+- **Compose 镜像覆盖层**：现有 `backend/Dockerfile` / `frontend/Dockerfile` 未暴露 Maven settings / npm registry 的 build-arg，因此本仓库不提供会塞入无效 ARG 的 `docker-compose.mirrors.yml`；容器镜像构建直接沿用 Dockerfile 内置镜像源。内存受限或本机无法构建时，按 `docker-compose.prebuilt.yml` 模式先在本机产出构建产物，再用预编译编排一键部署。
