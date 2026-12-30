@@ -23,6 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -180,7 +181,7 @@ public class KnowledgeBaseService {
             ingestionGeneration.merge(d.getId(), 1L, Long::sum);
         }
         // 1. Delete vectors in Qdrant (failure propagates so caller can retry; no silent orphan vectors)
-        qdrantClient.deleteByKbId(userId, kb.getId());
+        qdrantDeleteByKb(userId, kb.getId());
         // 2. Delete chunks & documents in MySQL
         chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getKbId, kb.getId()));
         documentMapper.delete(Wrappers.<AiDocument>lambdaQuery().eq(AiDocument::getKbId, kb.getId()));
@@ -240,28 +241,28 @@ public class KnowledgeBaseService {
         if (doc == null) {
             return;
         }
-        Long currentGen = ingestionGeneration.get(docId);
-        if (currentGen != null && currentGen != expectedGen) {
-            log.info("Ingestion superseded before start: docId={}, expectedGen={}, currentGen={}", docId, expectedGen, currentGen);
-            return;
-        }
-
-        // CAS claim: only PENDING/FAILED may transition to PROCESSING; blocks concurrent duplicate ingestion
-        AiDocument claim = new AiDocument();
-        claim.setStatus(ST_PROCESSING);
-        claim.setErrorMessage(null);
-        int claimed = documentMapper.update(claim,
-                Wrappers.<AiDocument>lambdaQuery()
-                        .eq(AiDocument::getId, docId)
-                        .eq(AiDocument::getUserId, doc.getUserId())
-                        .in(AiDocument::getStatus, ST_PENDING, ST_FAILED));
-        if (claimed == 0) {
-            log.info("Document {} already claimed by another ingestion task, skip.", docId);
-            return;
-        }
-
-        List<AiChunk> chunkRows = new ArrayList<>();
         try {
+            Long currentGen = ingestionGeneration.get(docId);
+            if (currentGen != null && currentGen != expectedGen) {
+                log.info("Ingestion superseded before start: docId={}, expectedGen={}, currentGen={}", docId, expectedGen, currentGen);
+                return;
+            }
+
+            // CAS claim: only PENDING/FAILED may transition to PROCESSING; blocks concurrent duplicate ingestion
+            AiDocument claim = new AiDocument();
+            claim.setStatus(ST_PROCESSING);
+            claim.setErrorMessage(null);
+            int claimed = documentMapper.update(claim,
+                    Wrappers.<AiDocument>lambdaQuery()
+                            .eq(AiDocument::getId, docId)
+                            .eq(AiDocument::getUserId, doc.getUserId())
+                            .in(AiDocument::getStatus, ST_PENDING, ST_FAILED));
+            if (claimed == 0) {
+                log.info("Document {} already claimed by another ingestion task, skip.", docId);
+                return;
+            }
+
+            List<AiChunk> chunkRows = new ArrayList<>();
             String rawText = parserService.parseText(Path.of(doc.getStoragePath()), doc.getFileType());
             List<String> pieces = textChunker.chunk(rawText, chunkSize, chunkOverlap);
             if (pieces.isEmpty()) {
@@ -272,7 +273,11 @@ public class KnowledgeBaseService {
 
             List<QdrantClientService.QdrantPoint> qdrantPoints = new ArrayList<>(pieces.size());
             for (int i = 0; i < pieces.size(); i++) {
-                String pointId = UUID.randomUUID().toString();
+                // Deterministic point id per (KB, doc, chunk) so re-ingestion / retry overwrites the same
+                // points idempotently instead of duplicating vectors left by an earlier attempt.
+                String pointId = UUID.nameUUIDFromBytes(
+                        ("kb:" + doc.getKbId() + ":doc:" + doc.getId() + ":chunk:" + i)
+                                .getBytes(StandardCharsets.UTF_8)).toString();
                 String text = pieces.get(i);
 
                 AiChunk row = new AiChunk();
@@ -298,7 +303,7 @@ public class KnowledgeBaseService {
 
             // Abort if superseded (retry/delete) before any write
             if (!generationCurrent(docId, expectedGen)) {
-                log.info("Ingeneration superseded before write: docId={}", docId);
+                log.info("Ingestion superseded before write: docId={}", docId);
                 return;
             }
 
@@ -309,7 +314,7 @@ public class KnowledgeBaseService {
                 // Compensate: remove the Qdrant points just written so no orphan vector remains retrievable
                 log.error("MySQL chunk insert failed for docId={}, compensating Qdrant vectors: {}", docId, dbEx.getMessage());
                 try {
-                    qdrantClient.deleteByDocId(doc.getUserId(), docId);
+                    qdrantDeleteByDoc(doc.getUserId(), docId);
                 } catch (Exception cleanupEx) {
                     log.error("Qdrant compensation delete failed for docId={}: {}", docId, cleanupEx.getMessage());
                 }
@@ -319,8 +324,10 @@ public class KnowledgeBaseService {
             // Abort + clean our own partial writes if superseded after writes
             if (!generationCurrent(docId, expectedGen)) {
                 log.info("Ingestion superseded after write: docId={}, cleaning partial data", docId);
-                qdrantClient.deleteByDocId(doc.getUserId(), docId);
+                qdrantDeleteByDoc(doc.getUserId(), docId);
                 chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, docId));
+                // Converge the still-PROCESSING row to FAILED; do not clobber a replacement task's row.
+                convergeToFailedIfProcessing(docId, "入库任务已被新任务取代，部分数据已清理");
                 return;
             }
 
@@ -353,6 +360,36 @@ public class KnowledgeBaseService {
             documentMapper.updateById(patch);
         } catch (Exception ignore) {
             log.error("Failed to persist FAILED state for docId={}: {}", docId, ignore.getMessage());
+        }
+    }
+
+    /**
+     * Converge a still-PROCESSING row to FAILED after the in-flight task was superseded. CAS-guarded on the
+     * PROCESSING status so a replacement task's PENDING/COMPLETED row is never clobbered.
+     */
+    private void convergeToFailedIfProcessing(Long docId, String message) {
+        try {
+            AiDocument patch = new AiDocument();
+            patch.setId(docId);
+            patch.setStatus(ST_FAILED);
+            patch.setErrorMessage(message);
+            documentMapper.update(patch, Wrappers.<AiDocument>lambdaQuery()
+                    .eq(AiDocument::getId, docId)
+                    .eq(AiDocument::getStatus, ST_PROCESSING));
+        } catch (Exception e) {
+            log.error("Failed to converge superseded doc {} to FAILED: {}", docId, e.getMessage());
+        }
+    }
+
+    private void qdrantDeleteByDoc(Long userId, Long docId) {
+        if (qdrantClient != null) {
+            qdrantClient.deleteByDocId(userId, docId);
+        }
+    }
+
+    private void qdrantDeleteByKb(Long userId, Long kbId) {
+        if (qdrantClient != null) {
+            qdrantClient.deleteByKbId(userId, kbId);
         }
     }
 
@@ -412,7 +449,7 @@ public class KnowledgeBaseService {
         // Invalidate any in-flight old task before claiming the retry
         long gen = ingestionGeneration.merge(docId, 1L, Long::sum);
         // Idempotent cleanup of previous vectors / chunks
-        qdrantClient.deleteByDocId(userId, docId);
+        qdrantDeleteByDoc(userId, docId);
         chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, docId));
 
         AiDocument claim = new AiDocument();
@@ -438,7 +475,7 @@ public class KnowledgeBaseService {
         // Supersede any in-flight ingestion for this document
         ingestionGeneration.merge(docId, 1L, Long::sum);
         // 1. Delete vectors from Qdrant (failure propagates; caller may retry)
-        qdrantClient.deleteByDocId(userId, doc.getId());
+        qdrantDeleteByDoc(userId, doc.getId());
         // 2. Delete chunks & document record in MySQL
         chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, doc.getId()));
         documentMapper.deleteById(doc.getId());
