@@ -32,3 +32,4 @@ Thumbs.db
 *.log
 backend/data/kb/uploads/
 backend/data/kb/vector-store.json
+.workbuddy/
