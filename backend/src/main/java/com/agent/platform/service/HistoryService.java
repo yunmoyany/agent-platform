@@ -16,6 +16,7 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -95,6 +96,8 @@ public class HistoryService {
         AiSession s = requireOwnedSession(userId, sessionId);
         String trimmed = title == null ? "" : title.trim();
         s.setTitle(safeTruncate(trimmed, MAX_RENAME_TITLE_CODE_POINTS, null));
+        // Drop the stale counter snapshot so a concurrent turn's atomic increment is not overwritten.
+        s.setMessageCount(null);
         sessionMapper.updateById(s);
         return s;
     }
@@ -104,6 +107,7 @@ public class HistoryService {
         AiSession s = requireOwnedSession(userId, sessionId);
         messageMapper.delete(Wrappers.<AiMessage>lambdaQuery().eq(AiMessage::getSessionId, s.getId()));
         sessionMapper.deleteById(s.getId());
+        bumpEpoch(s.getId());
         evictCache(s.getId());
     }
 
@@ -144,8 +148,13 @@ public class HistoryService {
         messageMapper.insert(msg);
 
         // Persist title/agent/model first, then atomically bump the counter (no read-modify-write lost update).
+        // The session row was read up front; its message_count snapshot is stale by now. Drop it from the
+        // UPDATE so the atomic SQL increment below is never clobbered by this row-level write-back (the
+        // NOT_NULL field strategy omits the null column from the generated UPDATE).
+        session.setMessageCount(null);
         sessionMapper.updateById(session);
         sessionMapper.incrementMessageCount(sessionId);
+        bumpEpoch(sessionId);
         evictCache(sessionId);
         return msg;
     }
@@ -175,6 +184,7 @@ public class HistoryService {
         messageMapper.insert(msg);
 
         sessionMapper.incrementMessageCount(sessionId);
+        bumpEpoch(sessionId);
         evictCache(sessionId);
         return msg;
     }
@@ -204,6 +214,11 @@ public class HistoryService {
                 query.lt(AiMessage::getId, excludeMessageId);
             }
 
+            // Cache-aside race guard: snapshot the cache generation before touching the DB. If another
+            // writer inserts/evicts while this reader is preempted, the generation changes and the stale
+            // snapshot must NOT be pushed back into the cache (otherwise it would shadow the new messages
+            // for the rest of the 30-minute TTL).
+            long epochBefore = currentEpoch(sessionId);
             List<AiMessage> rows = messageMapper.selectList(query);
             Collections.reverse(rows);
 
@@ -216,8 +231,11 @@ public class HistoryService {
                 compact.add(pair);
             }
             if (excludeMessageId == null) {
-                // Only complete, un-excluded windows may be cached under the shared `limit` field.
-                writeCache(sessionId, safeLimit, compact);
+                // Only complete, un-excluded windows may be cached under the shared `limit` field; and only
+                // when no concurrent writer invalidated the snapshot while we were reading the DB.
+                if (currentEpoch(sessionId) == epochBefore) {
+                    writeCache(sessionId, safeLimit, compact);
+                }
             }
         }
 
@@ -327,6 +345,39 @@ public class HistoryService {
     private void evictCache(Long sessionId) {
         try {
             redisTemplate.delete(CACHE_PREFIX + sessionId);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Cache generation (epoch) per session: bumped on every write/delete so a reader that missed the
+     * cache, queried the DB, and got preempted can detect a concurrent invalidation and skip pushing its
+     * stale snapshot back. Absent Redis / mocked mocks degrade to epoch 0, keeping existing behaviour.
+     */
+    private String epochKey(Long sessionId) {
+        return CACHE_PREFIX + sessionId + ":epoch";
+    }
+
+    private long currentEpoch(Long sessionId) {
+        try {
+            ValueOperations<String, String> ops = redisTemplate == null ? null : redisTemplate.opsForValue();
+            if (ops == null) return 0L;
+            String raw = ops.get(epochKey(sessionId));
+            if (raw == null || raw.isBlank()) return 0L;
+            return Long.parseLong(raw.trim());
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    private void bumpEpoch(Long sessionId) {
+        try {
+            ValueOperations<String, String> ops = redisTemplate == null ? null : redisTemplate.opsForValue();
+            if (ops == null) return;
+            Long next = ops.increment(epochKey(sessionId));
+            if (next == null) {
+                ops.set(epochKey(sessionId), "1");
+            }
         } catch (Exception ignored) {
         }
     }
