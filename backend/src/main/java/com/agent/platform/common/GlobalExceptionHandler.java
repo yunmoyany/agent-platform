@@ -20,8 +20,6 @@ import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 import java.sql.SQLException;
-import java.util.List;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -91,40 +89,34 @@ public class GlobalExceptionHandler {
         return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, "请求参数校验未通过"));
     }
 
+    @ExceptionHandler(UnsafeUrlException.class)
+    public ResponseEntity<Result<Void>> handleUnsafeUrl(UnsafeUrlException ex) {
+        // UnsafeUrlException messages are fixed developer-authored phrases without hosts/IPs/ports.
+        log.warn("URL safety validation rejected: {}", ex.getMessage());
+        String msg = ex.getMessage() == null || ex.getMessage().isBlank()
+                ? "目标地址不符合安全访问要求" : ex.getMessage();
+        return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, msg));
+    }
+
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Result<Void>> handleIllegalArg(IllegalArgumentException ex) {
-        // Covers SafeSqlValidator / SafeUrlValidator / SafeMathEvaluator guards. Messages that
-        // embed internal identifiers (table/column names, schema, internal IP/host/port) are
-        // masked to the generic text; clean guard prompts (e.g. protocol scheme not allowed)
-        // keep their developer-written message so the client knows which input was rejected.
+        // Covers SafeSqlValidator / SafeUrlValidator / SafeMathEvaluator guards. Raw messages are
+        // logged but never echoed to the client: a blacklist regex cannot enumerate all table names,
+        // IPv6 literals, non-standard ports or internal hostnames. Whitelist returns fixed constants only.
         log.warn("Illegal argument rejected: {}", ex.getMessage());
         return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, safeGuardMessage(ex.getMessage())));
     }
 
-    /**
-     * Internal-identifier patterns that must never appear in a client-facing guard message.
-     */
-    private static final List<Pattern> LEAK_PATTERNS = List.of(
-            Pattern.compile("ai_session|ai_message|ai_knowledge_base|ai_document|ai_tool_log|ai_agent|ai_eval_run|demo_city|sys_user"),
-            Pattern.compile("jdbc:mysql"),
-            Pattern.compile("agent_platform"),
-            Pattern.compile("\\b3306\\b"),
-            Pattern.compile("\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b")
-    );
-
     private static final String GENERIC_ILLEGAL_ARG_MESSAGE = "请求参数不被允许或存在安全约束";
 
+    /**
+     * Whitelist classification returning fixed developer constants only (never interpolates raw input).
+     */
     private String safeGuardMessage(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return GENERIC_ILLEGAL_ARG_MESSAGE;
+        if (raw != null && raw.contains("http / https")) {
+            return "仅允许 http / https 协议";
         }
-        String trimmed = raw.trim();
-        for (Pattern leak : LEAK_PATTERNS) {
-            if (leak.matcher(trimmed).find()) {
-                return GENERIC_ILLEGAL_ARG_MESSAGE;
-            }
-        }
-        return trimmed;
+        return GENERIC_ILLEGAL_ARG_MESSAGE;
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
