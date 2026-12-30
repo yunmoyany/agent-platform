@@ -8,7 +8,8 @@
 #   1. java / mvn / node / docker compose 可用性（缺失仅 WARN，不抛未捕获异常）
 #   2. .env 是否存在、必填键是否非空（只判断键与是否为空，绝不回显密钥值）；
 #      命中内置默认/占位密码时给出 WARN 提醒生产修改
-#   3. `docker compose config -q` compose 语法校验（不依赖 daemon 启动）
+#   3. `docker compose config -q` compose 语法校验：基础文件必检，存在的
+#      可选 override 文件（prebuilt / tracing / prod）叠加校验（不依赖 daemon 启动）
 #   4. 项目所在磁盘剩余空间
 #   5. 端口 8080 / 8083 / 3306 / 6379 本机占用冲突检测
 #
@@ -147,17 +148,68 @@ if (-not (Test-Path $envPath)) {
 
 # ---------- 3. compose 语法校验 ----------
 Write-Section '3. Docker Compose 配置校验'
+
+# Compose check matrix: the base file is mandatory; optional override files are
+# stacked on top of it only when present on disk. prebuilt/tracing/prod files
+# are overrides (they only patch specific services), so none can be validated
+# standalone. A validation failure in prebuilt/tracing fails the check; the prod
+# override is optional, so its failure only warns (production still needs its
+# strong-secret env vars configured out of band).
+$composeChecks = @(
+    @{ Label = '基础 docker-compose.yml';                Files = @('docker-compose.yml');                                   FailOnError = $true  },
+    @{ Label = 'docker-compose.yml + prebuilt 覆盖文件'; Files = @('docker-compose.yml', 'docker-compose.prebuilt.yml'); FailOnError = $true  },
+    @{ Label = 'docker-compose.yml + tracing 覆盖文件';  Files = @('docker-compose.yml', 'docker-compose.tracing.yml');  FailOnError = $true  },
+    @{ Label = 'docker-compose.yml + prod 覆盖文件';     Files = @('docker-compose.yml', 'docker-compose.prod.yml');     FailOnError = $false }
+)
+
+function Test-ComposeConfig {
+    param(
+        [string[]]$FileNames,
+        [string]$Label,
+        [bool]$FailOnError
+    )
+    # Skip override files that do not exist yet.
+    foreach ($f in $FileNames) {
+        if (-not (Test-Path (Join-Path $ProjectDir $f))) { return }
+    }
+
+    $composeArgs = @('compose')
+    # Feed the example env file so validation never depends on the real .env
+    # (whose secrets must not be read or echoed); compose ${VAR:-default}
+    # fallbacks cover anything the example template leaves empty.
+    if (Test-Path (Join-Path $ProjectDir '.env.example')) {
+        $composeArgs += @('--env-file', '.env.example')
+    }
+    foreach ($f in $FileNames) { $composeArgs += @('-f', $f) }
+    $composeArgs += @('config', '-q')
+
+    try {
+        $out = & docker @composeArgs 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Add-Result 'PASS' "$Label compose 配置校验通过。"
+        } else {
+            $detail = ($out | Out-String).Trim()
+            if ($FailOnError) {
+                Add-Result 'FAIL' "$Label compose 校验失败: $detail"
+            } else {
+                Add-Result 'WARN' "$Label compose 校验未通过（可选文件；若启用生产编排请先配齐强密钥等环境变量）: $detail"
+            }
+        }
+    } catch {
+        if ($FailOnError) {
+            Add-Result 'FAIL' "$Label compose 校验异常: $($_.Exception.Message)"
+        } else {
+            Add-Result 'WARN' "$Label compose 校验异常（可选文件）: $($_.Exception.Message)"
+        }
+    }
+}
+
 if ($dockerCmd) {
     Push-Location $ProjectDir
     try {
-        $composeOut = & docker compose config -q 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Add-Result 'PASS' 'docker compose config 语法校验通过。'
-        } else {
-            Add-Result 'FAIL' "docker compose config 校验失败: $(($composeOut | Out-String).Trim())"
+        foreach ($check in $composeChecks) {
+            Test-ComposeConfig -FileNames $check.Files -Label $check.Label -FailOnError $check.FailOnError
         }
-    } catch {
-        Add-Result 'FAIL' "compose 校验异常: $($_.Exception.Message)"
     } finally {
         Pop-Location
     }
