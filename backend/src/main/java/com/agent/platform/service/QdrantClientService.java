@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.ErrorTextSanitizer;
 import com.fasterxml.jackson.databind.JsonNode;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -83,12 +84,21 @@ public class QdrantClientService {
                 "vectors", Map.of("size", dim, "distance", "Cosine"),
                 "hnsw_config", Map.of("m", 16, "ef_construct", 100)
         );
-        restClient.put()
-                .uri(baseUrl() + "/collections/{col}", collection)
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(createReq)
-                .retrieve()
-                .toBodilessEntity();
+        try {
+            restClient.put()
+                    .uri(baseUrl() + "/collections/{col}", collection)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(createReq)
+                    .retrieve()
+                    .toBodilessEntity();
+        } catch (HttpClientErrorException e) {
+            // 并发启动 / 多实例同时首次初始化时，集合可能已被其它节点创建：409 冲突视为幂等成功，其余状态码上抛
+            if (e.getStatusCode().value() == 409) {
+                log.debug("Qdrant collection {} already exists (409), treat create as idempotent", collection);
+            } else {
+                throw e;
+            }
+        }
 
         // Create payload indexes for fast multi-tenant & KB filtering
         createPayloadIndex("user_id", "integer");
@@ -117,7 +127,7 @@ public class QdrantClientService {
                     .retrieve()
                     .toBodilessEntity();
         } catch (Exception e) {
-            throw new BusinessException(ErrorCode.RAG_ERROR, "写入 Qdrant 向量失败: " + e.getMessage(), e);
+            throw new BusinessException(ErrorCode.RAG_ERROR, "写入 Qdrant 向量失败: " + scrub(e), e);
         }
     }
 
@@ -177,7 +187,7 @@ public class QdrantClientService {
             return hits;
         } catch (Exception e) {
             log.error("Qdrant vector search failed: {}", e.getMessage());
-            throw new BusinessException(ErrorCode.RAG_ERROR, "向量检索失败: " + e.getMessage(), e);
+            throw new BusinessException(ErrorCode.RAG_ERROR, "向量检索失败: " + scrub(e), e);
         }
     }
 
@@ -200,7 +210,7 @@ public class QdrantClientService {
                     .toBodilessEntity();
         } catch (Exception e) {
             log.error("Qdrant delete by {}={} (user_id={}) failed: {}", field, value, userId, e.getMessage());
-            throw new BusinessException(ErrorCode.RAG_ERROR, "清理向量库失败: " + e.getMessage(), e);
+            throw new BusinessException(ErrorCode.RAG_ERROR, "清理向量库失败: " + scrub(e), e);
         }
     }
 
@@ -215,6 +225,11 @@ public class QdrantClientService {
         } catch (Exception e) {
             log.debug("Payload index creation skipped for {}: {}", field, e.getMessage());
         }
+    }
+
+    /** 上游异常消息经脱敏后再进入上抛的业务异常，避免 URL/内网地址/密钥串泄露；完整堆栈保留在服务端日志。 */
+    private static String scrub(Throwable e) {
+        return ErrorTextSanitizer.scrubSensitive(e == null ? null : e.getMessage(), "向量库调用异常");
     }
 
     private String baseUrl() {

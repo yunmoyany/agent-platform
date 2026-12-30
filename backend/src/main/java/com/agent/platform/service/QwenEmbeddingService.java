@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.ErrorTextSanitizer;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -226,8 +227,14 @@ public class QwenEmbeddingService {
             throw re;
         } catch (Exception e) {
             log.error("Qwen embedding call failed: {}", e.getMessage());
-            throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量化调用失败: " + e.getMessage(), e);
+            throw new BusinessException(ErrorCode.EMBEDDING_ERROR,
+                    "千问向量化调用失败: " + scrub(e), e);
         }
+    }
+
+    /** 上游异常消息经脱敏后再进入上抛的业务异常，避免 URL/内网地址/密钥串泄露；完整堆栈保留在服务端日志。 */
+    private static String scrub(Throwable e) {
+        return ErrorTextSanitizer.scrubSensitive(e == null ? null : e.getMessage(), "上游服务调用异常");
     }
 
     public Map<String, Object> cacheStats() {
@@ -269,7 +276,7 @@ public class QwenEmbeddingService {
             if (ce.getCause() instanceof RuntimeException re) {
                 throw re;
             }
-            throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "并发向量化合并等待失败: " + ce.getMessage(), ce.getCause());
+            throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "并发向量化合并等待失败: " + scrub(ce), ce.getCause());
         }
     }
 
