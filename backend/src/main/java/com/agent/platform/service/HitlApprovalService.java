@@ -26,6 +26,8 @@ import java.util.concurrent.*;
  *   - Uses DB conditional update (CAS: WHERE id=? AND user_id=? AND status='PENDING') to prevent concurrent double-decisions
  *   - Broadcasts decision events over Redis Pub/Sub (`agent:hitl:resolved`) so multi-instance deployments
  *     wake up the exact node holding the suspended CompletableFuture (gracefully degrades locally if Redis is absent)
+ *   - Reconciles against the DB on a short polling interval so a lost Pub/Sub message cannot keep the
+ *     suspended thread waiting for the whole deadline; DB state is the single source of truth at the boundary.
  */
 @Slf4j
 @Service
@@ -33,6 +35,8 @@ public class HitlApprovalService {
 
     public static final int DEFAULT_TIMEOUT_SECONDS = 120;
     public static final String PUBSUB_CHANNEL = "agent:hitl:resolved";
+    /** Polling granularity for the DB reconcile loop between wakeups. */
+    private static final long RECONCILE_INTERVAL_MS = 2_000L;
 
     private final ApprovalRequestMapper approvalMapper;
     private final StringRedisTemplate redisTemplate;
@@ -78,9 +82,27 @@ public class HitlApprovalService {
         if (holder == null) {
             return new ApprovalDecision(false, "TIMEOUT", "审批会话已失效");
         }
+        long deadlineMs = System.currentTimeMillis() + Math.max(5, timeoutSeconds) * 1000L;
         try {
-            return holder.future.get(Math.max(5, timeoutSeconds), TimeUnit.SECONDS);
-        } catch (TimeoutException te) {
+            while (true) {
+                long remaining = deadlineMs - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    return holder.future.get(Math.min(RECONCILE_INTERVAL_MS, remaining), TimeUnit.MILLISECONDS);
+                } catch (TimeoutException te) {
+                    // Wake-up signal was lost (multi-node / dropped Pub/Sub): reconcile against the DB.
+                    ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
+                    if (dbDecision != null) {
+                        holder.future.complete(dbDecision);
+                        return dbDecision;
+                    }
+                    if (System.currentTimeMillis() >= deadlineMs) {
+                        break;
+                    }
+                }
+            }
             markTimedOut(approvalId);
             return new ApprovalDecision(false, "TIMEOUT", "审批超时（超过 " + timeoutSeconds + " 秒未确认）");
         } catch (InterruptedException ie) {
@@ -110,7 +132,7 @@ public class HitlApprovalService {
         String cleanNote = note == null ? "" : note.trim();
         LocalDateTime decidedTime = LocalDateTime.now();
 
-        // Atomic CAS transition: prevents concurrent approve/reject race or timeout overwrite
+        // Atomic CAS: prevents concurrent approve/reject race or timeout overwrite
         int updated = approvalMapper.update(null,
                 Wrappers.<AiApprovalRequest>lambdaUpdate()
                         .eq(AiApprovalRequest::getId, approvalId)
@@ -178,6 +200,25 @@ public class HitlApprovalService {
         PendingHolder holder = pending.get(approvalId);
         if (holder != null) {
             holder.future.complete(decision);
+        }
+    }
+
+    /**
+     * Reads the latest DB status for an approval that is no longer PENDING and translates it to a
+     * decision. Returns null when the row is still PENDING or the lookup itself failed (caller keeps waiting).
+     */
+    private ApprovalDecision readDecisionFromDb(String approvalId) {
+        try {
+            AiApprovalRequest row = approvalMapper.selectById(approvalId);
+            if (row == null) return null;
+            String status = row.getStatus();
+            if (status == null || "PENDING".equals(status)) return null;
+            boolean approved = "APPROVED".equals(status);
+            String note = row.getDecisionNote() == null ? "" : row.getDecisionNote();
+            return new ApprovalDecision(approved, status, note);
+        } catch (Exception e) {
+            log.debug("Reconcile approval {} against DB failed: {}", approvalId, e.getMessage());
+            return null;
         }
     }
 

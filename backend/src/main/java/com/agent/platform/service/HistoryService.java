@@ -2,8 +2,10 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.entity.AiAgent;
 import com.agent.platform.entity.AiMessage;
 import com.agent.platform.entity.AiSession;
+import com.agent.platform.mapper.AgentMapper;
 import com.agent.platform.mapper.MessageMapper;
 import com.agent.platform.mapper.SessionMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -30,22 +32,38 @@ public class HistoryService {
 
     private static final String CACHE_PREFIX = "agent:ctx:session:";
 
+    /** Approximate character budget kept in the sliding window (rough proxy for token budget). */
+    private static final int HISTORY_CHAR_BUDGET = 16_000;
+    /** Hard cap on a single persisted message injected into the prompt. */
+    private static final int MAX_SINGLE_MESSAGE_CHARS = 2_000;
+
     private final SessionMapper sessionMapper;
     private final MessageMapper messageMapper;
+    private final AgentMapper agentMapper;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
 
     public HistoryService(SessionMapper sessionMapper,
                           MessageMapper messageMapper,
+                          AgentMapper agentMapper,
                           StringRedisTemplate redisTemplate,
                           ObjectMapper objectMapper) {
         this.sessionMapper = sessionMapper;
         this.messageMapper = messageMapper;
+        this.agentMapper = agentMapper;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
     }
 
     public AiSession createSession(Long userId, Long agentId, String modelName) {
+        if (agentId != null) {
+            AiAgent agent = agentMapper.selectById(agentId);
+            boolean allowed = agent != null
+                    && (userId.equals(agent.getUserId()) || Integer.valueOf(1).equals(agent.getIsBuiltin()));
+            if (!allowed) {
+                throw new BusinessException(ErrorCode.FORBIDDEN, "无权关联该智能体创建会话");
+            }
+        }
         AiSession session = new AiSession();
         session.setUserId(userId);
         session.setAgentId(agentId);
@@ -67,7 +85,7 @@ public class HistoryService {
     public AiSession getOwnedSession(Long userId, Long sessionId) {
         if (sessionId == null) return null;
         AiSession s = sessionMapper.selectById(sessionId);
-        if (s == null || !s.getUserId().equals(userId)) {
+        if (s == null || !userId.equals(s.getUserId())) {
             return null;
         }
         return s;
@@ -113,8 +131,9 @@ public class HistoryService {
         msg.setContent(content);
         messageMapper.insert(msg);
 
-        session.setMessageCount((session.getMessageCount() == null ? 0 : session.getMessageCount()) + 1);
+        // Persist title/agent/model first, then atomically bump the counter (no read-modify-write lost update).
         sessionMapper.updateById(session);
+        sessionMapper.incrementMessageCount(sessionId);
         evictCache(sessionId);
         return msg;
     }
@@ -125,6 +144,9 @@ public class HistoryService {
                                             int promptTokens, int completionTokens, long latencyMs) {
         AiSession session = sessionMapper.selectById(sessionId);
         if (session == null) return null;
+        if (!userId.equals(session.getUserId())) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "无权向该会话写入消息");
+        }
 
         AiMessage msg = new AiMessage();
         msg.setSessionId(sessionId);
@@ -138,8 +160,7 @@ public class HistoryService {
         msg.setLatencyMs(latencyMs);
         messageMapper.insert(msg);
 
-        session.setMessageCount((session.getMessageCount() == null ? 0 : session.getMessageCount()) + 1);
-        sessionMapper.updateById(session);
+        sessionMapper.incrementMessageCount(sessionId);
         evictCache(sessionId);
         return msg;
     }
@@ -147,35 +168,90 @@ public class HistoryService {
     /**
      * Loads the previous `limit` messages strictly BEFORE `excludeMessageId` (if provided) so the
      * current user message is NEVER duplicated in the prompt sent to the LLM.
+     *
+     * The Redis cache stores recent messages by id; exclusion by `< excludeMessageId` and the
+     * character budget are applied on read, so the cached window stays safe across turns.
      */
     public List<Message> buildHistory(Long sessionId, int limit, Long excludeMessageId) {
         int safeLimit = Math.max(0, Math.min(60, limit));
         if (safeLimit == 0) return List.of();
 
-        List<Map<String, String>> cached = (excludeMessageId == null) ? readCache(sessionId, safeLimit) : null;
+        List<Map<String, String>> cached = readCache(sessionId, safeLimit);
+        List<Map<String, String>> compact;
         if (cached != null) {
-            return toSpringMessages(cached);
-        }
+            compact = filterExcluded(cached, excludeMessageId);
+        } else {
+            var query = Wrappers.<AiMessage>lambdaQuery()
+                    .eq(AiMessage::getSessionId, sessionId)
+                    .in(AiMessage::getRole, List.of("user", "assistant"))
+                    .orderByDesc(AiMessage::getId)
+                    .last("LIMIT " + safeLimit);
+            if (excludeMessageId != null) {
+                query.lt(AiMessage::getId, excludeMessageId);
+            }
 
-        var query = Wrappers.<AiMessage>lambdaQuery()
-                .eq(AiMessage::getSessionId, sessionId)
-                .in(AiMessage::getRole, List.of("user", "assistant"))
-                .orderByDesc(AiMessage::getId)
-                .last("LIMIT " + safeLimit);
-        if (excludeMessageId != null) {
-            query.lt(AiMessage::getId, excludeMessageId);
-        }
+            List<AiMessage> rows = messageMapper.selectList(query);
+            Collections.reverse(rows);
 
-        List<AiMessage> rows = messageMapper.selectList(query);
-        Collections.reverse(rows);
-
-        List<Map<String, String>> compact = rows.stream()
-                .map(r -> Map.of("role", r.getRole(), "content", r.getContent() == null ? "" : r.getContent()))
-                .toList();
-        if (excludeMessageId == null) {
+            compact = new ArrayList<>(rows.size());
+            for (AiMessage r : rows) {
+                Map<String, String> pair = new LinkedHashMap<>();
+                pair.put("id", String.valueOf(r.getId()));
+                pair.put("role", r.getRole());
+                pair.put("content", r.getContent() == null ? "" : r.getContent());
+                compact.add(pair);
+            }
             writeCache(sessionId, safeLimit, compact);
         }
+
+        compact = applyBudget(compact, safeLimit);
         return toSpringMessages(compact);
+    }
+
+    private List<Map<String, String>> filterExcluded(List<Map<String, String>> entries, Long excludeId) {
+        if (excludeId == null) {
+            return new ArrayList<>(entries);
+        }
+        List<Map<String, String>> out = new ArrayList<>();
+        for (Map<String, String> e : entries) {
+            String idStr = e.get("id");
+            if (idStr == null) {
+                out.add(e);
+                continue;
+            }
+            Long id = Long.valueOf(idStr);
+            if (id < excludeId) {
+                out.add(e);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Truncates over-long single messages and drops oldest messages until the total stays under the
+     * character budget, always retaining the most recent turn.
+     */
+    private List<Map<String, String>> applyBudget(List<Map<String, String>> entries, int safeLimit) {
+        List<Map<String, String>> list = new ArrayList<>(entries.size());
+        long total = 0;
+        for (Map<String, String> e : entries) {
+            String content = e.get("content");
+            if (content == null) content = "";
+            if (content.length() > MAX_SINGLE_MESSAGE_CHARS) {
+                content = content.substring(0, MAX_SINGLE_MESSAGE_CHARS) + "…";
+                e.put("content", content);
+            }
+            total += content.length();
+            list.add(e);
+        }
+        while (total > HISTORY_CHAR_BUDGET && list.size() > 1) {
+            String dropped = list.remove(0).get("content");
+            total -= dropped == null ? 0 : dropped.length();
+        }
+        if (list.size() > safeLimit) {
+            list = new ArrayList<>(list.subList(list.size() - safeLimit, list.size()));
+        }
+        return list;
     }
 
     private List<Message> toSpringMessages(List<Map<String, String>> pairs) {

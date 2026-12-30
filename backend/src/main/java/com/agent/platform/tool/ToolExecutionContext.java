@@ -8,6 +8,8 @@ import reactor.core.publisher.Sinks;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -22,6 +24,8 @@ public class ToolExecutionContext {
     private final Sinks.Many<ServerSentEvent<Object>> sink;
     private final List<ToolCallRecord> toolCalls = new CopyOnWriteArrayList<>();
     private final List<HybridSearchFusion.FusedHit> citations = new CopyOnWriteArrayList<>();
+    /** Approval ids currently suspended in this turn (removed as soon as the decision resolves). */
+    private final Set<String> pendingApprovalIds = ConcurrentHashMap.newKeySet();
 
     public ToolExecutionContext(Long userId, Long sessionId, String traceId,
                                 Sinks.Many<ServerSentEvent<Object>> sink) {
@@ -36,6 +40,19 @@ public class ToolExecutionContext {
     public String getTraceId() { return traceId; }
     public List<ToolCallRecord> getToolCalls() { return toolCalls; }
     public List<HybridSearchFusion.FusedHit> getCitations() { return citations; }
+    public Set<String> getPendingApprovalIds() { return pendingApprovalIds; }
+
+    public void addApprovalId(String approvalId) {
+        if (approvalId != null) {
+            pendingApprovalIds.add(approvalId);
+        }
+    }
+
+    public void removeApprovalId(String approvalId) {
+        if (approvalId != null) {
+            pendingApprovalIds.remove(approvalId);
+        }
+    }
 
     public void emit(String eventName, Object data) {
         sink.tryEmitNext(ServerSentEvent.builder()
