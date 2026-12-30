@@ -56,6 +56,8 @@ jobs:
           cp .env.example .env
           docker compose -f docker-compose.yml config -q
           rm -f .env
+      - name: Cross-check API / route / SSE contracts
+        run: node scripts/check-contracts.mjs --strict
 
   env-config-guard:
     runs-on: ubuntu-latest
