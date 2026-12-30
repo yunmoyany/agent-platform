@@ -50,15 +50,25 @@ const COMPOSE_MATCH_RE = /\$\{([A-Z0-9_]+)(?::\-?([^}]*))?\}/;
 
 // 已知基础设施类环境变量（compose 注入但不属于业务配置，不算错位）
 const INFRA_ENV_KEYS = new Set(['TZ', 'JAVA_OPTS']);
-// 敏感凭证类变量名（密码 / 密钥 / API Key / JWT 签名密钥 / 加密主密钥）
-const SECRET_NAME_RE = /PASSWORD|SECRET|API_KEY|CRYPTO|(?:^|_)JWT_SECRET/i;
-// 看起来像密钥名但实际是数值/开关/端点等非敏感配置，需排除
-const NON_SECRET_SUFFIX_RE = /SECONDS|TIMEOUT|PORT|DIMENSION|MODEL|ENABLED|URL|DIR|COLLECTION|SIZE|LIMIT|DB$|BATCH|THRESHOLD|TTL|MAX_|EXPIRATION|EXPIRE|^REDIS_DB/i;
+// 敏感凭证类变量名（密码 / 密钥 / API Key / JWT 签名密钥 / 加密主密钥 / 令牌 / 凭证）
+// 注意：API_KEY 必须保留命中，不可放行；仅凭 KEY 子串不放行
+const SECRET_NAME_RE = /PASSWORD|SECRET|API_KEY|CRYPTO|TOKEN|CREDENTIAL/i;
+// 明确非密钥的开关 / 数值参数（名称维度白名单排除）：
+// 布尔开关（ENFORCE_*、*_ENABLED、*_FAIL_OPEN）与秒数 / 限流 / 端口 / 模型等数值参数
+const NON_SECRET_NAME_RE = /^ENFORCE_|_ENABLED$|_FAIL_OPEN$|_TIMEOUT_SECONDS$|_EXPIRATION_SECONDS$|_PER_MINUTE$|_SECONDS$|_TIMEOUT$|_PORT$|_DIMENSION$|_MODEL$|_URL$|_DIR$|_COLLECTION$|_SIZE$|_LIMIT$|_DB$|_BATCH$|_THRESHOLD$|_TTL$|_MAX_|_EXPIRATION$|_EXPIRE$|^REDIS_DB/i;
+// 值维度：布尔字面量 true/false、纯整数一律视为非敏感配置（双重保护，避免开关变量被误判为密钥）
+const BOOL_VALUE_RE = /^(true|false)$/i;
+const INT_VALUE_RE = /^-?\d+$/;
 // 明显弱密码特征
 const WEAK_VALUE_RE = /^(123456|password|admin123|root|changeme|12345678)$/i;
 
 function isSecretVar(name) {
-  return SECRET_NAME_RE.test(name) && !NON_SECRET_SUFFIX_RE.test(name);
+  return SECRET_NAME_RE.test(name) && !NON_SECRET_NAME_RE.test(name);
+}
+
+/** 默认值是否为非敏感字面量（布尔开关 / 纯整数），不参与密钥扫描 */
+function isNonSensitiveValue(def) {
+  return BOOL_VALUE_RE.test(def) || INT_VALUE_RE.test(def);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +481,7 @@ function scanWeakSecrets(source, map) {
     if (def === undefined || def === null || def === '') continue;
     if (!isSecretVar(name)) continue;
     if (/\$\{/.test(def)) continue; // 嵌套占位符（如 ${RERANK_API_KEY:${EMBEDDING_API_KEY:}}），非真实字面量
+    if (isNonSensitiveValue(def)) continue; // 布尔开关 / 纯整数参数，非密钥
     const weak = WEAK_VALUE_RE.test(def);
     const where = `${source}:${entry.lines ? entry.lines[0] : entry.line}`;
     if (weak) {
