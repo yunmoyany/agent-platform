@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -137,6 +138,19 @@ class HistoryRaceCleanupRedteamTest {
             hashStore.clear();
             return null;
         }).when(redis).delete(anyString());
+
+        // Fake value-ops for the per-session cache generation (epoch) counter.
+        Map<Object, Object> valueStore = new HashMap<>();
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(valueOps);
+        when(valueOps.get(anyString())).thenAnswer(inv -> valueStore.get(inv.getArgument(0)));
+        when(valueOps.increment(anyString())).thenAnswer(inv -> {
+            String key = inv.getArgument(0);
+            long cur = valueStore.containsKey(key) ? Long.parseLong((String) valueStore.get(key)) : 0L;
+            long next = cur + 1;
+            valueStore.put(key, String.valueOf(next));
+            return next;
+        });
 
         List<AiMessage> oldRows = new ArrayList<>();
         for (long i = 1; i <= 7; i++) {
