@@ -1,6 +1,7 @@
 package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
+import com.agent.platform.common.ErrorTextSanitizer;
 import com.agent.platform.common.TraceIdFilter;
 import com.agent.platform.dto.ChatRequest;
 import com.agent.platform.entity.AiAgent;
@@ -104,7 +105,7 @@ public class ChatService {
                 return assembleStream(userId, req);
             } catch (BusinessException be) {
                 log.warn("Chat assembly rejected [code={}]: {}", be.getErrorCode().getCode(), be.getMessage());
-                return Flux.just(buildErrorEvent(be.getErrorCode().getCode(), be.getMessage()));
+                return Flux.just(buildErrorEvent(be.getErrorCode().getCode(), friendlyErrorMessage(be)));
             } catch (Exception e) {
                 log.error("Chat assembly failed: {}", e.getMessage(), e);
                 return Flux.just(buildErrorEvent(5001, "模型请求异常，请稍后重试"));
@@ -287,14 +288,20 @@ public class ChatService {
     }
 
     String friendlyErrorMessage(Throwable err) {
-        if (err instanceof java.util.concurrent.TimeoutException) {
+        if (err == null) {
+            return "模型请求异常";
+        }
+        Throwable t = (err instanceof java.util.concurrent.CompletionException && err.getCause() != null)
+                ? err.getCause() : err;
+        if (t instanceof java.util.concurrent.TimeoutException
+                || (t.getClass().getSimpleName() != null && t.getClass().getSimpleName().contains("Timeout"))) {
             return "模型响应超时，请稍后重试";
         }
-        String simple = err.getClass().getSimpleName();
-        if (simple != null && simple.contains("Timeout")) {
-            return "模型响应超时，请稍后重试";
+        if (t instanceof BusinessException be) {
+            return ErrorTextSanitizer.scrubSensitive(be.getMessage(), "模型请求异常");
         }
-        return err.getMessage() == null ? "模型请求异常" : err.getMessage();
+        // Generic network / HTTP / provider exceptions can embed internal hosts, ports, URLs with API keys, etc.
+        return "模型请求异常";
     }
 
     /**
