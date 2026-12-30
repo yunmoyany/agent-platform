@@ -11,10 +11,12 @@
 .idea/
 .vscode/
 
-# Local build leftovers
+# Local dependency tree and compiled leftovers.
+# NOTE: build artifact dirs (backend/target, frontend/dist) are deliberately NOT
+# excluded here: prebuilt Dockerfiles COPY those locally packaged artifacts.
+# When the build context is ./backend or ./frontend, the per-directory
+# .dockerignore applies instead (see backend/.dockerignore and frontend/.dockerignore).
 node_modules/
-dist/
-target/
 *.class
 
 # Runtime uploads and logs
