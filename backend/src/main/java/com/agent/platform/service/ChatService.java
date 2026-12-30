@@ -1,5 +1,6 @@
 package com.agent.platform.service;
 
+import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.TraceIdFilter;
 import com.agent.platform.dto.ChatRequest;
 import com.agent.platform.entity.AiAgent;
@@ -31,6 +32,7 @@ import reactor.core.scheduler.Schedulers;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.time.Duration;
 
 /**
  * Full-lifecycle Agent Chat Orchestrator:
@@ -54,6 +56,10 @@ public class ChatService {
     private final HitlApprovalService hitlApprovalService;
     private final AgentTools agentTools;
     private final ObjectMapper objectMapper;
+    private final SessionTurnLockRegistry turnLockRegistry;
+
+    /** Maximum wait for any model response chunk before the stream is terminated as a timeout. */
+    private static final Duration MODEL_RESPONSE_TIMEOUT = Duration.ofSeconds(180);
 
     public ChatService(AgentService agentService,
                        ModelProviderService providerService,
@@ -64,7 +70,8 @@ public class ChatService {
                        ToolLogService toolLogService,
                        HitlApprovalService hitlApprovalService,
                        AgentTools agentTools,
-                       ObjectMapper objectMapper) {
+                       ObjectMapper objectMapper,
+                       SessionTurnLockRegistry turnLockRegistry) {
         this.agentService = agentService;
         this.providerService = providerService;
         this.chatModelFactory = chatModelFactory;
@@ -75,9 +82,27 @@ public class ChatService {
         this.hitlApprovalService = hitlApprovalService;
         this.agentTools = agentTools;
         this.objectMapper = objectMapper;
+        this.turnLockRegistry = turnLockRegistry;
     }
 
     public Flux<ServerSentEvent<Object>> chatStream(Long userId, ChatRequest req) {
+        // Defer all assembly/subscription to subscription time so a BusinessException or any
+        // assembly failure becomes a single SSE `error` event instead of a synchronous MVC exception.
+        // Bean Validation of the request body still fails earlier at the Controller `@Valid` layer.
+        return Flux.defer(() -> {
+            try {
+                return assembleStream(userId, req);
+            } catch (BusinessException be) {
+                log.warn("Chat assembly rejected [code={}]: {}", be.getErrorCode().getCode(), be.getMessage());
+                return Flux.just(buildErrorEvent(be.getErrorCode().getCode(), be.getMessage()));
+            } catch (Exception e) {
+                log.error("Chat assembly failed: {}", e.getMessage(), e);
+                return Flux.just(buildErrorEvent(5001, "模型请求异常，请稍后重试"));
+            }
+        });
+    }
+
+    private Flux<ServerSentEvent<Object>> assembleStream(Long userId, ChatRequest req) {
         String traceId = MDC.get(TraceIdFilter.TRACE_ID_KEY);
         if (traceId == null) traceId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         final String finalTraceId = traceId;
@@ -99,134 +124,167 @@ public class ChatService {
         }
         final Long sessionId = session.getId();
 
-        // 3. Create reactive SSE sink & per-turn observability context BEFORE assembling tools/client.
-        //    Any assembly failure (unknown provider, missing API key, unreachable MCP) then aborts before
-        //    the user message is persisted, avoiding orphan user messages with no assistant reply.
-        Sinks.Many<ServerSentEvent<Object>> sink = Sinks.many().unicast().onBackpressureBuffer();
-        ToolExecutionContext ctx = new ToolExecutionContext(userId, sessionId, finalTraceId, sink);
-
-        List<ToolCallback> callbacks = buildTurnTools(userId, agent, ctx);
-        ChatClient chatClient = chatModelFactory.createChatClient(provider, effectiveModel, agent.getTemperature());
-
-        // 4. Persist current user message & load strictly PRIOR history (fixes v1 duplicate user message bug!)
-        AiMessage userMsg = historyService.appendUserMessage(userId, sessionId, req.getMessage(), agent.getId(), effectiveModel);
-        int maxHistory = agent.getMaxHistory() == null ? 20 : agent.getMaxHistory();
-        List<Message> history = historyService.buildHistory(sessionId, maxHistory, userMsg.getId());
-
-        // Immediately emit `meta` so frontend syncs sessionId & model cleanly
-        Map<String, Object> meta = new LinkedHashMap<>();
-        meta.put("sessionId", sessionId);
-        meta.put("agentId", agent.getId());
-        meta.put("agentName", agent.getName());
-        meta.put("model", effectiveModel);
-        meta.put("provider", provider.getName());
-        meta.put("traceId", finalTraceId);
-        ctx.emit("meta", meta);
-
-        StringBuilder fullText = new StringBuilder();
-        AtomicInteger promptTokens = new AtomicInteger(0);
-        AtomicInteger completionTokens = new AtomicInteger(0);
-
-        ChatClient.ChatClientRequestSpec promptSpec = chatClient.prompt();
-        if (agent.getSystemPrompt() != null && !agent.getSystemPrompt().isBlank()) {
-            promptSpec.system(agent.getSystemPrompt());
-        }
-        if (!history.isEmpty()) {
-            promptSpec.messages(history);
-        }
-        promptSpec.user(req.getMessage());
-        if (!callbacks.isEmpty()) {
-            promptSpec.toolCallbacks(callbacks);
+        // 3. Reentrancy guard: another turn on the same session is still streaming.
+        if (!turnLockRegistry.tryAcquire(userId, sessionId)) {
+            return Flux.just(buildErrorEvent(
+                    SessionTurnLockRegistry.TURN_IN_PROGRESS_CODE, "当前会话正在生成回复，请稍后再试"));
         }
 
-        // Run model stream on boundedElastic so blocking tool/HTTP calls never stall event loop
-        Flux<ChatResponse> modelFlux = promptSpec.stream().chatResponse().subscribeOn(Schedulers.boundedElastic());
-        AtomicBoolean finalized = new AtomicBoolean(false);
+        try {
+            // 4. Create reactive SSE sink & per-turn observability context BEFORE assembling tools/client.
+            Sinks.Many<ServerSentEvent<Object>> sink = Sinks.many().unicast().onBackpressureBuffer();
+            ToolExecutionContext ctx = new ToolExecutionContext(userId, sessionId, finalTraceId, sink);
 
-        Disposable upstream = modelFlux.subscribe(
-                chatResp -> {
-                    if (chatResp.getMetadata() != null && chatResp.getMetadata().getUsage() != null) {
-                        Usage usage = chatResp.getMetadata().getUsage();
-                        if (usage.getPromptTokens() != null && usage.getPromptTokens() > 0) {
-                            promptTokens.set(usage.getPromptTokens());
-                        }
-                        if (usage.getCompletionTokens() != null && usage.getCompletionTokens() > 0) {
-                            completionTokens.set(usage.getCompletionTokens());
-                        }
-                    }
-                    if (chatResp.getResult() != null && chatResp.getResult().getOutput() != null) {
-                        String delta = chatResp.getResult().getOutput().getText();
-                        if (delta != null && !delta.isEmpty()) {
-                            fullText.append(delta);
-                            ctx.emit("token", Map.of("content", delta));
-                        }
-                    }
-                },
-                err -> {
-                    if (!finalized.compareAndSet(false, true)) return;
-                    cancelPendingApproval(ctx);
-                    long latency = System.currentTimeMillis() - startMs;
-                    String msg = err.getMessage() == null ? "模型请求异常" : err.getMessage();
-                    log.error("Chat stream error [session={}, trace={}]: {}", sessionId, finalTraceId, msg);
-                    String persistedText = !fullText.isEmpty() ? fullText.toString() : ("抱歉，请求失败: " + msg);
-                    AiMessage saved = historyService.appendAssistantMessage(userId, sessionId, persistedText,
-                            toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
-                            promptTokens.get(), completionTokens.get(), latency);
-                    if (saved != null) {
-                        toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
-                    }
-                    ctx.emit("error", Map.of("code", 5001, "message", msg));
-                    sink.tryEmitComplete();
-                },
-                () -> {
-                    if (!finalized.compareAndSet(false, true)) return;
-                    long latency = System.currentTimeMillis() - startMs;
-                    int pTok = promptTokens.get();
-                    int cTok = completionTokens.get();
-                    // Fallback token estimate if provider omits stream usage
-                    if (pTok == 0 && cTok == 0) {
-                        pTok = Math.max(1, req.getMessage().length() / 2);
-                        cTok = Math.max(1, fullText.length() / 2);
-                    }
-                    AiMessage saved = historyService.appendAssistantMessage(
-                            userId, sessionId, fullText.toString(),
-                            toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
-                            pTok, cTok, latency);
-                    if (saved != null) {
-                        toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
-                    }
+            List<ToolCallback> callbacks = buildTurnTools(userId, agent, ctx);
+            ChatClient chatClient = chatModelFactory.createChatClient(provider, effectiveModel, agent.getTemperature());
 
-                    Map<String, Object> donePayload = new LinkedHashMap<>();
-                    donePayload.put("sessionId", sessionId);
-                    donePayload.put("messageId", saved == null ? null : saved.getId());
-                    donePayload.put("promptTokens", pTok);
-                    donePayload.put("completionTokens", cTok);
-                    donePayload.put("totalTokens", pTok + cTok);
-                    donePayload.put("latencyMs", latency);
-                    ctx.emit("done", donePayload);
-                    sink.tryEmitComplete();
-                }
-        );
+            // 5. Persist current user message & load strictly PRIOR history
+            AiMessage userMsg = historyService.appendUserMessage(userId, sessionId, req.getMessage(), agent.getId(), effectiveModel);
+            int maxHistory = agent.getMaxHistory() == null ? 20 : agent.getMaxHistory();
+            List<Message> history = historyService.buildHistory(sessionId, maxHistory, userMsg.getId());
 
-        // Cancel upstream LLM stream & interrupt any suspended HITL thread when the SSE client disconnects
-        return sink.asFlux().doOnCancel(() -> {
-            cancelPendingApproval(ctx);
-            upstream.dispose();
-            if (finalized.compareAndSet(false, true)) {
-                long latency = System.currentTimeMillis() - startMs;
-                log.info("SSE client disconnected; disposed upstream stream [session={}, trace={}, partialChars={}]",
-                        sessionId, finalTraceId, fullText.length());
-                if (!fullText.isEmpty() || !ctx.getToolCalls().isEmpty()) {
-                    AiMessage saved = historyService.appendAssistantMessage(
-                            userId, sessionId, fullText.toString(),
-                            toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
-                            promptTokens.get(), completionTokens.get(), latency);
-                    if (saved != null) {
-                        toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
-                    }
-                }
+            // Immediately emit `meta` so frontend syncs sessionId & model cleanly
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("sessionId", sessionId);
+            meta.put("agentId", agent.getId());
+            meta.put("agentName", agent.getName());
+            meta.put("model", effectiveModel);
+            meta.put("provider", provider.getName());
+            meta.put("traceId", finalTraceId);
+            ctx.emit("meta", meta);
+
+            StringBuilder fullText = new StringBuilder();
+            AtomicInteger promptTokens = new AtomicInteger(0);
+            AtomicInteger completionTokens = new AtomicInteger(0);
+
+            ChatClient.ChatClientRequestSpec promptSpec = chatClient.prompt();
+            if (agent.getSystemPrompt() != null && !agent.getSystemPrompt().isBlank()) {
+                promptSpec.system(agent.getSystemPrompt());
             }
-        });
+            if (!history.isEmpty()) {
+                promptSpec.messages(history);
+            }
+            promptSpec.user(req.getMessage());
+            if (!callbacks.isEmpty()) {
+                promptSpec.toolCallbacks(callbacks);
+            }
+
+            // Run model stream on boundedElastic so blocking tool/HTTP calls never stall event loop;
+            // terminate the turn if no response chunk arrives within the hang timeout.
+            Flux<ChatResponse> modelFlux = promptSpec.stream().chatResponse()
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .timeout(MODEL_RESPONSE_TIMEOUT);
+            AtomicBoolean finalized = new AtomicBoolean(false);
+
+            Disposable upstream = modelFlux.subscribe(
+                    chatResp -> {
+                        if (chatResp.getMetadata() != null && chatResp.getMetadata().getUsage() != null) {
+                            Usage usage = chatResp.getMetadata().getUsage();
+                            if (usage.getPromptTokens() != null && usage.getPromptTokens() > 0) {
+                                promptTokens.set(usage.getPromptTokens());
+                            }
+                            if (usage.getCompletionTokens() != null && usage.getCompletionTokens() > 0) {
+                                completionTokens.set(usage.getCompletionTokens());
+                            }
+                        }
+                        if (chatResp.getResult() != null && chatResp.getResult().getOutput() != null) {
+                            String delta = chatResp.getResult().getOutput().getText();
+                            if (delta != null && !delta.isEmpty()) {
+                                fullText.append(delta);
+                                ctx.emit("token", Map.of("content", delta));
+                            }
+                        }
+                    },
+                    err -> {
+                        if (!finalized.compareAndSet(false, true)) return;
+                        cancelPendingApproval(ctx);
+                        long latency = System.currentTimeMillis() - startMs;
+                        String msg = friendlyErrorMessage(err);
+                        log.error("Chat stream error [session={}, trace={}]: {}", sessionId, finalTraceId, msg);
+                        String persistedText = !fullText.isEmpty() ? fullText.toString() : ("抱歉，请求失败: " + msg);
+                        AiMessage saved = historyService.appendAssistantMessage(userId, sessionId, persistedText,
+                                toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
+                                promptTokens.get(), completionTokens.get(), latency);
+                        if (saved != null) {
+                            toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
+                        }
+                        ctx.emit("error", Map.of("code", 5001, "message", msg));
+                        sink.tryEmitComplete();
+                    },
+                    () -> {
+                        if (!finalized.compareAndSet(false, true)) return;
+                        long latency = System.currentTimeMillis() - startMs;
+                        int pTok = promptTokens.get();
+                        int cTok = completionTokens.get();
+                        // Fallback token estimate if provider omits stream usage
+                        if (pTok == 0 && cTok == 0) {
+                            pTok = Math.max(1, req.getMessage().length() / 2);
+                            cTok = Math.max(1, fullText.length() / 2);
+                        }
+                        AiMessage saved = historyService.appendAssistantMessage(
+                                userId, sessionId, fullText.toString(),
+                                toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
+                                pTok, cTok, latency);
+                        if (saved != null) {
+                            toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
+                        }
+
+                        Map<String, Object> donePayload = new LinkedHashMap<>();
+                        donePayload.put("sessionId", sessionId);
+                        donePayload.put("messageId", saved == null ? null : saved.getId());
+                        donePayload.put("promptTokens", pTok);
+                        donePayload.put("completionTokens", cTok);
+                        donePayload.put("totalTokens", pTok + cTok);
+                        donePayload.put("latencyMs", latency);
+                        ctx.emit("done", donePayload);
+                        sink.tryEmitComplete();
+                    }
+            );
+
+            // doFinally releases the turn lock on complete / error / cancel (all three paths).
+            return sink.asFlux()
+                    .doFinally(sig -> turnLockRegistry.release(userId, sessionId))
+                    .doOnCancel(() -> {
+                        cancelPendingApproval(ctx);
+                        upstream.dispose();
+                        if (finalized.compareAndSet(false, true)) {
+                            long latency = System.currentTimeMillis() - startMs;
+                            log.info("SSE client disconnected; disposed upstream stream [session={}, trace={}, partialChars={}]",
+                                    sessionId, finalTraceId, fullText.length());
+                            if (!fullText.isEmpty() || !ctx.getToolCalls().isEmpty()) {
+                                AiMessage saved = historyService.appendAssistantMessage(
+                                        userId, sessionId, fullText.toString(),
+                                        toJsonSafe(ctx.getToolCalls()), toJsonSafe(ctx.getCitations()),
+                                        promptTokens.get(), completionTokens.get(), latency);
+                                if (saved != null) {
+                                    toolLogService.backfillMessageId(userId, sessionId, finalTraceId, saved.getId());
+                                }
+                            }
+                        }
+                    });
+        } catch (RuntimeException e) {
+            // Assembly failed after acquiring the lock: release it before the defer layer turns it into an error event.
+            turnLockRegistry.release(userId, sessionId);
+            throw e;
+        }
+    }
+
+    private ServerSentEvent<Object> buildErrorEvent(int code, String message) {
+        return ServerSentEvent.builder()
+                .event("error")
+                .data(Map.of("code", code, "message", message))
+                .build();
+    }
+
+    String friendlyErrorMessage(Throwable err) {
+        if (err instanceof java.util.concurrent.TimeoutException) {
+            return "模型响应超时，请稍后重试";
+        }
+        String simple = err.getClass().getSimpleName();
+        if (simple != null && simple.contains("Timeout")) {
+            return "模型响应超时，请稍后重试";
+        }
+        return err.getMessage() == null ? "模型请求异常" : err.getMessage();
     }
 
     /**
