@@ -283,6 +283,15 @@
         <el-form-item label="Endpoint URL" required>
           <el-input v-model="mForm.endpointUrl" placeholder="http://.../sse 或 https://.../mcp" />
         </el-form-item>
+        <el-form-item label="自定义请求头（JSON，可选）">
+          <el-input
+            v-model="mForm.headersText"
+            type="textarea"
+            :rows="4"
+            placeholder='{"Authorization": "Bearer ...", "X-Api-Key": "..."}'
+          />
+          <div class="chip-hint">`******` 为已保存的密钥掩码，保持不变将保留原凭证；填入新值则更新。敏感请求头不会明文回显。</div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="mDialog = false">取消</el-button>
@@ -340,7 +349,43 @@ const mForm = reactive({
   transportType: 'SSE',
   endpointUrl: '',
   enabled: true,
+  headersText: '',
 })
+
+/**
+ * 将后端返回的 headers Map（敏感值已是 `******` 掩码）序列化为表单 JSON 文本。
+ * 不做任何明文还原；null/空/非对象输入降级为空串。
+ */
+function serializeMcpHeaders(headers) {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return ''
+  const entries = Object.entries(headers).filter(([, v]) => v != null)
+  if (!entries.length) return ''
+  return JSON.stringify(Object.fromEntries(entries), null, 2)
+}
+
+/**
+ * 解析表单中的 headers JSON 文本。
+ * - 空文本：返回 headers=undefined（提交时省略字段，后端按缺省/空整图保留已存凭证）；
+ * - 合法对象：值统一转字符串；非法 JSON / 非对象：返回错误提示，不发请求。
+ */
+function parseMcpHeadersText(text) {
+  const raw = (text || '').trim()
+  if (!raw) return { ok: true, headers: undefined }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { ok: false, message: '自定义请求头不是合法 JSON，请检查后再保存' }
+  }
+  if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, message: '自定义请求头需为 JSON 对象，例如 {"Content-Type": "application/json"}' }
+  }
+  const headers = {}
+  for (const [k, v] of Object.entries(parsed)) {
+    headers[k] = v == null ? '' : String(v)
+  }
+  return { ok: true, headers }
+}
 
 const FEATURED_TYPES = ['DEEPSEEK', 'DASHSCOPE', 'MOONSHOT', 'OPENAI', 'OLLAMA']
 
@@ -550,10 +595,11 @@ function openMcpModal(row) {
       transportType: row.transportType || 'SSE',
       endpointUrl: row.endpointUrl,
       enabled: row.enabled,
+      headersText: serializeMcpHeaders(row.headers),
     })
   } else {
     mEditId.value = null
-    Object.assign(mForm, { name: '', description: '', transportType: 'SSE', endpointUrl: '', enabled: true })
+    Object.assign(mForm, { name: '', description: '', transportType: 'SSE', endpointUrl: '', enabled: true, headersText: '' })
   }
   mDialog.value = true
 }
@@ -565,6 +611,11 @@ async function saveMcp() {
     ElMessage.warning(check.message)
     return
   }
+  const headersParsed = parseMcpHeadersText(mForm.headersText)
+  if (!headersParsed.ok) {
+    ElMessage.warning(headersParsed.message)
+    return
+  }
   const payload = {
     name: mForm.name.trim(),
     description: (mForm.description || '').trim(),
@@ -572,6 +623,8 @@ async function saveMcp() {
     endpointUrl: mForm.endpointUrl.trim(),
     enabled: mForm.enabled !== false,
   }
+  // 空文本省略 headers 字段：后端对缺省/空整图保留已存凭证；掩码值原样回传由后端回填原值。
+  if (headersParsed.headers !== undefined) payload.headers = headersParsed.headers
   savingMcp.value = true
   try {
     if (mEditId.value) await request.put(`/mcp/${mEditId.value}`, payload)
