@@ -9,6 +9,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
@@ -18,6 +19,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.definition.DefaultToolDefinition;
 import org.springframework.ai.tool.definition.ToolDefinition;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.io.BufferedReader;
@@ -48,22 +51,41 @@ import java.util.concurrent.*;
 @Service
 public class McpClientService {
 
-    private static final int MAX_SSE_SESSIONS = 64;
-    private static final long SESSION_IDLE_MS = 10 * 60_000L;
     private static final Set<String> SUPPORTED_TRANSPORTS = Set.of("SSE", "STREAMABLE_HTTP");
 
     private final McpServerMapper mcpServerMapper;
     private final ObjectMapper objectMapper;
+
+    /** Max pooled SSE sessions (global bounded pool). Beyond this cap the LRU session is evicted. */
+    private final int maxSessions;
+    /** Idle session TTL in milliseconds; expired sessions are closed and removed. */
+    private final long idleTimeoutMs;
+
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
-    /** Reusable SSE sessions keyed by MCP server id. */
-    private final ConcurrentHashMap<Long, SseSession> sseSessions = new ConcurrentHashMap<>();
+    /**
+     * Reusable SSE sessions keyed by composite {@code userId:serverId}. The userId dimension keeps
+     * private server configurations strictly per-tenant: even if ids were ever reused, sessions are
+     * never shared across users.
+     */
+    private final ConcurrentHashMap<String, SseSession> sseSessions = new ConcurrentHashMap<>();
 
+    /** Backward-compatible constructor used by existing unit tests; applies safe defaults. */
     public McpClientService(McpServerMapper mcpServerMapper, ObjectMapper objectMapper) {
+        this(mcpServerMapper, objectMapper, 64, 300_000L);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public McpClientService(McpServerMapper mcpServerMapper,
+                            ObjectMapper objectMapper,
+                            @Value("${app.mcp.pool.max-sessions:64}") int maxSessions,
+                            @Value("${app.mcp.pool.idle-timeout-seconds:300}") long idleTimeoutSeconds) {
         this.mcpServerMapper = mcpServerMapper;
         this.objectMapper = objectMapper;
+        this.maxSessions = Math.max(1, maxSessions);
+        this.idleTimeoutMs = Math.max(100L, idleTimeoutSeconds * 1_000L);
     }
 
     public List<McpServerVO> listForUser(Long userId) {
@@ -85,7 +107,7 @@ public class McpClientService {
 
     public McpServerVO update(Long userId, Long id, SaveMcpReq req) {
         AiMcpServer s = requireOwned(userId, id);
-        invalidateSession(s.getId());
+        invalidateSession(s);
         applyFields(s, req);
         mcpServerMapper.updateById(s);
         return toVO(s);
@@ -93,7 +115,7 @@ public class McpClientService {
 
     public void delete(Long userId, Long id) {
         AiMcpServer s = requireOwned(userId, id);
-        invalidateSession(s.getId());
+        invalidateSession(s);
         mcpServerMapper.deleteById(s.getId());
     }
 
@@ -283,33 +305,45 @@ public class McpClientService {
             return future.get(15, TimeUnit.SECONDS);
         } catch (Exception e) {
             // Session is broken: evict and close it so the next call rebuilds a fresh one.
-            invalidateSession(server.getId());
+            invalidateSession(server);
             throw e;
         } finally {
             session.pending.remove(reqId);
         }
     }
 
-    private SseSession getOrCreateSseSession(AiMcpServer server, Map<String, String> headers) throws Exception {
+    /** Composite pool key: tenant (userId) + server id, preventing cross-user session reuse. */
+    String poolKey(AiMcpServer server) {
+        Long uid = server.getUserId();
+        return (uid == null ? "anon" : uid) + ":" + server.getId();
+    }
+
+    SseSession getOrCreateSseSession(AiMcpServer server, Map<String, String> headers) throws Exception {
         evictIdleSessions();
-        SseSession cached = sseSessions.get(server.getId());
+        String key = poolKey(server);
+        SseSession cached = sseSessions.get(key);
         if (cached != null && !cached.closed) {
             cached.touch();
             return cached;
         }
         synchronized (sseSessions) {
-            cached = sseSessions.get(server.getId());
+            cached = sseSessions.get(key);
             if (cached != null && !cached.closed) {
                 cached.touch();
                 return cached;
             }
+            trimToCap();
             SseSession fresh = openSseSession(server, headers);
-            sseSessions.put(server.getId(), fresh);
+            sseSessions.put(key, fresh);
             return fresh;
         }
     }
 
-    private SseSession openSseSession(AiMcpServer server, Map<String, String> headers) throws Exception {
+    /**
+     * Opens the SSE transport and performs the initialize handshake. Protected so tests can supply
+     * a stubbed session without any real network I/O.
+     */
+    protected SseSession openSseSession(AiMcpServer server, Map<String, String> headers) throws Exception {
         SseSession session = new SseSession(server.getId(), server.getEndpointUrl(), headers);
         HttpRequest.Builder sseReq = HttpRequest.newBuilder(URI.create(server.getEndpointUrl()))
                 .timeout(Duration.ofSeconds(25))
@@ -382,29 +416,74 @@ public class McpClientService {
         }
     }
 
-    private void evictIdleSessions() {
+    /** Closes and removes sessions idle beyond the configured TTL. Called lazily on borrow and by the sweeper. */
+    void evictIdleSessions() {
         long now = System.currentTimeMillis();
         sseSessions.entrySet().removeIf(e -> {
-            boolean idle = now - e.getValue().lastActive > SESSION_IDLE_MS;
-            if (idle) e.getValue().close();
+            boolean idle = now - e.getValue().lastActive > idleTimeoutMs;
+            if (idle) safeClose(e.getValue());
             return idle;
         });
-        if (sseSessions.size() > MAX_SSE_SESSIONS) {
-            sseSessions.entrySet().stream()
-                    .sorted(Comparator.comparingLong(e -> e.getValue().lastActive))
-                    .limit(sseSessions.size() - MAX_SSE_SESSIONS)
-                    .forEach(e -> {
-                        e.getValue().close();
-                        sseSessions.remove(e.getKey());
-                    });
+    }
+
+    /** LRU trim: when the pool exceeds {@link #maxSessions}, evict the least recently used sessions first. */
+    private void trimToCap() {
+        while (sseSessions.size() >= maxSessions) {
+            Map.Entry<String, SseSession> oldest = sseSessions.entrySet().stream()
+                    .min(Comparator.comparingLong(e -> e.getValue().lastActive))
+                    .orElse(null);
+            if (oldest == null) {
+                break;
+            }
+            SseSession removed = sseSessions.remove(oldest.getKey());
+            if (removed != null) {
+                safeClose(removed);
+            }
         }
     }
 
-    private void invalidateSession(Long serverId) {
-        SseSession session = sseSessions.remove(serverId);
-        if (session != null) {
-            session.close();
+    /** Background sweeper: reclaim idle sessions so stale SSE connections do not pile up. */
+    @Scheduled(fixedDelayString = "${app.mcp.pool.sweep-interval-seconds:60}000")
+    public void sweepIdleSessions() {
+        try {
+            evictIdleSessions();
+        } catch (Exception e) {
+            log.warn("MCP idle session sweeper failed: {}", e.getMessage());
         }
+    }
+
+    /** Removes and closes the cached session for this server (composite tenant key). */
+    void invalidateSession(AiMcpServer server) {
+        SseSession session = sseSessions.remove(poolKey(server));
+        if (session != null) {
+            safeClose(session);
+        }
+    }
+
+    /** Close a session without letting one failure suppress the rest of the pool shutdown. */
+    private void safeClose(SseSession session) {
+        try {
+            session.close();
+        } catch (Exception e) {
+            log.warn("Failed to close MCP SSE session: {}", e.getMessage());
+        }
+    }
+
+    /** Releases every pooled session on application shutdown. */
+    @PreDestroy
+    public void shutdownAll() {
+        sseSessions.forEach((key, session) -> safeClose(session));
+        sseSessions.clear();
+    }
+
+    /** Pool size snapshot for tests / diagnostics. */
+    int poolSize() {
+        return sseSessions.size();
+    }
+
+    boolean isSessionClosed(String key) {
+        SseSession s = sseSessions.get(key);
+        return s == null || s.isClosed();
     }
 
     private void postJsonRpc(String url, Map<String, String> headers, Map<String, Object> payload) throws Exception {
@@ -510,8 +589,8 @@ public class McpClientService {
         return s.length() <= max ? s : s.substring(0, max) + "...";
     }
 
-    /** Reusable cached SSE session state. */
-    private static final class SseSession {
+    /** Reusable cached SSE session state (package-private for pool governance tests). */
+    static final class SseSession {
         final Long serverId;
         final String sseUrl;
         final Map<String, String> headers;
@@ -523,6 +602,14 @@ public class McpClientService {
         volatile long lastActive = System.currentTimeMillis();
         HttpResponse<InputStream> response;
         BufferedReader bufferedReader;
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        long lastActive() {
+            return lastActive;
+        }
 
         SseSession(Long serverId, String sseUrl, Map<String, String> headers) {
             this.serverId = serverId;
