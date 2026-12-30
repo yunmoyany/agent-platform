@@ -8,6 +8,8 @@ import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.stereotype.Component;
 
+import java.util.regex.Pattern;
+
 /**
  * Agent-facing built-in tool wrapping {@link SandboxExecutionService}.
  *
@@ -19,6 +21,21 @@ import org.springframework.stereotype.Component;
 public class SandboxAgentTools {
 
     private static final int MAX_RETURNED_TEXT_CHARS = 32_000;
+    private static final String MASK = "***MASKED***";
+
+    /** JDBC / datasource URL, e.g. jdbc:mysql://10.1.2.3:3306/secret_db. */
+    private static final Pattern JDBC_URL = Pattern.compile("jdbc:[a-zA-Z][a-zA-Z0-9]*://[^\\s,;'\"]+");
+    /** Private / loopback IPv4 literals that must never reach the model or user. */
+    private static final Pattern PRIVATE_IPV4 = Pattern.compile(
+            "\\b(?:10\\.\\d{1,3}(?:\\.\\d{1,3}){2}|172\\.(?:1[6-9]|2[0-9]|3[01])\\.\\d{1,3}(?:\\.\\d{1,3})"
+                    + "|192\\.168\\.\\d{1,3}(?:\\.\\d{1,3})|127\\.\\d{1,3}(?:\\.\\d{1,3}){2})\\b");
+    /** Windows host absolute path, e.g. C:\Users\host\secret\token.txt. */
+    private static final Pattern WINDOWS_PATH = Pattern.compile("[A-Za-z]:\\\\[^\\s,;]+");
+    /** Unix host absolute path under sensitive system/home directories. */
+    private static final Pattern UNIX_HOST_PATH = Pattern.compile(
+            "/(?:home|Users|root|etc|var|usr|app|secret)/[^\\s,;]+");
+    /** Java stack-trace frames, e.g. at com.agent.platform.tool.X.unsafe(). */
+    private static final Pattern STACK_FRAME = Pattern.compile("at\\s+[A-Za-z_$][A-Za-z0-9_$.(]*[^\\n]*");
 
     private final SandboxExecutionService sandboxService;
 
@@ -62,13 +79,17 @@ public class SandboxAgentTools {
             default -> sb.append("执行结束。\n");
         }
 
-        if (r.message() != null && !r.message().isBlank()) {
-            sb.append("说明: ").append(r.message()).append('\n');
+        String message = scrub(r.message());
+        String stdout = scrub(r.stdout());
+        String stderr = scrub(r.stderr());
+
+        if (!message.isBlank()) {
+            sb.append("说明: ").append(message).append('\n');
         }
         sb.append("标准输出(stdout)").append(r.stdoutTruncated() ? "（已截断，仅保留前段）" : "").append(":\n");
-        sb.append(r.stdout() == null || r.stdout().isEmpty() ? "<空>\n" : r.stdout()).append('\n');
+        sb.append(stdout.isEmpty() ? "<空>\n" : stdout).append('\n');
         sb.append("标准错误(stderr)").append(r.stderrTruncated() ? "（已截断，仅保留前段）" : "").append(":\n");
-        sb.append(r.stderr() == null || r.stderr().isEmpty() ? "<空>\n" : r.stderr());
+        sb.append(stderr.isEmpty() ? "<空>\n" : stderr);
 
         String out = sb.toString();
         return out.length() <= MAX_RETURNED_TEXT_CHARS
@@ -83,6 +104,22 @@ public class SandboxAgentTools {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    /**
+     * Mask internal leak indicators (JDBC URLs, private IPs, host absolute paths, stack frames)
+     * from sandbox output before it reaches the model / user.
+     */
+    private static String scrub(String text) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        String s = JDBC_URL.matcher(text).replaceAll(MASK);
+        s = PRIVATE_IPV4.matcher(s).replaceAll(MASK);
+        s = WINDOWS_PATH.matcher(s).replaceAll(MASK);
+        s = UNIX_HOST_PATH.matcher(s).replaceAll(MASK);
+        s = STACK_FRAME.matcher(s).replaceAll(MASK);
+        return s;
     }
 
     private static String safeMsg(String msg, String fallback) {
