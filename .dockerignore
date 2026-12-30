@@ -1,0 +1,22 @@
+# Root-level defensive ignore. Note: compose build contexts are ./backend and ./frontend,
+# so the effective ignores live in backend/.dockerignore and frontend/.dockerignore;
+# this file only applies when the repository root is used as a build context.
+
+# Secrets & VCS
+.env
+.env.*
+!.env.example
+.git/
+.github/
+.idea/
+.vscode/
+
+# Local build leftovers
+node_modules/
+dist/
+target/
+*.class
+
+# Runtime uploads and logs
+*.log
+backend/data/kb/uploads/
