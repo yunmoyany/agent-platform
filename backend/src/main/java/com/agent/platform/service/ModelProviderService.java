@@ -18,6 +18,8 @@ import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
+import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.util.List;
 import java.util.Map;
 
@@ -79,9 +81,7 @@ public class ModelProviderService {
             throw new BusinessException(ErrorCode.MODEL_ERROR, "该供应商尚未填写 API Key");
         }
         String url = p.getBaseUrl().replaceAll("/+$", "") + p.getCompletionsPath();
-        SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
-        f.setConnectTimeout(6_000);
-        f.setReadTimeout(15_000);
+        SimpleClientHttpRequestFactory f = noRedirectFactory(6_000, 15_000);
         RestClient client = RestClient.builder().requestFactory(f).build();
 
         long start = System.currentTimeMillis();
@@ -107,14 +107,19 @@ public class ModelProviderService {
                     "preview", resp != null && resp.length() > 160 ? resp.substring(0, 160) + "..." : (resp == null ? "" : resp)
             );
         } catch (Exception e) {
-            throw new BusinessException(ErrorCode.MODEL_ERROR, "连通性测试失败 (" + url + "): " + e.getMessage());
+            // 不回显目标 URL、上游响应正文或原始异常明细，避免内部主机/路径/凭证经错误消息外泄。
+            log.warn("Connectivity test failed for provider {}: {}", p.getName(), e.toString());
+            throw new BusinessException(ErrorCode.MODEL_ERROR,
+                    "连通性测试失败：上游模型服务无响应或返回错误，请检查 Base URL 与 API Key");
         }
     }
 
     public AiModelProvider resolveProvider(Long userId, Long providerId) {
         if (providerId != null) {
             AiModelProvider p = providerMapper.selectById(providerId);
-            if (p != null && (p.getUserId().equals(userId) || Integer.valueOf(1).equals(p.getIsSystem()))
+            if (p != null
+                    && ((p.getUserId() != null && p.getUserId().equals(userId))
+                            || Integer.valueOf(1).equals(p.getIsSystem()))
                     && Integer.valueOf(1).equals(p.getEnabled())) {
                 return p;
             }
@@ -225,9 +230,7 @@ public class ModelProviderService {
                 ? List.of(cleanBase + "/models")
                 : List.of(cleanBase + "/v1/models", cleanBase + "/models");
 
-        SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
-        f.setConnectTimeout(6_000);
-        f.setReadTimeout(12_000);
+        SimpleClientHttpRequestFactory f = noRedirectFactory(6_000, 12_000);
         RestClient client = RestClient.builder().requestFactory(f).build();
 
         Exception lastErr = null;
@@ -253,9 +256,31 @@ public class ModelProviderService {
                 lastErr = e;
             }
         }
+        // 不回显上游异常正文/明细，避免内部主机、路径或凭证经错误消息外泄。
+        if (lastErr != null) {
+            log.warn("Fetch remote models failed for baseUrl: {}", lastErr.toString());
+        }
         throw new BusinessException(ErrorCode.MODEL_ERROR,
-                "未能从 /models 自动拉取模型列表（部分供应商不支持该接口，可手动输入模型名）: "
-                        + (lastErr == null ? "无响应" : lastErr.getMessage()));
+                "未能从模型列表接口拉取模型（部分供应商不支持该接口，可手动输入模型名）");
+    }
+
+    private static SimpleClientHttpRequestFactory noRedirectFactory(int connectMs, int readMs) {
+        NoFollowRedirectsRequestFactory factory = new NoFollowRedirectsRequestFactory();
+        factory.setConnectTimeout(connectMs);
+        factory.setReadTimeout(readMs);
+        return factory;
+    }
+
+    /**
+     * 出站 HTTP 客户端不跟随重定向：SSRF 护栏只在初始 URL 上校验，跟随 302 会把已校验端点
+     * 重定向到回环/内网目标而绕过护栏。
+     */
+    private static final class NoFollowRedirectsRequestFactory extends SimpleClientHttpRequestFactory {
+        @Override
+        protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+            super.prepareConnection(connection, httpMethod);
+            connection.setInstanceFollowRedirects(false);
+        }
     }
 
     private void validateCompletionsPath(String path) {
@@ -275,7 +300,7 @@ public class ModelProviderService {
         if (p == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "模型供应商不存在");
         }
-        if (write && !p.getUserId().equals(userId)) {
+        if (write && (p.getUserId() == null || !p.getUserId().equals(userId))) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "无权修改该模型配置");
         }
         return p;
@@ -296,8 +321,11 @@ public class ModelProviderService {
         }
         validateCompletionsPath(path);
         p.setCompletionsPath(path);
-        if (req.getApiKey() != null && !req.getApiKey().isBlank()) {
-            p.setApiKeyEnc(cryptoUtil.encrypt(req.getApiKey().trim()));
+        String submittedKey = req.getApiKey();
+        // 前端回传的掩码值（形如 sk-ab****wxyz / ****）视为“未修改”，不得把掩码当新密钥落库。
+        boolean maskLike = submittedKey != null && submittedKey.contains("****");
+        if (submittedKey != null && !submittedKey.isBlank() && !maskLike) {
+            p.setApiKeyEnc(cryptoUtil.encrypt(submittedKey.trim()));
         } else if (isCreate) {
             p.setApiKeyEnc("");
         }
