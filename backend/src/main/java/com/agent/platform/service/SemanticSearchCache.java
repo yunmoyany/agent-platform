@@ -264,12 +264,21 @@ public class SemanticSearchCache {
                 list.removeIf(e -> e.normalizedQuery.equals(entry.normalizedQuery));
                 list.add(entry);
                 // Per-bucket LRU eviction: drop the least recently touched entry when over capacity.
-                // Total ordering: lastAccessedAt -> writtenAt -> normalizedQuery (deterministic tie-break).
-                while (list.size() > maxPerScope) {
-                    list.sort(Comparator.comparingLong((SemanticEntry e) -> e.lastAccessedAt)
-                            .thenComparingLong(e -> e.writtenAt)
-                            .thenComparing(e -> e.normalizedQuery));
-                    list.remove(0);
+                // The comparator must not read the live volatile `lastAccessedAt` — another thread's
+                // touch() can mutate it mid-sort, breaking the comparator contract (illegalArgumentException)
+                // and aborting eviction. Snapshot the accessed-at timestamps once before sorting; the
+                // comparator then only sees immutable values. Ordering: accessedAt -> writtenAt -> normalizedQuery.
+                if (list.size() > maxPerScope) {
+                    List<EvictionSnapshot> ordered = list.stream()
+                            .map(e -> new EvictionSnapshot(e, e.lastAccessedAt, e.writtenAt, e.normalizedQuery))
+                            .sorted(Comparator.comparingLong(EvictionSnapshot::accessedAt)
+                                    .thenComparingLong(EvictionSnapshot::writtenAt)
+                                    .thenComparing(EvictionSnapshot::normalizedQuery))
+                            .toList();
+                    int removeCount = list.size() - maxPerScope;
+                    for (int i = 0; i < removeCount; i++) {
+                        list.remove(ordered.get(i).entry());
+                    }
                 }
                 return List.copyOf(list);
             });
@@ -453,6 +462,10 @@ public class SemanticSearchCache {
             double normalizedThreshold = Math.round(threshold * 10000.0) / 10000.0;
             return new ScopeKey(userId, ids, topK, normalizedThreshold, normalizedMode);
         }
+    }
+
+    /** Immutable snapshot of the fields used to order LRU eviction; never reads the live entry. */
+    private record EvictionSnapshot(SemanticEntry entry, long accessedAt, long writtenAt, String normalizedQuery) {
     }
 
     private static final class SemanticEntry {
