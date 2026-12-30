@@ -125,6 +125,24 @@ app:
       connection-timeout: 5000
       max-lifetime: 1800000
       read-only: true
+  semantic-cache:
+    # RAG 语义响应缓存；未配置时使用代码内默认值，行为与此前版本完全一致
+    enabled: ${SEMANTIC_CACHE_ENABLED:true}
+    ttl-seconds: ${SEMANTIC_CACHE_TTL_SECONDS:600}
+    similarity-threshold: ${SEMANTIC_CACHE_SIMILARITY_THRESHOLD:0.96}
+    max-entries: ${SEMANTIC_CACHE_MAX_ENTRIES:2000}
+    max-per-scope: ${SEMANTIC_CACHE_MAX_PER_SCOPE:32}
+    cache-empty-results: ${SEMANTIC_CACHE_CACHE_EMPTY_RESULTS:true}
+    # 按知识库粒度覆盖（map key = kbId）；未列出的 KB 继承上面的全局默认值，覆盖内字段留空即继承。
+    # 多 KB 联合检索的保守规则：任一 KB 配置 enabled=false 则整次查询 bypass；TTL 取各覆盖最小值；阈值取最大值（最严格）。
+    # 示例（默认注释，不生效）：
+    # kb-overrides:
+    #   101:
+    #     enabled: false              # 高实时性知识库：关闭该 KB 的缓存读写
+    #   102:
+    #     ttl-seconds: 30             # 缩短该 KB 缓存过期时间（秒）
+    #   103:
+    #     similarity-threshold: 0.98  # 收紧该 KB 余弦相似度命中阈值
 
 mybatis-plus:
   configuration:
