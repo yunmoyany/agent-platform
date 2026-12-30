@@ -137,7 +137,7 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
@@ -297,6 +297,15 @@ async function handleLogout() {
   chatStore.reset()
   router.replace('/login')
 }
+
+// 退出登录 / 401 被 SPA 重定向到登录页时，清空上一账号在单例 chat store 中的残留，
+// 避免换号后侧边栏仍展示旧账号会话、智能体或误把旧会话 id 带到新账号请求上。
+watch(
+  () => route.path,
+  (to) => {
+    if (to === '/login') chatStore.reset()
+  }
+)
 
 onMounted(async () => {
   window.addEventListener('resize', onResize)
