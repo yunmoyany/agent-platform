@@ -516,7 +516,11 @@ async function saveProvider() {
 }
 
 async function deleteProvider(row) {
-  await ElMessageBox.confirm(`确认删除供应商「${row.name}」？`, '提示', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除供应商「${row.name}」？`, '提示', { type: 'warning' })
+  } catch {
+    return // 用户取消 / 关闭弹窗
+  }
   await request.delete(`/providers/${row.id}`)
   ElMessage.success('已删除')
   await loadAll()
@@ -573,7 +577,11 @@ async function syncMcp(row) {
 }
 
 async function deleteMcp(row) {
-  await ElMessageBox.confirm(`确认删除 MCP Server「${row.name}」？`, '提示', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除 MCP Server「${row.name}」？`, '提示', { type: 'warning' })
+  } catch {
+    return // 用户取消 / 关闭弹窗
+  }
   await request.delete(`/mcp/${row.id}`)
   ElMessage.success('已删除')
   await loadAll()

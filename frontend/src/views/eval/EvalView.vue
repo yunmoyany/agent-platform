@@ -228,6 +228,8 @@ const runRerank = ref(true)
 const running = ref(false)
 const seeding = ref(false)
 const createDialog = ref(false)
+// 竞态守卫（B-02）：数据集快速切换时旧响应不覆盖新数据
+let dsSeq = 0
 
 const dsForm = reactive({ kbId: null, name: '', description: '' })
 const caseForm = reactive({ query: '', expectedKeyword: '', referenceAnswer: '' })
@@ -257,10 +259,13 @@ onMounted(async () => {
 
 async function selectDataset(id) {
   activeDsId.value = id
+  const seq = ++dsSeq
   const [cList, rList] = await Promise.all([
     request.get(`/eval/datasets/${id}/cases`),
     request.get('/eval/runs', { params: { datasetId: id } }),
   ])
+  // 响应返回前若已切换到其它数据集，丢弃旧结果（B-02）
+  if (seq !== dsSeq || activeDsId.value !== id) return
   cases.value = cList || []
   runs.value = rList || []
   selectedRunId.value = runs.value[0]?.id || null
@@ -312,7 +317,11 @@ function exportCorpus() {
 }
 
 async function removeDataset(ds) {
-  await ElMessageBox.confirm(`确认删除评测集「${ds.name}」及历史报告？`, '提示', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除评测集「${ds.name}」及历史报告？`, '提示', { type: 'warning' })
+  } catch {
+    return // 用户取消 / 关闭弹窗
+  }
   await request.delete(`/eval/datasets/${ds.id}`)
   datasets.value = (await request.get('/eval/datasets')) || []
   if (activeDsId.value === ds.id) {

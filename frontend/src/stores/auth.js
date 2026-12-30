@@ -44,5 +44,13 @@ export const useAuthStore = defineStore('auth', () => {
     persist('', null)
   }
 
-  return { token, user, isAuthenticated, login, register, fetchMe, logout }
+  /**
+   * 仅清理本地登录态（不调用后端登出接口）。
+   * 供对话流 fetch 收到 401 等无法走 axios 拦截器的场景复位前端状态。
+   */
+  function clearLocal() {
+    persist('', null)
+  }
+
+  return { token, user, isAuthenticated, login, register, fetchMe, logout, clearLocal }
 })

@@ -218,15 +218,18 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import request, { getToken } from '../../api/request'
+import request, { getToken, clearAuth, loginRedirectUrl } from '../../api/request'
 import { renderMarkdown } from '../../utils/markdown'
+import { createSseParser } from '../../utils/sseParser'
 import { useChatStore } from '../../stores/chat'
+import { useAuthStore } from '../../stores/auth'
 
 const router = useRouter()
 const chatStore = useChatStore()
+const authStore = useAuthStore()
 
 const overrideModelKey = ref('')
 const messages = ref([])
@@ -235,7 +238,17 @@ const loading = ref(false)
 const msgListRef = ref(null)
 const citeDrawerVisible = ref(false)
 const activeCitation = ref(null)
+
+// ---- SSE 流生命周期与竞态守卫（B-01 / B-02 / B-03） ----
 let abortController = null
+let reader = null
+// 流代次：每次发送 / 停止自增，旧流回调写入前比对，防止串扰
+let streamGeneration = 0
+// 当前在途流所属会话；用于区分「自己本次流回填 sessionId」与「用户手动切会话」
+let selfStreamSessionId = null
+let isUnmounted = false
+// 消息加载序号：防止快速切换会话时旧响应覆盖新数据
+let loadSeq = 0
 
 const quickPrompts = [
   {
@@ -285,14 +298,24 @@ onMounted(async () => {
   }
 })
 
+onUnmounted(() => {
+  // 组件卸载：标记卸载并中断在途 SSE 流，避免卸载后回写状态 / 泄漏 reader（B-01 / B-12）
+  isUnmounted = true
+  stopStream()
+})
+
 watch(
   () => chatStore.currentSessionId,
   async (newId, oldId) => {
+    // 仅当用户切换到其它会话时才停止在途流；自己本次流通过 meta/done 回填
+    // 同一个 sessionId 时不会触发（newId === selfStreamSessionId），切勿误 abort。
+    if (newId !== oldId && newId !== selfStreamSessionId) {
+      stopStream()
+    }
     if (!newId) {
       messages.value = []
       return
     }
-    if (newId === oldId && messages.value.length) return
     const found = chatStore.sessions.find((s) => s.id === newId)
     if (found?.agentId && chatStore.agents.some((a) => a.id === found.agentId)) {
       chatStore.selectedAgentId = found.agentId
@@ -302,19 +325,65 @@ watch(
 )
 
 async function loadMessages(sessionId) {
-  const list = await request.get(`/session/${sessionId}/messages`)
-  messages.value = (list || []).map((m) => ({
+  const seq = ++loadSeq
+  let list = []
+  try {
+    list = (await request.get(`/session/${sessionId}/messages`)) || []
+  } catch {
+    return
+  }
+  // 竞态守卫：响应返回前若已切换会话或组件卸载，则丢弃本次结果（B-02 / B-13）
+  if (seq !== loadSeq || isUnmounted || chatStore.currentSessionId !== sessionId) return
+  messages.value = list.map((m) => ({
     role: m.role,
     content: m.content || '',
     toolCalls: safeParseArray(m.toolCallsJson).map((t) => ({ ...t, expanded: false })),
     citations: safeParseArray(m.citationsJson),
+    approvals: [],
     promptTokens: m.promptTokens || 0,
     completionTokens: m.completionTokens || 0,
     totalTokens: (m.promptTokens || 0) + (m.completionTokens || 0),
     latencyMs: m.latencyMs || 0,
     typing: false,
   }))
+  await restorePendingApprovals(sessionId)
   scrollToBottom()
+}
+
+/**
+ * 恢复当前会话尚未决策的 HITL 审批卡片（B-06，纯前端实现，不改后端）。
+ * 后端 GET /approvals 返回最近 50 条，字段：id/sessionId/toolName/toolSource/
+ * toolParams/status/createdTime…（无 callId 持久化）。
+ * 匹配策略：先按 toolName 匹配到含同名工具调用的助手消息；匹配不到则挂到最近一条助手消息。
+ */
+async function restorePendingApprovals(sessionId) {
+  let approvals = []
+  try {
+    const all = (await request.get('/approvals')) || []
+    approvals = all.filter((a) => a.status === 'PENDING' && a.sessionId === sessionId)
+  } catch {
+    return
+  }
+  if (!approvals.length) return
+  const assistantMsgs = messages.value.filter((m) => m.role === 'assistant')
+  for (const apr of approvals) {
+    const card = {
+      approvalId: apr.id,
+      callId: null,
+      toolName: apr.toolName,
+      source: apr.toolSource || 'BUILTIN',
+      params: apr.toolParams || '{}',
+      status: 'PENDING',
+      submitting: false,
+    }
+    const target =
+      assistantMsgs.find((m) => m.toolCalls?.some((t) => t.toolName === apr.toolName)) ||
+      assistantMsgs[assistantMsgs.length - 1]
+    if (target) {
+      if (!target.approvals) target.approvals = []
+      target.approvals.push(card)
+    }
+  }
 }
 
 function copyReply(text) {
@@ -323,13 +392,21 @@ function copyReply(text) {
 
 function regenerateLast() {
   if (loading.value) return
+  let userIdx = -1
   for (let i = messages.value.length - 1; i >= 0; i--) {
     if (messages.value[i].role === 'user') {
-      inputText.value = messages.value[i].content
-      send()
-      return
+      userIdx = i
+      break
     }
   }
+  if (userIdx === -1) return
+  const text = messages.value[userIdx].content
+  // 移除末尾用户提问及其后的助手回复，再由 send() 统一追加，避免重复 user 轮次（B-09）。
+  // 注意：后端 buildHistory 仍会带上旧 assistant 持久化记录，此处为前后端折中；
+  // 如需彻底重跑最后一轮，需后端提供「截断历史」语义，本次不改后端契约。
+  messages.value.length = userIdx
+  inputText.value = text
+  send()
 }
 
 function exportChatMarkdown() {
@@ -357,48 +434,121 @@ function exportChatMarkdown() {
 }
 
 function useQuickPrompt(q) {
+  if (loading.value) return
   inputText.value = q
   send()
 }
 
 function stopStream() {
-  if (abortController) {
-    abortController.abort()
-    abortController = null
+  // 失效当前流代次，使旧流回调在写入前自检退出（B-01 / B-03）
+  streamGeneration++
+  const ctrl = abortController
+  abortController = null
+  const r = reader
+  reader = null
+  if (ctrl) ctrl.abort()
+  // abort 后 reader 可能已进入错误态，cancel 拒绝需静默吞掉，避免未处理 rejection
+  if (r) r.cancel().catch(() => {})
+}
+
+async function handleStreamUnauthorized() {
+  clearAuth()
+  authStore.clearLocal()
+  router.replace(loginRedirectUrl())
+}
+
+function dispatchStreamEvent(eventName, data, reactiveAiMsg) {
+  if (eventName === 'meta' && data?.sessionId) {
+    selfStreamSessionId = data.sessionId
+    chatStore.currentSessionId = data.sessionId
+  } else if (eventName === 'tool_start' && data) {
+    reactiveAiMsg.toolCalls.push({
+      callId: data.callId,
+      toolName: data.toolName,
+      source: data.source || 'BUILTIN',
+      params: data.params,
+      status: 'RUNNING',
+      expanded: false,
+    })
+  } else if (eventName === 'tool_end' && data) {
+    const tc = reactiveAiMsg.toolCalls.find((t) => t.callId === data.callId)
+    if (tc) {
+      tc.status = data.status || 'SUCCESS'
+      tc.resultPreview = data.resultPreview || ''
+      tc.errorMessage = data.errorMessage || ''
+      tc.costTimeMs = data.costTimeMs
+    }
+  } else if (eventName === 'approval_required' && data) {
+    reactiveAiMsg.approvals.push({
+      approvalId: data.approvalId,
+      callId: data.callId,
+      toolName: data.toolName,
+      source: data.source || 'BUILTIN',
+      params: data.params || '{}',
+      status: 'PENDING',
+      submitting: false,
+    })
+  } else if (eventName === 'approval_resolved' && data) {
+    const apr = reactiveAiMsg.approvals.find((a) => a.approvalId === data.approvalId)
+    if (apr) {
+      apr.status = data.status || 'APPROVED'
+      apr.submitting = false
+    }
+  } else if (eventName === 'citation' && Array.isArray(data?.hits)) {
+    reactiveAiMsg.citations.push(...data.hits)
+  } else if (eventName === 'token') {
+    reactiveAiMsg.content += typeof data === 'object' ? (data.content ?? '') : String(data)
+  } else if (eventName === 'done' && data) {
+    if (data.sessionId) {
+      selfStreamSessionId = data.sessionId
+      chatStore.currentSessionId = data.sessionId
+    }
+    reactiveAiMsg.promptTokens = data.promptTokens || 0
+    reactiveAiMsg.completionTokens = data.completionTokens || 0
+    reactiveAiMsg.totalTokens = data.totalTokens || 0
+    reactiveAiMsg.latencyMs = data.latencyMs || 0
+  } else if (eventName === 'error') {
+    const msg = data?.message || '模型调用失败'
+    reactiveAiMsg.content += (reactiveAiMsg.content ? '\n\n' : '') + `> **错误**：${msg}`
   }
+  scrollToBottom()
 }
 
 async function send() {
   const text = inputText.value.trim()
   if (!text || loading.value) return
-
-  if (!chatStore.currentSessionId) {
-    await chatStore.createSession()
-  }
-
-  messages.value.push({ role: 'user', content: text })
-  const aiMsg = {
-    role: 'assistant',
-    content: '',
-    toolCalls: [],
-    approvals: [],
-    citations: [],
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-    latencyMs: 0,
-    typing: true,
-  }
-  messages.value.push(aiMsg)
-  const reactiveAiMsg = messages.value[messages.value.length - 1]
-
-  inputText.value = ''
+  // 同步置位，确保 await createSession() 间隙不会并发进入第二条流（B-03）
   loading.value = true
-  scrollToBottom()
-
-  abortController = new AbortController()
-
+  let aiMsg = null
   try {
+    if (!chatStore.currentSessionId) {
+      await chatStore.createSession()
+    }
+    const sessionId = chatStore.currentSessionId
+    selfStreamSessionId = sessionId
+
+    messages.value.push({ role: 'user', content: text })
+    aiMsg = {
+      role: 'assistant',
+      content: '',
+      toolCalls: [],
+      approvals: [],
+      citations: [],
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      latencyMs: 0,
+      typing: true,
+    }
+    messages.value.push(aiMsg)
+    const reactiveAiMsg = messages.value[messages.value.length - 1]
+
+    inputText.value = ''
+    scrollToBottom()
+
+    abortController = new AbortController()
+    const gen = ++streamGeneration
+
     const overrideOpt = modelOptions.value.find((o) => o.key === overrideModelKey.value)
     const resp = await fetch('/api/chat/stream', {
       method: 'POST',
@@ -408,7 +558,7 @@ async function send() {
       },
       body: JSON.stringify({
         message: text,
-        sessionId: chatStore.currentSessionId,
+        sessionId,
         agentId: chatStore.selectedAgentId,
         providerId: overrideOpt?.providerId,
         modelName: overrideOpt?.modelName,
@@ -417,6 +567,10 @@ async function send() {
     })
 
     if (!resp.ok || !resp.body) {
+      if (resp.status === 401) {
+        await handleStreamUnauthorized()
+        throw new Error('登录已过期，请重新登录')
+      }
       let errText = `HTTP ${resp.status}`
       try {
         const errJson = await resp.json()
@@ -425,107 +579,38 @@ async function send() {
       throw new Error(errText)
     }
 
-    const reader = resp.body.getReader()
+    reader = resp.body.getReader()
     const decoder = new TextDecoder()
-    let buffer = ''
-
-    const processEventBlock = (block) => {
-      let eventName = 'message'
-      const dataLines = []
-      for (const rawLine of block.split(/\r?\n/)) {
-        if (rawLine.startsWith('event:')) {
-          eventName = rawLine.slice(6).trim()
-        } else if (rawLine.startsWith('data:')) {
-          let val = rawLine.slice(5)
-          if (val.startsWith(' ')) val = val.slice(1)
-          dataLines.push(val)
-        }
-      }
-      if (!dataLines.length) return
-      const payloadStr = dataLines.join('\n')
-      let data = payloadStr
-      try {
-        data = JSON.parse(payloadStr)
-      } catch {}
-
-      if (eventName === 'meta' && data?.sessionId) {
-        chatStore.currentSessionId = data.sessionId
-      } else if (eventName === 'tool_start' && data) {
-        reactiveAiMsg.toolCalls.push({
-          callId: data.callId,
-          toolName: data.toolName,
-          source: data.source || 'BUILTIN',
-          params: data.params,
-          status: 'RUNNING',
-          expanded: false,
-        })
-      } else if (eventName === 'tool_end' && data) {
-        const tc = reactiveAiMsg.toolCalls.find((t) => t.callId === data.callId)
-        if (tc) {
-          tc.status = data.status || 'SUCCESS'
-          tc.resultPreview = data.resultPreview || ''
-          tc.errorMessage = data.errorMessage || ''
-          tc.costTimeMs = data.costTimeMs
-        }
-      } else if (eventName === 'approval_required' && data) {
-        reactiveAiMsg.approvals.push({
-          approvalId: data.approvalId,
-          callId: data.callId,
-          toolName: data.toolName,
-          source: data.source || 'BUILTIN',
-          params: data.params || '{}',
-          status: 'PENDING',
-          submitting: false,
-        })
-      } else if (eventName === 'approval_resolved' && data) {
-        const apr = reactiveAiMsg.approvals.find((a) => a.approvalId === data.approvalId)
-        if (apr) {
-          apr.status = data.status || 'APPROVED'
-          apr.submitting = false
-        }
-      } else if (eventName === 'citation' && Array.isArray(data?.hits)) {
-        reactiveAiMsg.citations.push(...data.hits)
-      } else if (eventName === 'token') {
-        reactiveAiMsg.content += typeof data === 'object' ? (data.content ?? '') : String(data)
-      } else if (eventName === 'done' && data) {
-        if (data.sessionId) chatStore.currentSessionId = data.sessionId
-        reactiveAiMsg.promptTokens = data.promptTokens || 0
-        reactiveAiMsg.completionTokens = data.completionTokens || 0
-        reactiveAiMsg.totalTokens = data.totalTokens || 0
-        reactiveAiMsg.latencyMs = data.latencyMs || 0
-      } else if (eventName === 'error') {
-        const msg = data?.message || '模型调用失败'
-        reactiveAiMsg.content += (reactiveAiMsg.content ? '\n\n' : '') + `> **错误**：${msg}`
-      }
-      scrollToBottom()
-    }
+    const parser = createSseParser()
+    const stale = () =>
+      isUnmounted || gen !== streamGeneration || chatStore.currentSessionId !== selfStreamSessionId
 
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const blocks = buffer.split(/\r?\n\r?\n/)
-      buffer = blocks.pop() || ''
-      for (const b of blocks) {
-        if (b.trim()) processEventBlock(b)
+      const events = parser.push(decoder.decode(value, { stream: true }))
+      for (const ev of events) {
+        if (stale()) continue
+        dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
       }
     }
-    if (buffer.trim()) {
-      processEventBlock(buffer)
-    }
   } catch (e) {
+    if (isUnmounted) return
     if (e.name === 'AbortError') {
-      reactiveAiMsg.content += (reactiveAiMsg.content ? '\n\n' : '') + '*（已手动停止生成）*'
-    } else {
-      reactiveAiMsg.content = reactiveAiMsg.content || `> **请求失败**：${e.message}`
+      if (aiMsg) aiMsg.content += (aiMsg.content ? '\n\n' : '') + '*（已手动停止生成）*'
+    } else if (e.message !== '登录已过期，请重新登录') {
+      if (aiMsg) aiMsg.content = aiMsg.content || `> **请求失败**：${e.message}`
       ElMessage.error(e.message)
     }
   } finally {
-    reactiveAiMsg.typing = false
-    loading.value = false
-    abortController = null
-    scrollToBottom()
-    await chatStore.loadSessions()
+    if (!isUnmounted) {
+      if (aiMsg) aiMsg.typing = false
+      loading.value = false
+      abortController = null
+      reader = null
+      scrollToBottom()
+      await chatStore.loadSessions()
+    }
   }
 }
 
