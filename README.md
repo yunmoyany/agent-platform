@@ -140,7 +140,7 @@ flowchart TB
 
 ### 4. 动态多模型路由、MCP 协议、可观测与工程化
 - **自由多模型接入与客户端池化**：[`DynamicChatModelFactory`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) 通过有界 Caffeine 缓存按 `(endpoint, apiKeyDigest, model, temperature)` 池化复用 `ChatClient`，支持 DeepSeek / 通义千问 / 智谱 / OpenAI / 本地 Ollama 等任意 OpenAI 兼容接口（一键拉取 `/models`、连通性探测、对话内热切换）；[`McpClientService`](backend/src/main/java/com/agent/platform/service/McpClientService.java) 兼容 SSE / Streamable HTTP 外部工具发现，内置回环运维 MCP Server（[`/api/mcp-builtin/rpc`](backend/src/main/java/com/agent/platform/controller/BuiltinMcpController.java)）。
-- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId` / `SpanId`（防 CRLF 日志注入）贯穿日志、脱敏响应与工具审计表，OpenTelemetry OTLP 链路追踪经 AOP 切面埋点并跨线程池传播上下文；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试、Embedding 多级缓存与语义缓存命中率），配套 [`ops/`](./ops) Prometheus 采集配置、4 条告警规则与 10 面板 Grafana 看板模板（含语义缓存请求量与命中率面板）；容器采用非 root 运行 + 优雅停机 + Nginx 安全头；前端按需注册 `highlight.js/lib/core`（`ChatView` 主包压缩 **79.5%**）、按需裁剪 `@element-plus/icons-vue`（293 → 40 个图标，首屏再降 **134 kB**），并经 Vite `manualChunks` 拆出 `vendor-vue` / `vendor-markdown` / `vendor-axios` / `element-plus-deps` 独立 chunk，`CheckpointsView` 懒加载独立分包；配套 GitHub Actions CI（后端测试、前端测试构建、运维配置校验、环境配置护栏 4 个 job）、[**Java 21 性能基准报告**](./docs/performance.md) 与 **86 项后端 JUnit 5/MockMvc 单测 + 4 个前端 Node 原生单测文件（`npm test`）**。
+- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId` / `SpanId`（防 CRLF 日志注入）贯穿日志、脱敏响应与工具审计表，OpenTelemetry OTLP 链路追踪经 AOP 切面埋点并跨线程池传播上下文；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试、Embedding 多级缓存与语义缓存命中率），配套 [`ops/`](./ops) Prometheus 采集配置、4 条告警规则与 10 面板 Grafana 看板模板（含语义缓存请求量与命中率面板）；容器采用非 root 运行 + 优雅停机 + Nginx 安全头；前端按需注册 `highlight.js/lib/core`（`ChatView` 主包压缩 **79.5%**）、按需裁剪 `@element-plus/icons-vue`（293 → 40 个图标，首屏再降 **134 kB**），并经 Vite `manualChunks` 拆出 `vendor-vue` / `vendor-markdown` / `vendor-axios` / `element-plus-deps` 独立 chunk，`CheckpointsView` 懒加载独立分包；配套 GitHub Actions CI（后端测试、前端测试构建、运维配置校验、环境配置护栏 4 个 job）、[**Java 21 性能基准报告**](./docs/performance.md) 与 **415 项后端测试（JUnit 5 / MockMvc / 纯单元，覆盖对抗复现、红队、契约、Schema 与并发守护，87 个测试类）+ 前端 9 个 Node 原生单测文件 66 个用例（`npm test`）与 6 个 Vitest 单测文件 48 个用例（`npm run test:unit`）**。
 
 ---
 
@@ -175,13 +175,13 @@ agent-platform/
 │   │   │                                   # AgentCheckpointService (7 态 CAS 认领) / observability/AgentTracingAspect (OTel 埋点切面)
 │   │   └── tool/                           # AgentTools (只读事务 SQL) / ObservableToolCallback / ToolContextHolder / ToolExecutionContext
 │   ├── src/main/resources/db/migration/    # Flyway V1–V5 增量迁移脚本（16 张表：V4 覆盖索引 + V5 Checkpoint 状态机表）
-│   └── src/test/java/                      # 86 项 JUnit 5 + MockMvc 集成与回归测试（Single-Flight / 熔断 / AST 多租户 / 分级 Lua 限流 / 分布式 HITL /
+│   └── src/test/java/                      # 415 项 JUnit 5 + MockMvc + 纯单元测试（repro/repro2/redteam2 对抗、mvccontract 契约、schema 守护、AST 多租户、HITL/
 │                                            # 只读账号授权 / 语义缓存 / SSRF / Log Forging / repro 对抗复现 / repro2 边界 / 并发压测 / schema 守护）
 ├── frontend/                               # Vue 3.5 + Vite 6 前端工作台
 │   ├── src/views/                          # chat / agents / knowledge / eval / logs / settings / login / checkpoint (Checkpoint 恢复中心)
 │   ├── src/components/                     # ProviderIcon（15 家模型供应商内联 SVG）
-│   ├── src/utils/                          # markdown / evalExport / redirect / sseParser 等 + 4 个 Node 原生单测文件（npm test）
-│   └── tests/unit/                         # Vitest + jsdom 单元测试（npm run test:unit）
+│   ├── src/utils/                          # markdown / evalExport / redirect / sseParser / checkpointMeta 等 + 9 个 Node 原生单测文件共 66 例（npm test）
+│   └── tests/unit/                         # Vitest + jsdom 单元测试 6 文件 48 例（npm run test:unit）
 ├── ops/                                    # Prometheus 采集配置 / 告警规则 (alert-rules.yml) / Grafana 监控看板 JSON / OTel Collector 配置 / mysql/ 初始化授权 SQL / scripts/ 运维脚本
 │   ├── mysql/                              # init/01-readonly-user.sql（空卷首启自动授权）/ provision-readonly-user.sql（已有数据卷手动授权）
 │   └── scripts/                            # backup-mysql.sh / restore-mysql.sh / verify-readonly-user.sh / preflight-check.ps1
@@ -230,7 +230,7 @@ docker compose ps
 ## 本地测试
 
 ```bash
-# 后端全量 JUnit 5 单测 + MockMvc 集成/回归测试（当前 main 共 86 个 @Test 用例）
+# 后端全量测试（当前 main 实测 415 个用例、0 失败 0 错误）
 cd backend && mvn test
 
 # 前端 Node 原生单测（npm test）+ Vitest + jsdom 单元测试（npm run test:unit）+ 生产构建
