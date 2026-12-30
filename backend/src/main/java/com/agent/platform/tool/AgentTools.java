@@ -77,7 +77,9 @@ public class AgentTools {
                 Map.of("name", "getWeather", "label", "实时天气查询", "risk", "LOW",
                         "description", "调用 Open-Meteo 实时天气接口查询全球城市温度与风速"),
                 Map.of("name", "queryCityInfo", "label", "城市数据查询", "risk", "LOW",
-                        "description", "查询 demo_city 表中的城市常住人口、省份与简介")
+                        "description", "查询 demo_city 表中的城市常住人口、省份与简介"),
+                Map.of("name", "executeSandboxPython", "label", "沙箱 Python 执行", "risk", "HIGH",
+                        "description", "在 Docker 隔离沙箱中运行 Python 代码（需管理员开启沙箱，建议同时勾选下方沙箱 HITL 审批）")
         );
     }
 
