@@ -96,9 +96,26 @@ management:
   metrics:
     tags:
       application: agent-platform
+  # ---- Distributed tracing (Micrometer Observation -> OpenTelemetry bridge) ----
+  tracing:
+    # Global tracing switch: when false the SDK tracer is a no-op; the local ObservationRegistry
+    # and metrics still work. Enabled by default so local observations are recorded.
+    enabled: ${TRACING_ENABLED:true}
+    sampling:
+      # Headless sampling probability (0.0..1.0). 0.1 keeps 10% of traces in high-traffic prod.
+      probability: ${TRACING_SAMPLING_PROBABILITY:0.1}
+  otlp:
+    tracing:
+      # OTLP span exporter switch: OFF by default so a bare local dev start does not try to
+      # connect to a collector. Flip OTLP_TRACING_ENABLED=true alongside a collector/Jaeger.
+      export:
+        enabled: ${OTLP_TRACING_ENABLED:false}
+      endpoint: ${OTLP_TRACING_ENDPOINT:http://localhost:4318/v1/traces}
 
 logging:
   pattern:
-    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-}] %logger{36} - %msg%n"
+    # traceId/spanId are written to MDC by the Micrometer OTel bridge while a span scope is
+    # active; otherwise the legacy TraceIdFilter correlation id remains in `traceId`.
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{traceId:-},%X{spanId:-}] %logger{36} - %msg%n"
   level:
     com.agent.platform: info
