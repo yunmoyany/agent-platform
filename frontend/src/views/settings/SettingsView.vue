@@ -265,7 +265,7 @@
 
       <template #footer v-if="modalStep === 'form'">
         <el-button @click="pDialog = false">取消</el-button>
-        <el-button type="primary" @click="saveProvider">保存配置</el-button>
+        <el-button type="primary" :loading="savingProvider" @click="saveProvider">保存配置</el-button>
       </template>
     </el-dialog>
 
@@ -286,7 +286,7 @@
       </el-form>
       <template #footer>
         <el-button @click="mDialog = false">取消</el-button>
-        <el-button type="primary" @click="saveMcp">保存</el-button>
+        <el-button type="primary" :loading="savingMcp" @click="saveMcp">保存</el-button>
       </template>
     </el-dialog>
   </div>
@@ -297,6 +297,11 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
 import ProviderIcon from '../../components/ProviderIcon.vue'
+import {
+  sanitizeProviderPayload,
+  validateProviderForm,
+  validateMcpForm,
+} from '../../utils/formRules'
 
 const activeTab = ref('providers')
 const providers = ref([])
@@ -305,7 +310,10 @@ const mcpServers = ref([])
 const syncingId = ref(null)
 const testingId = ref(null)
 const fetchingModels = ref(false)
+const savingProvider = ref(false)
+const savingMcp = ref(false)
 const newModelInput = ref('')
+let loadSeq = 0
 
 const pDialog = ref(false)
 const modalStep = ref('pick')
@@ -373,11 +381,14 @@ const dialogTitle = computed(() => {
 onMounted(loadAll)
 
 async function loadAll() {
+  const seq = ++loadSeq
   const [pList, prList, mList] = await Promise.all([
     request.get('/providers'),
     request.get('/providers/presets'),
     request.get('/mcp'),
   ])
+  // 连续刷新 / 切换视图后旧响应不得覆盖新列表
+  if (seq !== loadSeq) return
   providers.value = pList || []
   presets.value = prList || []
   mcpServers.value = mList || []
@@ -462,6 +473,7 @@ function removeModel(m) {
 }
 
 async function fetchRemoteModels() {
+  if (fetchingModels.value) return
   if (!pForm.baseUrl.trim()) {
     ElMessage.warning('请先填写 API Base URL')
     return
@@ -486,33 +498,25 @@ async function fetchRemoteModels() {
 }
 
 async function saveProvider() {
+  if (savingProvider.value) return // 并发点击重复提交防护
   if (newModelInput.value.trim()) addCustomModel()
-  if (!pForm.name.trim() || !pForm.baseUrl.trim()) {
-    ElMessage.warning('请填写供应商名称与 API Base URL')
+  const check = validateProviderForm(pForm)
+  if (!check.ok) {
+    ElMessage.warning(check.message)
     return
   }
-  if (!pForm.models.length) {
-    ElMessage.warning('请至少添加一个模型 ID（可手动输入或自动拉取）')
-    return
+  // 编辑时空 API Key 会被剔除（保留原密钥），避免误清空；字段统一 trim / 去重
+  const payload = sanitizeProviderPayload(pForm, { isEdit: !!pEditId.value })
+  savingProvider.value = true
+  try {
+    if (pEditId.value) await request.put(`/providers/${pEditId.value}`, payload)
+    else await request.post('/providers', payload)
+    ElMessage.success('API 模型供应商已保存')
+    pDialog.value = false
+    await loadAll()
+  } finally {
+    savingProvider.value = false
   }
-  if (!pForm.defaultModel || !pForm.models.includes(pForm.defaultModel)) {
-    pForm.defaultModel = pForm.models[0]
-  }
-  const payload = {
-    name: pForm.name.trim(),
-    providerType: (pForm.providerType || 'CUSTOM').trim(),
-    baseUrl: pForm.baseUrl.trim(),
-    completionsPath: pForm.completionsPath.trim() || '/v1/chat/completions',
-    apiKey: pForm.apiKey,
-    defaultModel: pForm.defaultModel,
-    models: pForm.models,
-    enabled: pForm.enabled,
-  }
-  if (pEditId.value) await request.put(`/providers/${pEditId.value}`, payload)
-  else await request.post('/providers', payload)
-  ElMessage.success('API 模型供应商已保存')
-  pDialog.value = false
-  await loadAll()
 }
 
 async function deleteProvider(row) {
@@ -527,6 +531,7 @@ async function deleteProvider(row) {
 }
 
 async function testProvider(row) {
+  if (testingId.value) return
   testingId.value = row.id
   try {
     const res = await request.post(`/providers/${row.id}/test`)
@@ -554,18 +559,33 @@ function openMcpModal(row) {
 }
 
 async function saveMcp() {
-  if (!mForm.name.trim() || !mForm.endpointUrl.trim()) {
-    ElMessage.warning('请填写名称与 Endpoint URL')
+  if (savingMcp.value) return // 并发点击重复提交防护
+  const check = validateMcpForm(mForm)
+  if (!check.ok) {
+    ElMessage.warning(check.message)
     return
   }
-  if (mEditId.value) await request.put(`/mcp/${mEditId.value}`, mForm)
-  else await request.post('/mcp', mForm)
-  ElMessage.success('MCP Server 已保存')
-  mDialog.value = false
-  await loadAll()
+  const payload = {
+    name: mForm.name.trim(),
+    description: (mForm.description || '').trim(),
+    transportType: (mForm.transportType || 'SSE').trim().toUpperCase(),
+    endpointUrl: mForm.endpointUrl.trim(),
+    enabled: mForm.enabled !== false,
+  }
+  savingMcp.value = true
+  try {
+    if (mEditId.value) await request.put(`/mcp/${mEditId.value}`, payload)
+    else await request.post('/mcp', payload)
+    ElMessage.success('MCP Server 已保存')
+    mDialog.value = false
+    await loadAll()
+  } finally {
+    savingMcp.value = false
+  }
 }
 
 async function syncMcp(row) {
+  if (syncingId.value) return
   syncingId.value = row.id
   try {
     const res = await request.post(`/mcp/${row.id}/sync`)

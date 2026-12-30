@@ -79,7 +79,7 @@
         <el-row :gutter="14">
           <el-col :span="12">
             <el-form-item label="温度 (Temp)">
-              <el-slider v-model="form.temperature" :min="0" :max="1.5" :step="0.1" show-input />
+              <el-slider v-model="form.temperature" :min="0" :max="2" :step="0.1" show-input />
             </el-form-item>
           </el-col>
           <el-col :span="12">
@@ -116,7 +116,7 @@
           </el-col>
           <el-col :span="12">
             <el-form-item label="相似度阈值">
-              <el-input-number v-model="form.ragThreshold" :min="0" :max="0.95" :step="0.05" :precision="2" />
+              <el-input-number v-model="form.ragThreshold" :min="0" :max="1" :step="0.05" :precision="2" />
             </el-form-item>
           </el-col>
         </el-row>
@@ -139,6 +139,8 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
+import { clampNumber } from '../../utils/pageHelper'
+import { validateAgentForm } from '../../utils/formRules'
 
 const router = useRouter()
 const agents = ref([])
@@ -149,6 +151,8 @@ const toolCatalog = ref([])
 const dialogVisible = ref(false)
 const editingId = ref(null)
 const saving = ref(false)
+const removing = ref(false)
+let loadSeq = 0
 
 const form = reactive({
   name: '',
@@ -175,6 +179,7 @@ const activeProviderModels = computed(() => {
 onMounted(loadAll)
 
 async function loadAll() {
+  const seq = ++loadSeq
   const [a, p, k, m, tc] = await Promise.all([
     request.get('/agents'),
     request.get('/providers'),
@@ -182,6 +187,8 @@ async function loadAll() {
     request.get('/mcp'),
     request.get('/chat/tools/catalog'),
   ])
+  // 连续刷新时旧响应不得覆盖新列表
+  if (seq !== loadSeq) return
   agents.value = a || []
   providers.value = p || []
   kbs.value = k || []
@@ -251,16 +258,35 @@ function onProviderChange(pid) {
 }
 
 async function save() {
-  if (!form.name.trim()) {
-    ElMessage.warning('请填写智能体名称')
+  if (saving.value) return // 并发点击重复提交防护
+  const check = validateAgentForm(form)
+  if (!check.ok) {
+    ElMessage.warning(check.message)
     return
+  }
+  const payload = {
+    name: form.name.trim(),
+    description: (form.description || '').trim(),
+    systemPrompt: (form.systemPrompt || '').trim(),
+    providerId: form.providerId ?? null,
+    modelName: (form.modelName || '').trim(),
+    // 与后端 AgentService.applyFields 的收敛区间保持一致：temp [0,2]、maxHistory [2,60]、
+    // ragTopK [1,15]、ragThreshold [0,1]；清空导致的 NaN 回退默认值，避免 400。
+    temperature: clampNumber(form.temperature, 0, 2, 0.7),
+    maxHistory: clampNumber(form.maxHistory, 2, 60, 20),
+    enabledTools: [...(form.enabledTools || [])],
+    approvalTools: [...(form.approvalTools || [])],
+    kbIds: [...(form.kbIds || [])],
+    mcpServerIds: [...(form.mcpServerIds || [])],
+    ragTopK: clampNumber(form.ragTopK, 1, 15, 5),
+    ragThreshold: clampNumber(form.ragThreshold, 0, 1, 0.35),
   }
   saving.value = true
   try {
     if (editingId.value) {
-      await request.put(`/agents/${editingId.value}`, form)
+      await request.put(`/agents/${editingId.value}`, payload)
     } else {
-      await request.post('/agents', form)
+      await request.post('/agents', payload)
     }
     ElMessage.success('保存成功')
     dialogVisible.value = false
@@ -271,14 +297,20 @@ async function save() {
 }
 
 async function remove(agent) {
+  if (removing.value) return
   try {
     await ElMessageBox.confirm(`确认删除智能体「${agent.name}」吗？`, '提示', { type: 'warning' })
   } catch {
     return // 用户取消 / 关闭弹窗
   }
-  await request.delete(`/agents/${agent.id}`)
-  ElMessage.success('已删除')
-  await loadAll()
+  removing.value = true
+  try {
+    await request.delete(`/agents/${agent.id}`)
+    ElMessage.success('已删除')
+    await loadAll()
+  } finally {
+    removing.value = false
+  }
 }
 </script>
 
