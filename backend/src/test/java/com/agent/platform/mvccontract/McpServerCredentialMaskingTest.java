@@ -1,5 +1,6 @@
 package com.agent.platform.mvccontract;
 
+import com.agent.platform.common.McpHeaderGuard;
 import com.agent.platform.controller.McpServerController;
 import com.agent.platform.entity.AiMcpServer;
 import com.agent.platform.mapper.McpServerMapper;
@@ -16,6 +17,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,6 +46,11 @@ class McpServerCredentialMaskingTest extends AbstractMvcContractTest {
     void setUpController() {
         mcpService = mock(McpClientService.class);
         mcpServerMapper = mock(McpServerMapper.class);
+        // Default stub mirrors service decryptHeaderMap for plaintext legacy rows; encrypted cases stub explicitly.
+        lenient().when(mcpService.decryptHeadersForMerge(any())).thenAnswer(inv -> {
+            String json = inv.getArgument(0);
+            return McpHeaderGuard.parseHeaders(json, new ObjectMapper());
+        });
         mockMvc = buildMvc(new McpServerController(mcpService, mcpServerMapper, new ObjectMapper()));
     }
 

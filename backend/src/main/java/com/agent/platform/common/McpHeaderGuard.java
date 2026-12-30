@@ -12,10 +12,11 @@ import java.util.Map;
  *
  * <p>Design constraints:
  * <ul>
- *   <li>Runtime MCP invocation (McpClientService) reads the persisted {@code headersJson}
- *     entity field directly, so the DB store keeps plaintext headers for now; this class only
- *     masks values on the controller-facing response copy and preserves stored values when the
- *     frontend submits the fixed mask back. It never writes a masked value into the entity or DB.</li>
+ *   <li>{@code headers_json} is persisted as an AES-256-GCM envelope via {@code CryptoUtil}
+ *     (legacy plaintext JSON rows remain readable). Runtime MCP invocation and controller-side
+ *     pre-update merging decrypt through {@code McpClientService}; this class only masks values on
+ *     the controller-facing response copy and preserves stored values when the frontend submits
+ *     the fixed mask back. It never writes a masked value into the entity or DB.</li>
  *   <li>A header name is treated as sensitive when it contains (case-insensitively) an
  *     authorization / api-key / token / secret / password / cookie token.</li>
  * </ul>

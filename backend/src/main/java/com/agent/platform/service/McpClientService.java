@@ -610,6 +610,14 @@ public class McpClientService {
         }
     }
 
+    /**
+     * Decrypts a persisted {@code headersJson} column value (encrypted envelope or legacy plaintext JSON)
+     * for pre-update mask merging in the controller. Never returns ciphertext or throws on missing input.
+     */
+    public Map<String, String> decryptHeadersForMerge(String storedHeadersJson) {
+        return decryptHeaderMap(storedHeadersJson);
+    }
+
     private Map<String, String> decryptHeaderMap(String stored) {
         return McpHeaderGuard.parseHeaders(decryptStoredHeaders(stored), objectMapper);
     }

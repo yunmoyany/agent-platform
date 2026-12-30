@@ -83,17 +83,19 @@ public class McpServerController {
     /**
      * Replaces any mask-submitted sensitive header with the stored original, so the service layer
      * never persists a {@link McpHeaderGuard#MASK} literal or wipes previously configured credentials.
-     * Read-only lookup; ownership is still enforced by the service's {@code requireOwned}.
+     * Stored headers may be an encrypted envelope, so decryption goes through {@code mcpClientService}
+     * rather than parsing the raw column value as plaintext JSON. Ownership is still enforced by
+     * the service's {@code requireOwned}.
      */
     private void preserveStoredHeadersIfMasked(McpClientService.SaveMcpReq req, Long id) {
-        if (mcpServerMapper == null || objectMapper == null || req == null) {
+        if (mcpServerMapper == null || req == null || mcpClientService == null) {
             return;
         }
         AiMcpServer existing = mcpServerMapper.selectById(id);
         if (existing == null) {
             return;
         }
-        Map<String, String> stored = McpHeaderGuard.parseHeaders(existing.getHeadersJson(), objectMapper);
+        Map<String, String> stored = mcpClientService.decryptHeadersForMerge(existing.getHeadersJson());
         req.setHeaders(McpHeaderGuard.mergeForUpdate(req.getHeaders(), stored));
     }
 }
