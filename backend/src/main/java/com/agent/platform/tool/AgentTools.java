@@ -19,12 +19,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 import java.net.URLEncoder;
+import java.sql.ResultSetMetaData;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -193,13 +195,40 @@ public class AgentTools {
             Long tenantUserId = ToolContextHolder.currentUserId();
             String safeSql = SafeSqlValidator.validateForTenant(sql, tenantUserId);
             // Second-layer guard: configurable dynamic allowlist + hard-deny sensitive tables
-            // + anti-bypass check preventing sensitive columns from being returned under aliases.
+            // + anti-bypass check preventing sensitive columns (even inside expressions) from escaping under aliases.
             SqlToolTableGuard.checkAllowed(safeSql, sqlToolProperties.normalizedAllowedTables(),
                     sqlToolProperties.normalizedMaskedColumns());
-            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> sqlToolJdbcTemplate.queryForList(safeSql));
-            // Mask sensitive columns by output label AND AST-resolved source column name before returning to LLM.
-            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns(),
-                    SqlToolTableGuard.deriveSourceColumnsByLabel(safeSql));
+            // Combine AST-resolved source column names (works for tenant-rewritten aliases) with live JDBC
+            // ResultSetMetaData#getColumnName so sensitive columns stay masked even behind benign aliases.
+            Map<String, String> astSourceByLabel = SqlToolTableGuard.deriveSourceColumnsByLabel(safeSql);
+            Map<String, String> sourceByLabel = new LinkedHashMap<>();
+            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status ->
+                    sqlToolJdbcTemplate.query(safeSql, (ResultSetExtractor<List<Map<String, Object>>>) rs -> {
+                        ResultSetMetaData meta = rs.getMetaData();
+                        int cols = meta.getColumnCount();
+                        sourceByLabel.clear();
+                        for (int i = 1; i <= cols; i++) {
+                            String label = meta.getColumnLabel(i);
+                            String jdbcCol = meta.getColumnName(i);
+                            String astCol = astSourceByLabel.get(label);
+                            if (astCol != null && !astCol.isBlank()) {
+                                sourceByLabel.put(label, astCol);
+                            } else if (jdbcCol != null && !jdbcCol.isBlank()) {
+                                sourceByLabel.put(label, jdbcCol);
+                            }
+                        }
+                        List<Map<String, Object>> result = new ArrayList<>();
+                        while (rs.next()) {
+                            Map<String, Object> row = new LinkedHashMap<>();
+                            for (int i = 1; i <= cols; i++) {
+                                row.put(meta.getColumnLabel(i), rs.getObject(i));
+                            }
+                            result.add(row);
+                        }
+                        return result;
+                    }));
+            // Mask sensitive columns by output label and source column name before rendering to LLM.
+            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns(), sourceByLabel);
             if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }

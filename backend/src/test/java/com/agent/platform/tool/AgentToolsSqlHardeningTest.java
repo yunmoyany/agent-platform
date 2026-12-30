@@ -9,6 +9,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -57,7 +58,7 @@ class AgentToolsSqlHardeningTest {
         registry = new SimpleMeterRegistry();
         AgentTools tools = buildTools(props, registry);
 
-        when(sqlJdbc.queryForList(anyString())).thenReturn(List.of(
+        when(sqlJdbc.query(anyString(), any(ResultSetExtractor.class))).thenReturn(List.of(
                 Map.of("tool_name", "web_search", "password", "p@ssw0rd", "cnt", 5L)));
         ToolContextHolder.bind(7L);
 
@@ -73,7 +74,8 @@ class AgentToolsSqlHardeningTest {
         assertEquals(1, success.count());
         assertNull(registry.find("sql.tool.slow").counter(), "未超阈值不应计慢查询");
 
-        verify(sqlJdbc).queryForList(argThat(sql -> sql.contains("ai_tool_log.user_id = 7")));
+        verify(sqlJdbc).query(argThat((String sql) -> sql.contains("ai_tool_log.user_id = 7")),
+                any(ResultSetExtractor.class));
         verify(tx).execute(any());
         verifyNoInteractions(cityMapper);
     }
@@ -121,7 +123,7 @@ class AgentToolsSqlHardeningTest {
         registry = new SimpleMeterRegistry();
         AgentTools tools = buildTools(props, registry);
 
-        when(sqlJdbc.queryForList(anyString())).thenReturn(List.of(
+        when(sqlJdbc.query(anyString(), any(ResultSetExtractor.class))).thenReturn(List.of(
                 Map.of("name", "武汉", "population", 1200L)));
         ToolContextHolder.bind(1L);
 
@@ -147,13 +149,13 @@ class AgentToolsSqlHardeningTest {
         });
         AgentTools tools = new AgentTools(cityMapper, sqlJdbc, tx, new ObjectMapper());
 
-        when(sqlJdbc.queryForList(anyString())).thenReturn(List.of(
+        when(sqlJdbc.query(anyString(), any(ResultSetExtractor.class))).thenReturn(List.of(
                 Map.of("name", "成都", "population", 2100L)));
         ToolContextHolder.bind(1L);
 
         String result = tools.executeReadOnlySql("SELECT name, population FROM demo_city");
         assertTrue(result.contains("成都"), "旧构造器路径应正常执行: " + result);
-        verify(sqlJdbc).queryForList(anyString());
+        verify(sqlJdbc).query(anyString(), any(ResultSetExtractor.class));
     }
 
     @Test
@@ -161,7 +163,7 @@ class AgentToolsSqlHardeningTest {
         SqlToolProperties props = new SqlToolProperties();
         registry = new SimpleMeterRegistry();
         AgentTools tools = buildTools(props, registry);
-        when(sqlJdbc.queryForList(anyString())).thenThrow(new RuntimeException("db down"));
+        when(sqlJdbc.query(anyString(), any(ResultSetExtractor.class))).thenThrow(new RuntimeException("db down"));
         ToolContextHolder.bind(7L);
 
         String result = tools.executeReadOnlySql("SELECT tool_name FROM ai_tool_log");
