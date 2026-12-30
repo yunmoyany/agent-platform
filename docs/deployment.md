@@ -88,7 +88,7 @@ docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --buil
 
 Text-to-SQL 工具装配独立只读连接池与专属 MySQL 账号 `agent_readonly`，仅对白名单 8 张分析/演示表授予 `SELECT`，完整方案见 [**readonly-sql.md**](./readonly-sql.md)。
 
-**新环境（MySQL 数据卷为空，容器首启）**：`docker-compose.yml` 已将 [`ops/mysql/init/`](../ops/mysql/init) 挂载到 `/docker-entrypoint-initdb.d/`，首启自动执行 `01-readonly-user.sql` 建号授权，无需额外操作。
+**新环境（MySQL 数据卷为空，容器首启）**：`docker-compose.yml` 已将 [`ops/mysql/init/`](../ops/mysql/init) 挂载到 `/docker-entrypoint-initdb.d/`。initdb 早于后端 Flyway 建表执行，`01-readonly-user.sql` 先创建 `agent_readonly` 账号并定义授权补齐存储过程（过程内逐表判断 `information_schema` 中表已存在才授权，缺表跳过，避免首启 ERROR 1146）；后端启动、Flyway 建表完成后由 `ReadonlyGrantInitializer` 回调该过程补齐 8 张白名单表的 `SELECT`，无需额外操作。
 
 **已有数据卷（init 脚本不会重复执行，必做手动授权）**：
 

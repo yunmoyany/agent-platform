@@ -85,7 +85,7 @@
 
 ### 4.1 新环境（数据卷为空，容器首次初始化）
 
-`docker-compose.yml` 已将 `./ops/mysql/init` 以只读方式挂载到 `/docker-entrypoint-initdb.d/`，MySQL 首启时自动执行 `01-readonly-user.sql` 创建 `agent_readonly` 账号并逐表授权；backend 环境变量默认注入 `SQL_READONLY_DB_USERNAME=agent_readonly` 与开发默认密码。
+`docker-compose.yml` 已将 `./ops/mysql/init` 以只读方式挂载到 `/docker-entrypoint-initdb.d/`。initdb 在后端 Flyway 建表**之前**执行，此刻 8 张业务表尚未创建，因此 `01-readonly-user.sql` 只创建 `agent_readonly` 账号并定义一个 `SQL SECURITY DEFINER` 授权补齐存储过程（过程内逐表查 `information_schema.tables`，仅对已存在的表授权、缺表跳过，避免 MySQL 8.0 ERROR 1146 中止首启）；后端启动、Flyway 建表完成后由 `common/ReadonlyGrantInitializer` 回调该过程补齐 8 张白名单表的 `SELECT`。backend 环境变量默认注入 `SQL_READONLY_DB_USERNAME=agent_readonly` 与开发默认密码。
 
 > 脚本内的开发默认密码 `AgentReadOnly#2026!` 仅供开箱演示，**生产必须修改**：在 `.env` 中设置 `SQL_READONLY_DB_PASSWORD`，并按 4.2 流程在库内同步更新密码。
 
@@ -121,7 +121,8 @@ SHOW GRANTS FOR 'agent_readonly'@'%';
 | `backend/.../config/SqlToolProperties.java` | `app.sql-tool` 配置属性绑定 |
 | `backend/.../config/SqlToolDataSourceConfig.java` | 专用只读池 / 只读 JdbcTemplate / 只读事务模板装配 |
 | `backend/.../tool/AgentTools.java` | SQL 查询切换到专用模板与事务（AST 校验与租户上下文逻辑不变） |
-| `ops/mysql/init/01-readonly-user.sql` | 空数据卷首启自动初始化授权脚本 |
+| `backend/.../common/ReadonlyGrantInitializer.java` | 应用启动后回调授权补齐存储过程，幂等补齐只读账号白名单表 `SELECT`；失败仅 WARN 不阻断启动 |
+| `ops/mysql/init/01-readonly-user.sql` | 空数据卷首启建号 + 定义 DEFINER 授权补齐过程（缺表跳过，后端启动后回调） |
 | `ops/mysql/provision-readonly-user.sql` | 已有数据卷手动授权脚本（占位符密码） |
 | `backend/src/test/java/.../config/SqlToolDataSourceConfigTest.java` | 回退规则、只读池、模板超时与 Bean 定义不变量测试 |
 | `backend/src/test/java/.../tool/AgentToolsReadOnlyExecutionTest.java` | SQL 经只读事务模板 + 专用模板执行、校验失败不触库测试 |
