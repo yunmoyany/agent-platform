@@ -1,5 +1,6 @@
 package com.agent.platform.service;
 
+import com.agent.platform.common.ErrorTextSanitizer;
 import com.agent.platform.entity.AiToolLog;
 import com.agent.platform.mapper.MessageMapper;
 import com.agent.platform.mapper.ToolLogMapper;
@@ -9,10 +10,32 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Service
 public class ToolLogService {
+
+    /**
+     * Credential keys recognized in tool params / results. Matching is case-insensitive and
+     * tolerates underscores/hyphens in the key name. Error-message infrastructure scrubbing
+     * (JDBC URLs, IPs/ports, paths, secret assignments) is delegated to {@link ErrorTextSanitizer}.
+     */
+    private static final String SECRET_KEY =
+            "password|passwd|api[_-]?key|apikey|secret|token|authorization|bearer|access[_-]?key|access[_-]?token|credential";
+
+    /** JSON string value: {@code "password": "secret"}. */
+    private static final Pattern SECRET_JSON = Pattern.compile(
+            "(\"(?:" + SECRET_KEY + ")\"\\s*:\\s*)\"([^\"]*)\"", Pattern.CASE_INSENSITIVE);
+
+    /** Bare {@code key=value} / {@code key: value} credential fragment (quotes tolerated). */
+    private static final Pattern SECRET_KV = Pattern.compile(
+            "(?i)(" + SECRET_KEY + ")\\s*[=:]\\s*['\"]?([^\\s,;&\"'\\\\]+)['\"]?");
+
+    /** Authorization header bearer token. */
+    private static final Pattern BEARER = Pattern.compile("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+");
+
+    private static final String MASK = "***";
 
     private final ToolLogMapper toolLogMapper;
     private final MessageMapper messageMapper;
@@ -37,10 +60,13 @@ public class ToolLogService {
             row.setTraceId(traceId);
             row.setToolName(toolName);
             row.setToolSource(toolSource);
-            row.setToolParams(truncate(toolParams, 4000));
-            row.setToolResult(truncate(toolResult, 8000));
+            // Truncate before masking so regex runs on a bounded string (no ReDoS); then mask
+            // credential patterns before the row is persisted. Error-message infrastructure
+            // literals are scrubbed by the shared ErrorTextSanitizer.
+            row.setToolParams(maskSecrets(safeTruncate(toolParams, 4000)));
+            row.setToolResult(maskSecrets(safeTruncate(toolResult, 8000)));
             row.setStatus(status);
-            row.setErrorMessage(truncate(errorMessage, 480));
+            row.setErrorMessage(ErrorTextSanitizer.scrubSensitive(safeTruncate(errorMessage, 480), null));
             row.setCostTimeMs(costTimeMs);
             toolLogMapper.insert(row);
             meterRegistry.counter("agent.tool.calls.total",
@@ -141,7 +167,26 @@ public class ToolLogService {
     }
 
     private String truncate(String s, int max) {
+        return safeTruncate(s, max);
+    }
+
+    /** Code-point-safe truncation: never splits an emoji / surrogate pair. */
+    private static String safeTruncate(String s, int max) {
         if (s == null) return null;
-        return s.length() <= max ? s : s.substring(0, max) + "...";
+        if (s.length() <= max) return s;
+        int end = s.offsetByCodePoints(0, max);
+        return s.substring(0, end) + "...";
+    }
+
+    /** Masks credential patterns in params / result text. */
+    private static String maskSecrets(String input) {
+        if (input == null) return null;
+        String s = input;
+        // Bearer first: KV masking of `Authorization: Bearer <token>` would otherwise strip the
+        // `Bearer` prefix and leave the raw token dangling.
+        s = BEARER.matcher(s).replaceAll("Bearer " + MASK);
+        s = SECRET_JSON.matcher(s).replaceAll("$1\"" + MASK + "\"");
+        s = SECRET_KV.matcher(s).replaceAll("$1=" + MASK);
+        return s;
     }
 }

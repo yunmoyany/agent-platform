@@ -18,9 +18,12 @@ public class AiToolLog {
     private String traceId;
     private String toolName;
     private String toolSource;
+    /** Tool call input; credential patterns are masked and the content is truncated before persistence. */
     private String toolParams;
+    /** Tool call output; credential patterns are masked and the content is truncated before persistence. */
     private String toolResult;
     private String status;
+    /** Sanitized error summary; internal JDBC/IP/path literals are scrubbed before persistence. */
     private String errorMessage;
     private Long costTimeMs;
     private LocalDateTime createdTime;

@@ -6,6 +6,7 @@ import com.agent.platform.service.QdrantClientService;
 import com.agent.platform.service.QwenEmbeddingService;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -14,17 +15,36 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.*;
 
 /**
  * Built-in standard MCP (Model Context Protocol) Streamable HTTP JSON-RPC 2.0 server.
  * Allows out-of-the-box demonstration of MCP `tools/list` discovery and `tools/call` execution
  * without requiring an external third-party MCP server.
+ *
+ * <p>授权模型（纵深防御）：
+ * <ul>
+ *   <li>该端点在 {@code SecurityConfig} 中被 `permitAll`（不要求 JWT），因此鉴权完全由本控制器自身完成；</li>
+ *   <li>仅接受本机回环地址（loopback）发起的调用；拒绝携带代理转发头的请求，避免反向代理改写来源后绕过回环判断；</li>
+ *   <li>若配置了内部共享令牌（`app.mcp.builtin.token`，环境变量 `MCP_BUILTIN_TOKEN`），则额外要求请求头
+ *   `X-Internal-Token`（或 `Authorization: Bearer <token>`）常量时间匹配；未配置令牌时该检查关闭，
+ *   供本服务内部 `McpClientService` 回环自调用，不附带任何凭证。</li>
+ * </ul>
+ * 暴露的工具仅为只读聚合统计（运行摘要、知识库资产清单），不提供任意 SQL 查询或沙箱代码执行能力。
  */
 @Slf4j
 @RestController
 @RequestMapping("/api/mcp-builtin")
 public class BuiltinMcpController {
+
+    /** 可选内部共享令牌；空字符串表示关闭令牌校验，仅保留回环限制。 */
+    @Value("${app.mcp.builtin.token:}")
+    private String internalToken;
+
+    private static final List<String> FORWARDING_HEADERS = List.of(
+            "X-Forwarded-For", "X-Real-IP", "X-Forwarded-Host", "Forwarded");
 
     private final JdbcTemplate jdbcTemplate;
     private final QdrantClientService qdrantClient;
@@ -40,10 +60,8 @@ public class BuiltinMcpController {
 
     @PostMapping("/rpc")
     public Map<String, Object> handleRpc(@RequestBody Map<String, Object> req, HttpServletRequest httpRequest) {
-        String remoteAddr = httpRequest == null ? "" : httpRequest.getRemoteAddr();
-        if (!isLoopback(remoteAddr)) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, "内置运维 MCP 仅允许本机回环调用");
-        }
+        authorize(httpRequest);
+
         Object id = req.get("id");
         String method = String.valueOf(req.getOrDefault("method", ""));
         @SuppressWarnings("unchecked")
@@ -76,6 +94,51 @@ public class BuiltinMcpController {
         resp.put("id", id);
         resp.put("result", result);
         return resp;
+    }
+
+    /** 回环 + 转发头 + 可选内部令牌校验。任一不满足即抛 403。 */
+    private void authorize(HttpServletRequest httpRequest) {
+        String remoteAddr = httpRequest == null ? "" : httpRequest.getRemoteAddr();
+        if (!isLoopback(remoteAddr)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "内置运维 MCP 仅允许本机回环调用");
+        }
+        if (hasForwardingHeader(httpRequest)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "内置运维 MCP 不接受代理转发请求");
+        }
+        if (internalToken != null && !internalToken.isBlank()) {
+            String presented = resolvePresentedToken(httpRequest);
+            if (!constantTimeEquals(internalToken, presented)) {
+                throw new BusinessException(ErrorCode.FORBIDDEN, "内置运维 MCP 凭证无效");
+            }
+        }
+    }
+
+    private static boolean hasForwardingHeader(HttpServletRequest httpRequest) {
+        if (httpRequest == null) return false;
+        for (String header : FORWARDING_HEADERS) {
+            if (httpRequest.getHeader(header) != null && !httpRequest.getHeader(header).isBlank()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String resolvePresentedToken(HttpServletRequest httpRequest) {
+        if (httpRequest == null) return null;
+        String token = httpRequest.getHeader("X-Internal-Token");
+        if (token != null && !token.isBlank()) return token.trim();
+        String authorization = httpRequest.getHeader("Authorization");
+        if (authorization != null && authorization.startsWith("Bearer ")) {
+            return authorization.substring(7).trim();
+        }
+        return null;
+    }
+
+    private static boolean constantTimeEquals(String expected, String presented) {
+        if (presented == null) return false;
+        byte[] expectedBytes = expected.getBytes(StandardCharsets.UTF_8);
+        byte[] presentedBytes = presented.getBytes(StandardCharsets.UTF_8);
+        return MessageDigest.isEqual(expectedBytes, presentedBytes);
     }
 
     private Map<String, Object> handleToolCall(Map<String, Object> params) {
