@@ -426,7 +426,7 @@ public class KnowledgeBaseService {
         int safeTopK = Math.max(1, Math.min(MAX_TOP_K, topK));
         long startNs = System.nanoTime();
         try {
-            int candidateK = Math.max(safeTopK * 3, 12);
+            int candidateK = Math.min(MAX_TOP_K, Math.max(safeTopK * 3, 12));
 
             boolean needVector = !"KEYWORD".equals(effectiveMode);
             boolean needLexical = !"VECTOR".equals(effectiveMode);
