@@ -155,7 +155,9 @@ public class HistoryService {
                                             String toolCallsJson, String citationsJson,
                                             int promptTokens, int completionTokens, long latencyMs) {
         AiSession session = sessionMapper.selectById(sessionId);
-        if (session == null) return null;
+        if (session == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "会话不存在，无法写入 assistant 消息");
+        }
         if (!userId.equals(session.getUserId())) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "无权向该会话写入消息");
         }
