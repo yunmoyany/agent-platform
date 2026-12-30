@@ -7,6 +7,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -37,6 +38,17 @@ public class SecuritySecretStrengthChecker {
             "AgentDb#2026!",
             "AgentRedis#2026!",
             "AgentReadOnly#2026!"
+    );
+
+    /**
+     * Common weak / well-known dictionary passwords rejected for any secret (case-insensitive).
+     * Length alone does not make a secret strong: a long-but-guessable passphrase still fails here.
+     */
+    private static final Set<String> COMMON_WEAK_PASSWORDS = Set.of(
+            "password", "password123", "passw0rd", "p@ssw0rd", "123456", "1234567", "12345678",
+            "123456789", "1234567890", "111111", "000000", "abc123", "qwerty", "admin", "admin123",
+            "root", "letmein", "secret", "default", "changeme", "iloveyou", "monkey", "dragon",
+            "football", "sunshine", "master", "shadow", "agentplatform", "demo1234"
     );
 
     private final Environment environment;
@@ -85,8 +97,11 @@ public class SecuritySecretStrengthChecker {
         if (secret == null || secret.isBlank()) {
             throw new IllegalStateException(label + " 未配置，拒绝启动");
         }
-        if (KNOWN_PUBLIC_DEFAULTS.contains(secret)) {
+        if (isKnownDefault(secret, KNOWN_PUBLIC_DEFAULTS)) {
             throw new IllegalStateException(label + " 仍为源码内置公开默认值，生产环境必须通过环境变量注入强随机密钥后再启动");
+        }
+        if (isCommonWeak(secret)) {
+            throw new IllegalStateException(label + " 为常见弱口令/字典口令，生产环境必须使用强随机密钥");
         }
         if (secret.length() < 32) {
             throw new IllegalStateException(label + " 长度不足 32 字节，拒绝启动");
@@ -96,14 +111,26 @@ public class SecuritySecretStrengthChecker {
     /**
      * Weak-default check for database-style credentials. A blank value is allowed: the SQL-tool
      * read-only datasource deliberately falls back to the primary datasource when unconfigured;
-     * only a known shipped weak default is rejected.
+     * only a known shipped weak default or a common dictionary password is rejected.
      */
     private void requireNotWeakDefault(String secret, String label) {
         if (secret == null || secret.isBlank()) {
             return;
         }
-        if (KNOWN_WEAK_DEFAULTS.contains(secret)) {
-            throw new IllegalStateException(label + " 仍为 compose/init 脚本内置公开弱默认值，生产环境必须通过环境变量注入强密码后再启动");
+        if (isKnownDefault(secret, KNOWN_WEAK_DEFAULTS) || isCommonWeak(secret)) {
+            throw new IllegalStateException(label + " 仍为 compose/init 脚本内置公开弱默认值或常见弱口令，生产环境必须通过环境变量注入强密码后再启动");
         }
+    }
+
+    private static boolean isKnownDefault(String secret, Set<String> known) {
+        String lower = secret.trim().toLowerCase(Locale.ROOT);
+        return known.stream().anyMatch(d -> d.toLowerCase(Locale.ROOT).equals(lower));
+    }
+
+    private static boolean isCommonWeak(String secret) {
+        if (secret == null || secret.isBlank()) {
+            return false;
+        }
+        return COMMON_WEAK_PASSWORDS.contains(secret.trim().toLowerCase(Locale.ROOT));
     }
 }
