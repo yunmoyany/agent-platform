@@ -18,7 +18,7 @@ flowchart TB
         FILTERS["过滤链：TraceIdFilter (MDC) → JwtAuthFilter → RateLimitFilter (Lua ZSET)"]
         ORCH["ChatService（ReAct 编排 + Typed SSE + doOnCancel 断连取消）"]
         TOOL["ObservableToolCallback + ToolContextHolder（租户绑定与清理）"]
-        HITL["HitlApprovalService（DB CAS + Redis Pub/Sub 跨节点唤醒）"]
+        HITL["HitlApprovalService（DB CAS + Pub/Sub 唤醒 + DB 对账兜底 + 断连取消）"]
         GUARD["安全护栏：SafeSqlValidator (JSqlParser AST) / SafeMathEvaluator / SafeUrlValidator (SSRF)"]
         MODEL["DynamicChatModelFactory（多模型动态路由）"]
         RAG["KnowledgeBaseService（双线程池异步入库 + 并发两阶段检索）"]
@@ -66,6 +66,8 @@ flowchart TB
 核心并发与可靠性设计：
 - **非阻塞响应式桥接与断连取消**：`ChatService` 使用 Project Reactor `Sinks.Many` 汇聚模型流与工具事件，并将执行调度到 `Schedulers.boundedElastic()`；通过 `sink.asFlux().doOnCancel(upstream::dispose)` + `AtomicBoolean finalized` 守卫，保证客户端点击「停止」或关闭页面时立刻中断上游 LLM 请求与挂起等待，杜绝 Token 浪费与线程泄漏。
 - **消除唤醒丢失竞态（Happens-Before）**：`HitlApprovalService.createPending()` **先将 `CompletableFuture` 注册进 `pending` Map，再执行 `approvalMapper.insert()`**（写库异常时回滚移除），确保审批单对任意线程/节点可见的瞬间 Future 必已就绪；统一由 `awaitDecision()` 的 `finally` 清理，杜绝竞态与内存泄漏。
+- **分段等待 + DB 状态对账兜底**：`awaitDecision()` 不再单次长阻塞 `future.get(timeout)`，而是按 **2 秒分段 `future.get(min(2000ms, remaining))`** 轮询；每次醒来后读取 DB 最新状态对账——Redis Pub/Sub 为主实时唤醒通道，一旦 Pub/Sub 消息丢失或跨节点唤醒丢失，以库内 `ai_approval_request` 决议状态为准（`APPROVED` / `REJECTED` 等终态直接还原为决策），超时边界上 DB 已决议状态胜出，避免消息丢失导致挂死。
+- **断连/流错误主动取消挂起审批**：SSE 客户端断连（`doOnCancel`）与模型流报错（`err` 回调）都会遍历当前回合 `ToolExecutionContext` 记录的待决议审批 ID，调用 `cancelPending()`：本地 Future 以「审批流提前中止」决策完成唤醒，DB 行标记为 `TIMEOUT`，被阻塞的工具线程不再干等 120s 超时；`ai_approval_request` 状态 CAS 语义（`WHERE id=? AND user_id=? AND status='PENDING'`）保持不变。
 - **多副本集群扩展（DB CAS + Redis Pub/Sub）**：审批决策通过 `WHERE id=? AND user_id=? AND status='PENDING'` 原子条件更新防止并发重复审批；成功后既执行本地快速唤醒，又通过 `RedisPubSubConfig` 向 `agent:hitl:resolved` 频道广播，负载均衡落到其他节点也能跨实例唤醒持有 `CompletableFuture` 的节点。
 
 ```mermaid
@@ -82,15 +84,18 @@ sequenceDiagram
     Note over NodeA: 先 pending.put(id, future) 再 INSERT DB（防唤醒丢失）
     NodeA->>DB: INSERT ai_approval_request (status=PENDING)
     NodeA-->>User: SSE event: approval_required (approvalId, params)
-    Note over NodeA: 工具线程调用 future.get(120s) 挂起
+    Note over NodeA: 工具线程分段 future.get(2s) 挂起；每段醒来对账 DB 最新状态（Pub/Sub 丢包兜底）
 
     User->>NodeB: POST /api/approvals/{id}/decision (负载均衡命中任意节点)
     NodeB->>DB: UPDATE ... WHERE id=? AND user_id=? AND status='PENDING' (CAS)
     DB-->>NodeB: affectedRows = 1（若为 0 则抛出 409 CONFLICT）
     NodeB->>Redis: PUBLISH agent:hitl:resolved {approvalId, approved, status, note}
     Redis-->>NodeA: onPubSubMessage() -> future.complete(decision)
+    Note over NodeA: Pub/Sub 唤醒；若消息丢失，DB 对账轮询读到终态后同样还原决策
     Note over NodeA: Node A 毫秒级唤醒，绑定 ToolContextHolder 执行受控工具
     NodeA-->>User: SSE event: approval_resolved -> tool_end -> token -> done
+
+    Note over NodeA,User: 断连 / 模型流报错：cancelPending() 完成 Future 唤醒 + DB 标记 TIMEOUT，释放被阻塞工具线程
 ```
 
 ---
@@ -122,11 +127,20 @@ flowchart LR
 
 | 防线维度 | 实现组件 | 核心机制 |
 | :--- | :--- | :--- |
-| **AST 级 Text-to-SQL + 行级重写** | `SafeSqlValidator`、`ToolContextHolder`、`AgentTools` | JSqlParser 5.2 深度遍历整棵 AST（含子查询/`UNION`/`WITH` CTE）：阻断非 `SELECT`、加锁读、跨库 Schema、高危函数与 `OFFSET > 1000`；对 7 张多租户分析表自动注入括号包裹的 `(orig_where) AND <alias>.user_id = ?` 防 `OR 1=1` 逃逸；在 `readOnly=true, timeout=5s` 事务中执行 |
+| **Text-to-SQL 三重防线** | `SafeSqlValidator`、`ToolContextHolder`、`AgentTools`、`SqlToolDataSourceConfig` | ① **应用层 AST**：JSqlParser 5.2 深度遍历整棵 AST（含子查询/`UNION`/`WITH` CTE），阻断非 `SELECT`、加锁读、跨库 Schema、高危函数与 `OFFSET > 1000`，对 7 张多租户分析表自动注入括号包裹的 `(orig_where) AND <alias>.user_id = ?` 防 `OR 1=1` 逃逸；② **数据库层最小授权**：专属只读账号 `agent_readonly` 仅对 8 张白名单表 `SELECT`，隔离 `sys_user`（密码哈希）与 `ai_model_provider`（加密密钥列），无写/DDL/DCL 权限；③ **只读事务与超时**：专用 Hikari 只读池 + `readOnly=true` 事务模板，语句超时 `app.sql-tool.query-timeout-seconds`（默认 5s）。详见 [readonly-sql.md](./readonly-sql.md) |
 | **防 SpEL 表达式 RCE** | `SafeMathEvaluator` | 手写递归下降算术解析器替代 `SpelExpressionParser`，限制字符白名单、最大长度 256 与递归深度 32，彻底消除 Prompt Injection 导致的 RCE |
 | **SSRF 防护与回环锁死** | `SafeUrlValidator`、`BuiltinMcpController` | 对自定义模型 URL 与外部 MCP 端点强校验 `http/https`，解析 DNS 阻断云元数据（`169.254.169.254` / `100.100.100.200`）、Docker 内网服务（`mysql`/`redis`/`qdrant`）与私网 IP；内置 MCP 端点仅放行本机回环调用 |
 | **路由分级 Redis Lua 滑动窗口限流** | `RateLimitFilter` | 单次 RTT 执行 ZSET 滑动窗口 Lua 脚本（`ZREMRANGEBYSCORE + ZCARD + ZADD + PEXPIRE`），按 `auth`（IP 级 10/min 防爆破）、`eval`（6/min 防刷费）、`chat`（30/min）分级隔离限流，返回 `X-RateLimit-Policy / Limit / Remaining / Retry-After`，Redis 异常时 Fail-Open |
-| **身份认证、加密与缓存治理** | `JwtAuthFilter`、`CryptoUtil`、`HistoryService` | 无状态 HS256 JWT + Redis `jti` 登出黑名单；模型 API Key 使用 **AES-256-GCM**（12B 随机 IV + 128-bit Tag）加密落库；热会话上下文使用 Redis Hash `O(1)` 精确 `DEL` 淘汰（严禁 `KEYS *`）；`GlobalExceptionHandler` 对 500 异常脱敏仅返 `TraceId` |
+| **身份认证、加密与缓存治理** | `JwtAuthFilter`、`CryptoUtil`、`HistoryService` | 无状态 HS256 JWT + Redis `jti` 登出黑名单；模型 API Key 使用 **AES-256-GCM**（12B 随机 IV + 128-bit Tag）加密落库；`GlobalExceptionHandler` 对 500 异常脱敏仅返 `TraceId`；会话历史上下文见下节说明 |
+
+### 4.1 历史会话上下文与记忆预算
+
+`HistoryService` 负责把多轮对话历史安全地装配进 Prompt，缓存、过滤与预算三者协同如下：
+
+- **Redis 热缓存与严格排除过滤协同**：会话上下文按 `limit` 维度缓存在 Redis Hash（`agent:ctx:session:<sessionId>`）；读取时先取缓存候选，再在读取路径上严格按 `id < excludeMessageId` 过滤，排除当前轮尚未持久化的提问——**缓存本身不承担排除语义**，`excludeMessageId` 过滤与字符预算都在读取时应用，因此缓存窗口跨回合复用也不会把当前提问重复注入 Prompt。
+- **消息计数原子自增**：`ai_session.message_count` 由 SQL 原子更新 `COALESCE(message_count, 0) + 1` 完成，替代并发下的读-改-写，消除计数漂移。
+- **字符滑窗预算**：历史窗口按 **16000 字符**预算截断（单条注入消息上限 2000 字符），始终保留最近一轮；缓存变更时 `O(1)` 精确 `DEL` 淘汰，严禁 `KEYS *`。
+- **归属纵深校验**：创建会话、追加消息、读取历史等路径逐层校验会话 `user_id` 与智能体归属（本人或内置智能体），越权访问直接拒绝。
 
 ---
 
@@ -146,5 +160,6 @@ flowchart LR
 ## 6. 高可用容错、多级缓存与可观测性体系
 
 - **多级缓存与防击穿**：`QwenEmbeddingService` 实现 **Caffeine L1（10m）+ Redis L2（24h）+ Single-Flight 请求合并**（50 并发冷查询仅触发 1 次上游 API 调用）；`DynamicChatModelFactory` 使用有界 Caffeine 池化复用 `ChatClient`。
+- **语义检索缓存组件**：`SemanticSearchCache` 为独立 Spring Bean，在检索管道前提供本地内存语义缓存（精确文本短路 + 向量余弦相似度，默认阈值 `0.96`），按 `userId / kbIds / topK / scoreThreshold / mode` 分桶做租户硬隔离，Caffeine 有界容量 + TTL 过期，Embedding 异常一律降级为 miss 放行主流程；当前组件已落地，接入 `KnowledgeBaseService.search` 检索入口与失效调用点同步推进中，详见 [semantic-cache.md](./semantic-cache.md)。
 - **熔断与重试（Resilience4j）**：`ResilienceConfig` 为 Stage-2 `gte-rerank-v2` 挂载计数滑动窗口 `CircuitBreaker`（失败率 ≥ 50% 跳闸后 `<1 ms` 降级回 Stage-1 RRF），为 `QwenEmbeddingService` 挂载指数退避随机抖动 `Retry`，全量指标自动绑定 Micrometer 暴露至 Prometheus，且实时熔断状态同步透出至 `/api/health`。
-- **全链路 TraceId 与指标**：`TraceIdFilter` 注入 MDC `traceId`；暴露 `agent_tool_calls_total`、`agent_rag_search_duration_seconds`、`agent_embedding_cache_requests_total`、`agent_rerank_fallback_total` 及 Resilience4j 标准指标；集成 `springdoc-openapi` 提供 Bearer JWT 调试界面。详细压测与微基准结果见 [performance.md](./performance.md)。
+- **全链路 TraceId 与指标**：`TraceIdFilter` 注入 MDC `traceId`；暴露 `agent_tool_calls_total`、`agent_rag_search_duration_seconds`、`agent_embedding_cache_requests_total`、`agent_semantic_cache_requests_total`、`agent_rerank_fallback_total` 及 Resilience4j 标准指标；集成 `springdoc-openapi` 提供 Bearer JWT 调试界面。详细压测与微基准结果见 [performance.md](./performance.md)。

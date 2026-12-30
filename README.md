@@ -12,8 +12,9 @@
 ![Vue](https://img.shields.io/badge/Vue-3.5-4FC08D?logo=vuedotjs&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
+![Version](https://img.shields.io/badge/version-v2.9-6DB33F)
 
-[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [性能与容错报告](./docs/performance.md) · [部署与开发指南](./docs/deployment.md)
+[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [性能与容错报告](./docs/performance.md) · [部署与开发指南](./docs/deployment.md) · [Text-to-SQL 只读数据源](./docs/readonly-sql.md) · [语义检索缓存](./docs/semantic-cache.md)
 
 <br />
 
@@ -33,11 +34,30 @@
 
 | 生产落地痛点 | 本项目工程解法 | 核心源码 |
 | :--- | :--- | :--- |
-| **高危工具调用不可控** | ReAct 流式拦截 + **分布式 HITL 人工审批**（`CompletableFuture` + DB CAS 乐观锁 + **Redis Pub/Sub 跨节点唤醒** + SSE 断连自动取消） | [`ObservableToolCallback.java`](backend/src/main/java/com/agent/platform/tool/ObservableToolCallback.java) / [`HitlApprovalService.java`](backend/src/main/java/com/agent/platform/service/HitlApprovalService.java) |
+| **高危工具调用不可控** | ReAct 流式拦截 + **分布式 HITL 人工审批**（`CompletableFuture` + DB CAS 乐观锁 + **Redis Pub/Sub 跨节点唤醒** + 2s 分段等待 DB 状态对账兜底 + SSE 断连/流错误主动取消挂起审批） | [`ObservableToolCallback.java`](backend/src/main/java/com/agent/platform/tool/ObservableToolCallback.java) / [`HitlApprovalService.java`](backend/src/main/java/com/agent/platform/service/HitlApprovalService.java) |
 | **RAG 效果黑盒与上游抖动雪崩** | 异步多格式入库 + **并发 Stage-1 混合粗排 → Stage-2 `gte-rerank-v2` 精排（Resilience4j 熔断 `<1ms` 降级）** + **Caffeine L1 / Redis L2 + Single-Flight 防击穿** + 24 题防偏置评测 | [`KnowledgeBaseService.java`](backend/src/main/java/com/agent/platform/service/KnowledgeBaseService.java) / [`QwenEmbeddingService.java`](backend/src/main/java/com/agent/platform/service/QwenEmbeddingService.java) / [`QwenRerankService.java`](backend/src/main/java/com/agent/platform/service/QwenRerankService.java) |
-| **Prompt Injection / SSRF 安全风险** | **JSqlParser 5.2 AST 级只读 SQL 护栏 + 多租户行级 `WHERE` 自动重写**（防 `OR 1=1` 逃逸 + 5s 只读事务）；手写递归下降计算器防 SpEL RCE；**SSRF 护栏**阻断云元数据与内网 | [`SafeSqlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeSqlValidator.java) / [`SafeMathEvaluator.java`](backend/src/main/java/com/agent/platform/common/SafeMathEvaluator.java) / [`SafeUrlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeUrlValidator.java) |
+| **Prompt Injection / SSRF 安全风险** | **JSqlParser 5.2 AST 级只读 SQL 护栏 + 多租户行级 `WHERE` 自动重写**（防 `OR 1=1` 逃逸 + 5s 只读事务）+ **数据库层专属只读账号最小 SELECT 授权**（8 张白名单表，隔离 `sys_user` 与模型 Key 表）；手写递归下降计算器防 SpEL RCE；**SSRF 护栏**阻断云元数据与内网 | [`SafeSqlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeSqlValidator.java) / [`SafeMathEvaluator.java`](backend/src/main/java/com/agent/platform/common/SafeMathEvaluator.java) / [`SafeUrlValidator.java`](backend/src/main/java/com/agent/platform/common/SafeUrlValidator.java) / [`SqlToolDataSourceConfig.java`](backend/src/main/java/com/agent/platform/config/SqlToolDataSourceConfig.java) |
 | **高并发限流与多模型扩展** | **路由分级 Redis Lua ZSET 原子滑动窗口限流**（`auth` 10/min 防爆破 · `eval` 6/min 防刷费 · `chat` 30/min + Fail-Open）；运行时动态构造 OpenAI 兼容 `ChatClient`；双向 **MCP 协议**（Client + 回环内置 Server） | [`RateLimitFilter.java`](backend/src/main/java/com/agent/platform/common/RateLimitFilter.java) / [`DynamicChatModelFactory.java`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) / [`McpClientService.java`](backend/src/main/java/com/agent/platform/service/McpClientService.java) |
 | **链路黑盒与多租户隔离** | 全链路 MDC `TraceId` + **Flyway V4 覆盖索引 SQL 聚合下推** + Prometheus（含熔断/缓存指标）；MySQL / Qdrant / Text-to-SQL 三层隔离 + AES-256-GCM 加密 | [`ToolLogService.java`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) / [`ResilienceConfig.java`](backend/src/main/java/com/agent/platform/config/ResilienceConfig.java) / [`CryptoUtil.java`](backend/src/main/java/com/agent/platform/common/CryptoUtil.java) |
+
+---
+
+## v2.9 本次研发迭代
+
+### ① 稳定性与安全加固（已随当前 main 落地）
+
+- **HITL 挂起线程可靠性**：SSE 客户端断连或模型流报错时，主动取消当前会话尚未决议的挂起审批并释放被阻塞的工具线程，不再干等 120s 超时；审批等待改为 **2 秒分段 `future.get` + 定期 DB 状态对账**——Redis Pub/Sub 作为主实时通道，DB 对账兜底防止消息丢失/跨节点唤醒丢失；`ai_approval_request` 状态 CAS（`WHERE id=? AND user_id=? AND status='PENDING'`）语义保持不变。
+- **会话与归属纵深校验**：会话、智能体归属在创建会话、追加消息、读取历史等路径逐层校验；`message_count` 改为 SQL 原子自增（`COALESCE(message_count,0)+1`），消除并发读-改-写计数漂移；历史上下文按 **16000 字符滑窗预算** 截断（单条消息上限 2000 字符），当前提问不会被重复注入。
+- **前端审计修复（B-01 ~ B-14）**：组件卸载 / 切换会话时 abort 在途 SSE 流并吞掉 rejection，流代次与请求序号守卫防止旧响应串扰；登录回跳与 401 跳转经站内路径白名单校验（防开放重定向）；加载历史消息后按 `sessionId + toolName` 恢复待审批 HITL 卡片；外链 `target=_blank` 补 `rel="noopener noreferrer"`，DOMPurify URI 白名单拦截 `javascript:` / `data:`；`ElMessageBox` 取消/关闭静默捕获。
+- **结构化脱敏错误**：模型 / MCP / RAG 等上游异常以 `[MCP_ERROR]` / `[RAG_ERROR]` 等前缀结构化回传，完整堆栈仅留在审计日志。
+
+### ② 新特性
+
+- **Text-to-SQL 数据库账号级权限分离与专属只读数据源**（详见 [**docs/readonly-sql.md**](./docs/readonly-sql.md)）：在应用层 AST 校验之外，为 SQL 工具装配独立 Hikari 只读连接池与专属 MySQL 账号 `agent_readonly`，仅对白名单 8 张分析/演示表授予 `SELECT`，不可访问 `sys_user`（密码哈希）与 `ai_model_provider`（加密密钥列）。部署要点：
+  1. **新容器（空数据卷）**：MySQL 首启自动执行 [`ops/mysql/init/01-readonly-user.sql`](ops/mysql/init/01-readonly-user.sql) 建号授权；**已有数据卷**需手动执行 [`ops/mysql/provision-readonly-user.sql`](ops/mysql/provision-readonly-user.sql)；
+  2. `.env` 配置 `SQL_READONLY_DB_USERNAME` / `SQL_READONLY_DB_PASSWORD`（未配置专用账号时安全回退主数据源只读模式）；
+  3. 验证授权：`SHOW GRANTS FOR 'agent_readonly'@'%';` 应仅列出 8 张白名单表的 `SELECT`。
+- **语义检索缓存组件**（详见 [**docs/semantic-cache.md**](./docs/semantic-cache.md)）：独立 Spring Bean，在检索管道前增加本地内存语义缓存，支持精确文本短路 + 向量余弦相似度匹配（默认阈值 `0.96`）；按 `userId / kbIds / topK / scoreThreshold / mode` 分桶做租户硬隔离，Caffeine 有界容量 + TTL 过期，Embedding 异常一律降级为 miss 放行主流程；指标 `agent_semantic_cache_requests_total`（`result=hit/miss/bypass`），配置项前缀 `app.semantic-cache.*`（`enabled / ttl-seconds / similarity-threshold / max-entries / max-per-scope / cache-empty-results`）。**当前组件已随特性合并，检索入口（`KnowledgeBaseService.search`）接线同步推进中**。
 
 ---
 
@@ -80,7 +100,7 @@ flowchart TB
     BE -->|"动态多模型路由 (SSRF 校验)"| LLM["任意 OpenAI 兼容 LLM<br/>DeepSeek / 通义千问 / 智谱 / OpenAI / Ollama"]
     BE -->|"Embedding (1024d) + Rerank"| DASH["阿里云百炼 DashScope<br/>text-embedding-v4 + gte-rerank-v2"]
     BE -->|"SSE / Streamable HTTP (SSRF 校验)"| MCP["外部 MCP Servers + 内置回环运维 MCP"]
-    BE --> MySQL[("MySQL 8.0 (Flyway V1–V3)<br/>14 张业务 / 切片 / 审计 / 评测表")]
+    BE --> MySQL[("MySQL 8.0 (Flyway V1–V4)<br/>14 张业务 / 切片 / 审计 / 评测表")]
     BE --> Redis[("Redis 7<br/>Lua 滑动窗口 / PubSub 唤醒 / Hash 缓存 / JWT 黑名单 / 向量缓存")]
     BE --> Qdrant[("Qdrant v1.13<br/>1024d HNSW Cosine + 多租户 Payload 索引")]
 ```
@@ -93,8 +113,8 @@ flowchart TB
 
 ### 1. ReAct 流式编排与分布式 HITL 人工审批机制
 - **统一装饰器与断连资源回收**：[`ObservableToolCallback`](backend/src/main/java/com/agent/platform/tool/ObservableToolCallback.java) 统一拦截内置 `@Tool`、RAG 与 MCP 工具调用，基于 Project Reactor `Sinks.Many` + `Schedulers.boundedElastic()` 推送结构化 SSE 事件流。[`ChatService`](backend/src/main/java/com/agent/platform/service/ChatService.java) 通过 `doOnCancel(upstream::dispose)` + `AtomicBoolean` 幂等守卫，在用户点击「停止」或断连时即时中断上游 LLM 流并释放挂起线程，防止 Token 浪费与线程泄漏。
-- **分布式 HITL 审批（DB CAS + Redis Pub/Sub）**：命中 Agent 高危审批清单时，[`HitlApprovalService`](backend/src/main/java/com/agent/platform/service/HitlApprovalService.java) 先注册 `CompletableFuture` 再写库（建立 happens-before 消除极速回调的唤醒丢失竞态）；审批接口通过数据库条件更新（`WHERE id=? AND user_id=? AND status='PENDING'`）实现 **CAS 防并发重复审批**，并经 [`RedisPubSubConfig`](backend/src/main/java/com/agent/platform/config/RedisPubSubConfig.java) 向 `agent:hitl:resolved` 频道广播，支持后端多副本集群跨节点唤醒。
-- **上下文防重复与 Redis `O(1)` 缓存淘汰**：[`HistoryService`](backend/src/main/java/com/agent/platform/service/HistoryService.java) 严格按 `id < currentUserMsgId` 加载滑窗历史，根治当前提问重复注入 Prompt 问题；会话上下文采用 **Redis Hash** 缓存，变更时 `O(1)` 直接 `DEL`，彻底杜绝生产禁用命令 `KEYS *`。
+- **分布式 HITL 审批（DB CAS + Pub/Sub + DB 对账兜底）**：命中 Agent 高危审批清单时，[`HitlApprovalService`](backend/src/main/java/com/agent/platform/service/HitlApprovalService.java) 先注册 `CompletableFuture` 再写库（建立 happens-before 消除极速回调的唤醒丢失竞态）；审批接口通过数据库条件更新（`WHERE id=? AND user_id=? AND status='PENDING'`）实现 **CAS 防并发重复审批**，并经 [`RedisPubSubConfig`](backend/src/main/java/com/agent/platform/config/RedisPubSubConfig.java) 向 `agent:hitl:resolved` 频道广播，支持后端多副本集群跨节点唤醒；等待期按 **2 秒分段 `future.get` + 定期 DB 状态对账**兜底，Pub/Sub 消息丢失或跨节点唤醒丢失时以库内决议状态为准；SSE 断连或模型流报错时 `cancelPending` 主动取消挂起审批并释放工具线程。
+- **上下文防重复、原子计数与字符预算**：[`HistoryService`](backend/src/main/java/com/agent/platform/service/HistoryService.java) 严格按 `id < excludeMessageId` 加载滑窗历史（Redis 热缓存读出后再做排除过滤与预算裁剪），根治当前提问重复注入 Prompt 问题；`message_count` 由 SQL 原子自增，滑窗按 **16000 字符预算**截断（单条消息上限 2000 字符）；会话上下文采用 **Redis Hash** 缓存，变更时 `O(1)` 直接 `DEL`，彻底杜绝生产禁用命令 `KEYS *`。
 
 ### 2. 并发两阶段异步混合 RAG 与防偏置量化评测台
 - **异步多格式入库管道**：支持 `.txt / .md / .pdf / .docx` 上传（Apache PDFBox 3 + POI 5），通过独立 `@Async("ragIngestionExecutor")` 线程池（`CallerRunsPolicy` + 30s 优雅停机）执行「结构化滑窗切分 → 千问 `text-embedding-v4` 1024 维自动 `<=10` 微批向量化 → Qdrant HNSW + MySQL 双写」，支持失败文档幂等重试与三端级联清理。
@@ -111,13 +131,13 @@ flowchart TB
 | **Two-Stage Hybrid RRF + `gte-rerank-v2` 精排** | **100.0%** | **0.9792 (+0.0625)** | **168 ms** |
 
 ### 3. 纵深安全护栏、Redis Lua 限流与多租户行级隔离
-- **JSqlParser 5.2 AST 级 Text-to-SQL 护栏 + 多租户行级自动重写**：[`SafeSqlValidator`](backend/src/main/java/com/agent/platform/common/SafeSqlValidator.java) 深度遍历整棵 SQL AST（涵盖子查询、`UNION`、`WITH` CTE），彻底阻断非 `SELECT`、加锁读（`FOR UPDATE`）、跨库/系统 Schema（`mysql.user` / `information_schema`）、高危函数（`SLEEP` / `BENCHMARK` / `LOAD_FILE`）与深分页 DoS（`OFFSET > 1000`）；对全部 7 张多租户分析表自动注入括号包裹的行级隔离条件 `(orig_where) AND <alias>.user_id = ?`（彻底防 `OR 1=1` 优先级逃逸），并由 [`AgentTools`](backend/src/main/java/com/agent/platform/tool/AgentTools.java) 在 `readOnly = true, timeout = 5s` 的只读事务中执行（租户 ID 经 [`ToolContextHolder`](backend/src/main/java/com/agent/platform/tool/ToolContextHolder.java) `try/finally` 强清理）。
+- **JSqlParser 5.2 AST 护栏 + 专属只读数据源账号隔离**：[`SafeSqlValidator`](backend/src/main/java/com/agent/platform/common/SafeSqlValidator.java) 深度遍历整棵 SQL AST（涵盖子查询、`UNION`、`WITH` CTE），彻底阻断非 `SELECT`、加锁读（`FOR UPDATE`）、跨库/系统 Schema（`mysql.user` / `information_schema`）、高危函数（`SLEEP` / `BENCHMARK` / `LOAD_FILE`）与深分页 DoS（`OFFSET > 1000`）；对多租户分析表自动注入括号包裹的行级隔离条件 `(orig_where) AND <alias>.user_id = ?`（彻底防 `OR 1=1` 优先级逃逸），并由 [`AgentTools`](backend/src/main/java/com/agent/platform/tool/AgentTools.java) 在 `readOnly = true, timeout = 5s` 的只读事务中执行（租户 ID 经 [`ToolContextHolder`](backend/src/main/java/com/agent/platform/tool/ToolContextHolder.java) `try/finally` 强清理）；数据库层另配专属只读账号 `agent_readonly` 与独立 Hikari 池，仅 8 张白名单表 `SELECT`，详见 [**docs/readonly-sql.md**](./docs/readonly-sql.md)。
 - **防 SpEL RCE & SSRF 双重防线**：手写递归下降算术解析器 [`SafeMathEvaluator`](backend/src/main/java/com/agent/platform/common/SafeMathEvaluator.java) 替代 `SpelExpressionParser` 彻底消除 RCE；[`SafeUrlValidator`](backend/src/main/java/com/agent/platform/common/SafeUrlValidator.java) 拦截云元数据（`169.254.169.254` / `100.100.100.200`）、Docker 内网服务（`mysql`/`redis`/`qdrant`）及非法协议，内置 MCP 端点严格限制仅本机回环调用。
 - **路由分级原子滑动窗口限流与密钥加密**：[`RateLimitFilter`](backend/src/main/java/com/agent/platform/common/RateLimitFilter.java) 通过单次 RTT **Redis Lua ZSET 滑动窗口脚本**实现多路由分级限流（`auth` 登录/注册 IP 级 10/min 防爆破、`eval` 评测任务 6/min 防刷费、`chat` 对话 30/min，输出标准 `X-RateLimit-Policy / Limit / Remaining / Retry-After` 响应头，Redis 异常 Fail-Open）；全写接口配置 `@Valid` Bean Validation 防空参异常；无状态 HS256 JWT 配合 Redis `jti` 登出黑名单；模型 API Key 经 **AES-256-GCM**（随机 12B IV + 128-bit Auth Tag）静态加密存储。
 
 ### 4. 动态多模型路由、MCP 协议、可观测与工程化
 - **自由多模型接入与客户端池化**：[`DynamicChatModelFactory`](backend/src/main/java/com/agent/platform/service/DynamicChatModelFactory.java) 通过有界 Caffeine 缓存按 `(endpoint, apiKeyDigest, model, temperature)` 池化复用 `ChatClient`，支持 DeepSeek / 通义千问 / 智谱 / OpenAI / 本地 Ollama 等任意 OpenAI 兼容接口（一键拉取 `/models`、连通性探测、对话内热切换）；[`McpClientService`](backend/src/main/java/com/agent/platform/service/McpClientService.java) 兼容 SSE / Streamable HTTP 外部工具发现，内置回环运维 MCP Server（[`/api/mcp-builtin/rpc`](backend/src/main/java/com/agent/platform/controller/BuiltinMcpController.java)）。
-- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId`（防 CRLF 日志注入）贯穿日志、脱敏响应与工具审计表；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试与缓存分级命中率），并配套 [`ops/`](./ops) Prometheus 采集配置、告警规则与 Grafana 看板模板；容器采用非 root 运行 + 优雅停机 + Nginx 安全头；前端按需注册 `highlight.js/lib/core`（`ChatView` 主包压缩 **79.5%**）并按需裁剪 `@element-plus/icons-vue`（293 → 40 个图标，首屏再降 **134 kB**）；配套 GitHub Actions CI、[**Java 21 性能基准报告**](./docs/performance.md) 与 **45 项后端 JUnit 5/MockMvc + 3 项前端 Node 自动化测试**。
+- **可观测、SQL 下推与基准验证**：SLF4J MDC `TraceId`（防 CRLF 日志注入）贯穿日志、脱敏响应与工具审计表；[`ToolLogService`](backend/src/main/java/com/agent/platform/service/ToolLogService.java) 配合 Flyway V4 联合覆盖索引执行 **MySQL 聚合下推**（零 `LONGTEXT` 堆内存读取）；暴露 Micrometer Prometheus 指标（含 Resilience4j 熔断/重试与缓存分级命中率），并配套 [`ops/`](./ops) Prometheus 采集配置、告警规则与 Grafana 看板模板；容器采用非 root 运行 + 优雅停机 + Nginx 安全头；前端按需注册 `highlight.js/lib/core`（`ChatView` 主包压缩 **79.5%**）并按需裁剪 `@element-plus/icons-vue`（293 → 40 个图标，首屏再降 **134 kB**）；配套 GitHub Actions CI、[**Java 21 性能基准报告**](./docs/performance.md) 与 **86 项后端 JUnit 5/MockMvc 单测 + 4 个前端 Node 原生单测文件（`npm test`）**。
 
 ---
 
@@ -141,22 +161,25 @@ agent-platform/
 │   ├── src/main/java/com/agent/platform/
 │   │   ├── common/                         # SafeSqlValidator (AST) / SafeMathEvaluator / SafeUrlValidator (SSRF) /
 │   │   │                                   # RateLimitFilter (Lua ZSET) / CryptoUtil (AES-GCM) / TraceIdFilter
-│   │   ├── config/                         # AsyncConfig (双线程池) / ResilienceConfig / RedisPubSubConfig / BootstrapDataInitializer / OpenApiConfig
+│   │   ├── config/                         # AsyncConfig (双线程池) / ResilienceConfig / RedisPubSubConfig / SqlToolDataSourceConfig (只读池) / BootstrapDataInitializer / OpenApiConfig
 │   │   ├── controller/                     # Chat / Agent / Kb / Approval / Eval / ModelProvider / Mcp / BuiltinMcp / Log / Auth / Health
 │   │   ├── security/                       # SecurityConfig / JwtAuthFilter / JwtUtil / AuthUser
-│   │   ├── service/                        # ChatService / HitlApprovalService (CAS+PubSub) / KnowledgeBaseService (并发两阶段 RAG) /
+│   │   ├── service/                        # ChatService / HitlApprovalService (CAS+PubSub+DB 对账) / KnowledgeBaseService (并发两阶段 RAG) /
 │   │   │                                   # QwenEmbeddingService (L1/L2+SingleFlight) / QwenRerankService (CircuitBreaker) /
 │   │   │                                   # DynamicChatModelFactory (Caffeine 池化) / QdrantClientService / HybridSearchFusion /
-│   │   │                                   # RagEvalService / McpClientService / HistoryService / ToolLogService (SQL 下推)
+│   │   │                                   # RagEvalService / McpClientService / HistoryService / ToolLogService (SQL 下推) / SemanticSearchCache
 │   │   └── tool/                           # AgentTools (只读事务 SQL) / ObservableToolCallback / ToolContextHolder / ToolExecutionContext
 │   ├── src/main/resources/db/migration/    # Flyway V1–V4 增量迁移脚本（14 张表 + V4 覆盖索引）
-│   └── src/test/java/                      # 45 项 JUnit 5 + MockMvc 集成与微基准测试（Single-Flight / 熔断 / AST 多租户 / 分级 Lua 限流 / 分布式 HITL / SSRF / Log Forging）
+│   └── src/test/java/                      # 86 项 JUnit 5 + MockMvc 集成与回归测试（Single-Flight / 熔断 / AST 多租户 / 分级 Lua 限流 / 分布式 HITL / 只读账号授权 / 语义缓存 / SSRF / Log Forging）
 ├── frontend/                               # Vue 3.5 + Vite 6 前端工作台
 │   ├── src/views/                          # chat / agents / knowledge / eval / logs / settings / login
 │   ├── src/components/                     # ProviderIcon（15 家模型供应商内联 SVG）
-│   └── src/utils/                          # markdown（按需 highlight.js）/ evalExport + 3 项 Node 单元测试
-├── ops/                                    # Prometheus 采集配置 / 告警规则 (alert-rules.yml) / Grafana 监控看板 JSON
-├── docs/                                   # 架构设计 / RAG 评测报告 / 性能基准报告 / 部署开发文档 / UI 截图
+│   └── src/utils/                          # markdown / evalExport / redirect / sseParser + 4 个 Node 原生单测文件（npm test）
+├── ops/                                    # Prometheus 采集配置 / 告警规则 (alert-rules.yml) / Grafana 监控看板 JSON / mysql/ 初始化与授权 SQL
+│   └── mysql/                              # init/01-readonly-user.sql（空卷首启自动授权）/ provision-readonly-user.sql（已有数据卷手动授权）
+├── docs/                                   # 架构设计 / RAG 评测报告 / 性能基准报告 / 部署开发文档 / readonly-sql / semantic-cache / UI 截图
+│   ├── readonly-sql.md                     # Text-to-SQL 专属只读数据源与账号级权限分离
+│   ├── semantic-cache.md                    # 语义响应缓存组件（分桶隔离 / 相似度匹配 / 失效与指标）
 │   └── images/                             # chat-hitl.png / rag-eval.png / observability-logs.png / models-mcp.png
 ├── .github/workflows/ci.yml                # 后端测试 + 前端测试构建 + Compose 校验 CI
 ├── docker-compose.yml                      # MySQL 8 + Redis 7 + Qdrant + Backend + Frontend 一键编排
@@ -192,10 +215,10 @@ docker compose ps
 ## 本地测试
 
 ```bash
-# 后端单元测试、MockMvc 集成测试与微基准（JUnit 5，共 45 项）
+# 后端全量 JUnit 5 单测 + MockMvc 集成/回归测试（当前 main 共 86 个 @Test 用例）
 cd backend && mvn test
 
-# 前端单元测试与生产构建（Node Test 3 项 + Vite Build）
+# 前端 Node 原生单测（redirect / SSE 解析 / Markdown / 评测导出）+ 生产构建
 cd frontend && npm ci && npm test && npm run build
 ```
 
@@ -203,9 +226,10 @@ cd frontend && npm ci && npm test && npm run build
 
 ## 演进路线（Next Horizon）
 
-- **长周期 Agent Checkpoint 状态机**：针对小时级跨天人工审批，将 ReAct 对话上下文持久化为可恢复 Checkpoint，避免长时间占用等待线程。
-- **数据库账号级权限分离**：在应用层 AST 只读校验与只读事务之外，为 Text-to-SQL 独立配置仅具白名单表 `SELECT` 权限的专属数据源。
-- **OpenTelemetry 分布式追踪与语义缓存**：接入 OTLP Span 导出串联前端 → 网关 → 模型/Qdrant 耗时瀑布图，并引入基于向量相似度的 Semantic Response Cache。
+- **长周期 Agent Checkpoint 状态机**（下一批目标，演进中）：针对小时级跨天人工审批，将 ReAct 对话上下文持久化为可恢复 Checkpoint，避免长时间占用等待线程。
+- **数据库账号级权限分离**（✅ 已完成）：在应用层 AST 只读校验与只读事务之外，为 Text-to-SQL 装配仅具 8 张白名单表 `SELECT` 权限的专属只读账号与独立连接池，见 [**docs/readonly-sql.md**](./docs/readonly-sql.md)。
+- **语义检索缓存**（组件已落地，待全量检索接线）：本地内存语义缓存组件已随特性合并（分桶租户隔离 + 余弦相似度匹配），接入 `KnowledgeBaseService.search` 检索入口与失效调用点同步推进中，见 [**docs/semantic-cache.md**](./docs/semantic-cache.md)。
+- **OpenTelemetry 分布式追踪**（下一批目标，推进中）：接入 OTLP Span 导出串联前端 → 网关 → 模型/Qdrant 耗时瀑布图。
 
 ---
 
