@@ -26,7 +26,9 @@ RUN mvn clean package -DskipTests -B
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories \
-    && apk add --no-cache tzdata wget \
+    # docker-cli 仅提供 Docker 客户端（不含 dockerd 引擎），供后端容器内子进程
+    # 经挂载的宿主机 socket 拉起一次性代码沙箱容器；不安装 docker-engine 守护进程。
+    && apk add --no-cache tzdata wget docker-cli \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
     && addgroup -S app && adduser -S app -G app

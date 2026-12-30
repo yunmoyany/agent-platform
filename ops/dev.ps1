@@ -12,6 +12,7 @@
 #   -Prod      叠加 docker-compose.prod.yml（生产强密钥校验）
 #   -Tracing   叠加 docker-compose.tracing.yml（OTel Collector + Jaeger）
 #   -Mirrors   叠加 docker-compose.mirrors.yml（仅当该文件存在时；国内镜像加速可选覆盖）
+#   -Sandbox   叠加 docker-compose.sandbox.yml（Docker 代码沙箱可选覆盖，默认关闭）
 #   -EnvFile   显式指定 env 文件；缺省时优先 .env，其次 .env.example（绝不读取/打印其内容）
 #   -Backend   test 动作：执行后端 Maven 测试（需本机 JDK/Maven）
 #   -Frontend  test 动作：执行前端 npm 测试
@@ -28,6 +29,7 @@ param(
     [switch]$Prod,
     [switch]$Tracing,
     [switch]$Mirrors,
+    [switch]$Sandbox,
     [string]$EnvFile = '',
     [switch]$Backend,
     [switch]$Frontend,
@@ -62,6 +64,9 @@ $composeFiles = New-Object System.Collections.Generic.List[string]
 $composeFiles.Add('docker-compose.yml')
 if ($Mirrors -and (Test-Path (Join-Path $Root 'docker-compose.mirrors.yml'))) {
     $composeFiles.Add('docker-compose.mirrors.yml')
+}
+if ($Sandbox -and (Test-Path (Join-Path $Root 'docker-compose.sandbox.yml'))) {
+    $composeFiles.Add('docker-compose.sandbox.yml')
 }
 if ($Prod)    { $composeFiles.Add('docker-compose.prod.yml') }
 if ($Tracing) { $composeFiles.Add('docker-compose.tracing.yml') }

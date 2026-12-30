@@ -1,0 +1,38 @@
+# =====================================================================
+# 可选 Docker 代码沙箱编排覆盖（默认不启用，绝不并入 docker-compose.yml）。
+#
+# 叠加方式（始终与基础文件一起使用）:
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+#
+# 本文件做两件事:
+#   1. 向后端容器注入 app.sandbox.* 对应的环境变量（Spring Boot 宽松绑定，默认关闭）；
+#   2. 把宿主机 Docker socket 挂进后端容器，供容器内 docker CLI 子进程拉起一次性沙箱容器。
+#
+# 安全警告: 挂载 Docker socket 等价于向后端容器授予宿主机 root 控制权——
+#   任何能在后端容器内执行命令的人都可借 socket 操纵宿主机全部容器/镜像。
+#   因此本覆盖仅面向受信内网部署，配合后端内置的按用户限流、全局并发上限与
+#   沙箱容器硬化（--network none / --read-only / --cap-drop ALL / 非 root 运行）使用。
+#
+# 跨平台说明: Linux 宿主与 Docker Desktop（Windows / Mac，Linux 容器模式）均可用
+#   /var/run/docker.sock 路径映射；Docker Desktop 会在 Linux 虚拟机内代理该 socket。
+# =====================================================================
+services:
+  backend:
+    environment:
+      # 总开关：默认 false，未显式置 true 时沙箱不启动任何容器
+      APP_SANDBOX_ENABLED: ${APP_SANDBOX_ENABLED:-false}
+      # 沙箱一次性容器镜像（仅允许安全镜像引用字符，禁止 CLI 标志注入）
+      APP_SANDBOX_IMAGE: ${APP_SANDBOX_IMAGE:-python:3.12-alpine}
+      # 默认 / 上限执行超时（秒）
+      APP_SANDBOX_TIMEOUT_SECONDS: ${APP_SANDBOX_TIMEOUT_SECONDS:-10}
+      APP_SANDBOX_MAX_TIMEOUT_SECONDS: ${APP_SANDBOX_MAX_TIMEOUT_SECONDS:-30}
+      # 资源限额（与 SandboxProperties 内白名单格式校验对齐）
+      APP_SANDBOX_MEMORY_LIMIT: ${APP_SANDBOX_MEMORY_LIMIT:-256m}
+      APP_SANDBOX_CPU_LIMIT: ${APP_SANDBOX_CPU_LIMIT:-1.0}
+      APP_SANDBOX_PIDS_LIMIT: ${APP_SANDBOX_PIDS_LIMIT:-64}
+      # 全局并发容器数上限 / 每用户每分钟限流次数
+      APP_SANDBOX_MAX_CONCURRENT_CONTAINERS: ${APP_SANDBOX_MAX_CONCURRENT_CONTAINERS:-4}
+      APP_SANDBOX_RATE_LIMIT_PER_MINUTE: ${APP_SANDBOX_RATE_LIMIT_PER_MINUTE:-20}
+    volumes:
+      # 宿主机 Docker socket → 后端容器内 docker CLI 调用宿主 Engine 拉起沙箱容器
+      - /var/run/docker.sock:/var/run/docker.sock

@@ -142,3 +142,51 @@ APP_SANDBOX_RATELIMITPERMINUTE=20
 - **租户归属安全**：执行时使用的 `userId` 仅从 `ToolContextHolder`（当前回合已认证用户）或 `SecurityContextHolder` 解析，**不接受模型传入的 `userId` 参数**，防止跨用户滥用配额与限流。
 - **故障安全返回**：沙箱关闭（`DISABLED`）、Docker 不可用（`DOCKER_UNAVAILABLE`）、超时（`TIMEOUT`）、执行失败（`FAILED`）和限流（HTTP 429）都会以清晰说明文本返回给模型，不会导致整个对话 SSE 中断，也不会向模型泄露 JDBC URL / 内网 IP / 堆栈细节。
 - **Checkpoint 恢复**：沙箱代码属于非幂等副作用执行，刻意不加入 `AgentCheckpointService.RESUMABLE_TOOLS` 跨进程延迟重放白名单，避免同一脚本被意外重复执行。
+
+## 7. Docker Compose 部署下启用沙箱
+
+沙箱默认关闭，Compose 编排通过**可选覆盖文件** `docker-compose.sandbox.yml` 显式叠加，不修改默认 `docker-compose.yml`。
+
+### 7.1 叠加命令
+
+```bash
+# 基础编排 + 沙箱覆盖（沙箱开关默认 false，未在 .env 置 APP_SANDBOX_ENABLED=true 时不启动）
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
+
+# 等价的一键脚本入口（自动叠加沙箱覆盖文件）
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action up -Sandbox
+```
+
+### 7.2 前置条件
+
+- 后端镜像已在运行阶段通过 `apk add --no-cache docker-cli` 装入**最小 Docker 客户端**（不含 dockerd 引擎）；容器内通过子进程调用 `docker` CLI，经挂载的宿主机 socket 拉起一次性沙箱容器。
+- 宿主机 Docker Engine / Docker Desktop 已启动，并提前拉取沙箱镜像：`docker pull python:3.12-alpine`。
+- 后端容器需要能访问挂载进来的 Docker socket：Linux 宿主默认 socket 为 `root:docker 660`，需将后端运行用户加入 `docker` 组或调整 socket ACL；Docker Desktop（Windows / Mac，Linux 容器模式）由桌面端在 Linux 虚拟机内代理 `/var/run/docker.sock`，同一路径映射可用。
+
+### 7.3 环境变量（Spring 宽松绑定，对应 `app.sandbox.*`）
+
+| 环境变量 | 默认值 | 对应属性 | 说明 |
+| --- | --- | --- | --- |
+| `APP_SANDBOX_ENABLED` | `false` | `enabled` | 总开关，必须显式置 `true` 才启用 |
+| `APP_SANDBOX_IMAGE` | `python:3.12-alpine` | `image` | 沙箱一次性容器镜像引用 |
+| `APP_SANDBOX_TIMEOUT_SECONDS` | `10` | `timeout-seconds` | 默认超时秒数 |
+| `APP_SANDBOX_MAX_TIMEOUT_SECONDS` | `30` | `max-timeout-seconds` | 单次请求超时上限 |
+| `APP_SANDBOX_MEMORY_LIMIT` | `256m` | `memory-limit` | 单容器内存限额 |
+| `APP_SANDBOX_CPU_LIMIT` | `1.0` | `cpu-limit` | 单容器 CPU 配额 |
+| `APP_SANDBOX_PIDS_LIMIT` | `64` | `pids-limit` | 单容器最大进程数 |
+| `APP_SANDBOX_MAX_CONCURRENT_CONTAINERS` | `4` | `max-concurrent-containers` | 全局并发容器上限 |
+| `APP_SANDBOX_RATE_LIMIT_PER_MINUTE` | `20` | `rate-limit-per-minute` | 每用户每分钟限流次数 |
+
+### 7.4 安全代价与加固建议
+
+- **挂载 Docker socket 等价于授予后端容器宿主机 root 控制权**：拿到后端容器命令执行能力的主体可借 socket 操纵宿主机全部容器与镜像。该覆盖只面向受信内网部署，不要在不可信多租户环境叠加。
+- 保留后端内置的按用户限流、全局并发信号量与沙箱容器硬化（`--network none`、`--read-only`、`--cap-drop ALL`、`no-new-privileges`、非 root `65532:65532`）；不要为沙箱容器额外放权。
+- 沙箱镜像固定为受控 Python 镜像，避免在开放场景允许任意镜像引用。
+- 生产环境建议配合 `docker-compose.prod.yml` 的强密钥校验，并通过反向代理 / 网络策略收敛后端暴露面。
+
+### 7.5 故障排查
+
+- `GET /api/sandbox/status`（需 JWT）查看 `enabled` 与 `dockerAvailable` 实时探测结果。
+- `dockerAvailable=false` 依次排查：后端容器内是否存在 `docker` CLI（镜像是否基于含 `docker-cli` 的构建产物）、`/var/run/docker.sock` 是否挂载且可访问、socket 属主/组权限是否允许后端运行用户、宿主机 Docker Engine 是否在线。
+- 执行返回 `DOCKER_UNAVAILABLE` 表示 CLI 或守护进程不可用，未进入用户代码执行；返回 `TIMEOUT` 表示沙箱容器已被超时强杀清理。
+- 后端日志检索 `sandbox` / `DOCKER_UNAVAILABLE` 可定位 CLI 启动失败与清理异常。
