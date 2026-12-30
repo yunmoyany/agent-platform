@@ -5,6 +5,12 @@ server:
 spring:
   lifecycle:
     timeout-per-shutdown-phase: 30s
+  reactor:
+    # AUTO enables Reactor's automatic context propagation hook (Hooks#enableAutomaticContextPropagation)
+    # so OTel/Micrometer ThreadLocals propagate across subscribeOn/publishOn scheduler switches
+    # (e.g. the boundedElastic model stream in ChatService). Default Boot mode LIMITED only propagates
+    # the Reactor Context, not tracing ThreadLocals. Independent of OTLP export being on/off.
+    context-propagation: auto
   application:
     name: agent-platform
   datasource:

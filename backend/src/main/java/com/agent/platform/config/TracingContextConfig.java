@@ -2,6 +2,8 @@ package com.agent.platform.config;
 
 import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import org.slf4j.MDC;
 import org.springframework.beans.DirectFieldAccessor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,15 +21,19 @@ import java.util.Map;
  * <p>The executors in {@code AsyncConfig} are created as plain {@link ThreadPoolTaskExecutor}
  * beans (not by Boot's {@code TaskExecutionAutoConfiguration}), so Boot's auto-applied
  * {@link TaskDecorator} does not reach them. This configuration installs an explicit decorator
- * onto those named executors via a {@link BeanPostProcessor} that:
+ * onto those named executors via a {@link BeanPostProcessor} that, at submission time, captures:
  * <ul>
- *     <li>captures the caller thread's MDC map and current Micrometer {@link Observation} at
- *     submission time;</li>
- *     <li>restores them on the pool thread before the task runs;</li>
- *     <li>restores the pool thread's previous MDC map in {@code finally} so correlation ids do
- *     not bleed between pooled tasks (no cross-request traceId leakage).</li>
+ *     <li>the caller thread's MDC map (log correlation ids);</li>
+ *     <li>the current Micrometer {@link Observation} (Micrometer parent link);</li>
+ *     <li>the current OpenTelemetry {@link Context} (the active OTel span carried by the
+ *     OTel SDK thread-local storage).</li>
  * </ul>
- * The existing decorator on an executor (if any) is preserved and composed before ours.
+ * On the pool thread it restores the MDC and opens the captured OTel {@link Scope} before the
+ * task runs; in {@code finally} it clears the observation holder, closes the scope and restores
+ * the pool thread's previous MDC map. This prevents both broken parent-child span links and
+ * traceId bleed between pooled tasks on thread reuse.
+ *
+ * <p>The existing decorator on an executor (if any) is preserved and composed before ours.
  */
 @Configuration
 public class TracingContextConfig {
@@ -36,7 +42,7 @@ public class TracingContextConfig {
     private ObservationRegistry observationRegistry;
 
     /**
-     * Reusable decorator propagating MDC + current observation across thread boundaries.
+     * Reusable decorator propagating MDC + Micrometer observation + OTel context across threads.
      */
     @Bean
     public TaskDecorator tracingTaskDecorator() {
@@ -44,8 +50,10 @@ public class TracingContextConfig {
             Map<String, String> mdcSnapshot = MDC.getCopyOfContextMap();
             Observation parentObservation =
                     observationRegistry != null ? observationRegistry.getCurrentObservation() : null;
+            Context otelContext = Context.current();
             return () -> {
                 Map<String, String> previousMdc = MDC.getCopyOfContextMap();
+                Scope scope = otelContext.makeCurrent();
                 try {
                     if (mdcSnapshot != null) {
                         MDC.setContextMap(mdcSnapshot);
@@ -55,12 +63,13 @@ public class TracingContextConfig {
                     ObservationParentHolder.set(parentObservation);
                     runnable.run();
                 } finally {
+                    ObservationParentHolder.clear();
+                    scope.close();
                     if (previousMdc != null) {
                         MDC.setContextMap(previousMdc);
                     } else {
                         MDC.clear();
                     }
-                    ObservationParentHolder.clear();
                 }
             };
         };
@@ -96,6 +105,13 @@ public class TracingContextConfig {
             return tracing;
         }
         return runnable -> tracing.decorate(existing.decorate(runnable));
+    }
+
+    /**
+     * Test/container hook to inject an {@link ObservationRegistry} without going through Spring.
+     */
+    void setObservationRegistry(ObservationRegistry observationRegistry) {
+        this.observationRegistry = observationRegistry;
     }
 
     /**
