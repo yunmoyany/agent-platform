@@ -162,6 +162,7 @@ const navItems = [
   { path: '/knowledge', label: '知识库', icon: 'Collection' },
   { path: '/eval', label: 'RAG 评测', icon: 'DataLine' },
   { path: '/logs', label: '审计日志', icon: 'Monitor' },
+  { path: '/checkpoints', label: '恢复中心', icon: 'VideoPlay' },
   { path: '/settings', label: '模型与 MCP', icon: 'Setting' },
 ]
 

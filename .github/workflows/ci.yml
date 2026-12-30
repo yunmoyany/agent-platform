@@ -35,6 +35,9 @@ jobs:
       - name: Run Node Unit Tests
         working-directory: frontend
         run: npm test
+      - name: Run Vitest Unit Tests
+        working-directory: frontend
+        run: npm run test:unit
       - name: Build Production Bundle
         working-directory: frontend
         run: npm run build
@@ -53,3 +56,13 @@ jobs:
           cp .env.example .env
           docker compose -f docker-compose.yml config -q
           rm -f .env
+
+  env-config-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate env / compose / config consistency
+        run: node scripts/validate-env-compose.mjs --strict
