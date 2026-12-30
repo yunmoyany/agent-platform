@@ -3,7 +3,9 @@ package com.agent.platform.service;
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
 import com.agent.platform.entity.AiAgentCheckpoint;
+import com.agent.platform.entity.AiMessage;
 import com.agent.platform.mapper.AgentCheckpointMapper;
+import com.agent.platform.mapper.MessageMapper;
 import com.agent.platform.tool.AgentTools;
 import com.agent.platform.tool.ToolContextHolder;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -87,6 +89,9 @@ public class AgentCheckpointService {
     private final HistoryService historyService;
     private final ObjectMapper objectMapper;
 
+    /** Optional seam for resume-result duplicate detection; null in isolated tests. */
+    private MessageMapper messageMapper;
+
     private final long defaultTtlHours;
     private final int sweepBatchSize;
     private final boolean enabled;
@@ -105,6 +110,16 @@ public class AgentCheckpointService {
         this.defaultTtlHours = Math.max(1, defaultTtlHours);
         this.sweepBatchSize = Math.max(1, sweepBatchSize);
         this.enabled = enabled;
+    }
+
+    /**
+     * Optional setter injection for the message mapper (idempotency pre-check before writing the
+     * resumed result back to the session). Kept as a setter so the 7-arg constructor used by all
+     * existing isolated tests stays unchanged; absent mappers simply disable the pre-check.
+     */
+    @Autowired(required = false)
+    public void setMessageMapper(MessageMapper messageMapper) {
+        this.messageMapper = messageMapper;
     }
 
     // ==================== Creation ====================
@@ -364,15 +379,17 @@ public class AgentCheckpointService {
         }
 
         String summary = truncate(result, MAX_RESULT_CHARS);
-        checkpointMapper.update(null,
+        int resumed = checkpointMapper.update(null,
                 Wrappers.<AiAgentCheckpoint>lambdaUpdate()
                         .eq(AiAgentCheckpoint::getId, row.getId())
                         .eq(AiAgentCheckpoint::getState, STATE_RESUMING)
                         .set(AiAgentCheckpoint::getState, STATE_RESUMED)
                         .set(AiAgentCheckpoint::getResultText, summary)
                         .set(AiAgentCheckpoint::getUpdatedAt, LocalDateTime.now()));
-
-        appendAssistantMessage(row, summary);
+        // Only the request that won the RESUMED CAS may write the result back to the session.
+        if (resumed > 0) {
+            appendAssistantMessage(row, summary);
+        }
         return Map.of("state", STATE_RESUMED, "result", summary);
     }
 
@@ -456,12 +473,49 @@ public class AgentCheckpointService {
             return;
         }
         try {
-            String content = "【审批后恢复执行】" + truncate(summary, MAX_RESULT_CHARS);
+            if (alreadyPersisted(row)) {
+                return;
+            }
+            String marker = resumeMarker(row.getCheckpointKey());
+            String content = "[恢复执行 " + row.getToolName() + " (checkpoint: " + row.getCheckpointKey()
+                    + " " + marker + ")]\n" + truncate(summary, MAX_RESULT_CHARS);
             historyService.appendAssistantMessage(row.getUserId(), row.getSessionId(), content,
                     null, null, 0, 0, 0L);
         } catch (Exception e) {
             log.warn("Append resumed result to session {} failed: {}", row.getSessionId(), e.getMessage());
         }
+    }
+
+    /**
+     * Idempotency pre-check: a session message already carrying this checkpoint's marker must not be
+     * written again. The 24-hex suffix (after {@code chk_}) contains no LIKE wildcard, so the LIKE
+     * match is safe. Query is scoped to {@code sessionId + userId + assistant}.
+     */
+    private boolean alreadyPersisted(AiAgentCheckpoint row) {
+        if (messageMapper == null || row.getCheckpointKey() == null) {
+            return false;
+        }
+        try {
+            Long count = messageMapper.selectCount(
+                    Wrappers.<AiMessage>lambdaQuery()
+                            .eq(AiMessage::getSessionId, row.getSessionId())
+                            .eq(AiMessage::getUserId, row.getUserId())
+                            .eq(AiMessage::getRole, "assistant")
+                            .like(AiMessage::getContent, resumeMarker(row.getCheckpointKey())));
+            return count != null && count > 0;
+        } catch (Exception e) {
+            // Fail open: a read failure must not suppress the resumed result; the one-shot CAS still
+            // guarantees the tool ran at most once, and a possible duplicate here is worse than a
+            // missing result.
+            log.warn("Resume-result message existence check failed: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** Stable LIKE-safe marker embedded in the resumed-result session message. */
+    private static String resumeMarker(String checkpointKey) {
+        String suffix = checkpointKey.startsWith("chk_") ? checkpointKey.substring(4) : checkpointKey;
+        return "cp-" + suffix;
     }
 
     private static String truncate(String s, int max) {
