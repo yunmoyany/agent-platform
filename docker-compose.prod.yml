@@ -1,0 +1,36 @@
+# 生产环境 override（与 docker-compose.yml 叠加使用，不单独启动）。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# 说明：本文件强制激活 prod profile、开启强密钥启动校验（SecuritySecretStrengthChecker）。
+# 下列敏感凭据必须在 .env 中提供；未设置时 Compose 变量替换直接报错（${VAR:?message}），
+# 不回退到 compose/init 脚本内置的开发弱默认值。普通开发/测试仍直接使用 docker-compose.yml，
+# 不要叠加本文件，以免开箱一键部署因默认密钥被拒绝启动。
+services:
+
+  mysql:
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env}
+
+  redis:
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    command: >
+      redis-server
+      --appendonly yes
+      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      --maxmemory 192mb
+      --maxmemory-policy allkeys-lru
+
+  backend:
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      ENFORCE_STRONG_SECRETS: "true"
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      CRYPTO_SECRET: ${CRYPTO_SECRET:?CRYPTO_SECRET must be set in .env}
+      DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      SQL_READONLY_DB_PASSWORD: ${SQL_READONLY_DB_PASSWORD:?SQL_READONLY_DB_PASSWORD must be set in .env}
+      # 生产默认关闭演示管理员账号；如需开启请在 .env 显式设 DEMO_ADMIN_ENABLED=true
+      DEMO_ADMIN_ENABLED: ${DEMO_ADMIN_ENABLED:-false}

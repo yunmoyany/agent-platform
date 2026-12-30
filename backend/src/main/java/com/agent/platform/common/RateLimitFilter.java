@@ -21,7 +21,9 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -30,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   - `auth` tier (`/api/auth/login`, `/api/auth/register`): IP-scoped brute-force & spam guard (default 10/min)
  *   - `eval` tier (`/api/eval/datasets/{id}/run`): user-scoped Embedding/Rerank billing-burst guard (default 6/min)
  *   - `chat` tier (`/api/chat/**`): user/IP-scoped streaming chat guard (default 30/min)
+ *   - `checkpoint` tier (`POST /api/checkpoints/{key}/resume`): user-scoped resume guard (default 30/min)
  *
  * Eliminates fixed-window boundary burst & INCR/EXPIRE crash race via a single atomic Lua RTT,
  * emits standard `X-RateLimit-*` / `Retry-After` headers.
@@ -211,6 +214,10 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 && uri.startsWith("/api/eval/datasets/") && uri.endsWith("/run")) {
             return new RateRule("eval", "评测任务", evalLimitPerMinute, false);
         }
+        if ("POST".equalsIgnoreCase(request.getMethod())
+                && uri.startsWith("/api/checkpoints/") && uri.endsWith("/resume")) {
+            return new RateRule("checkpoint", "检查点恢复", chatLimitPerMinute, false);
+        }
         return null;
     }
 
@@ -280,7 +287,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
     /**
      * Bounded in-memory sliding window. Rejects when the key already has `limit` hits in the
      * current window; expired timestamps are pruned on each access. The map is capped to avoid
-     * memory exhaustion under an attack; overflow falls back to clearing the stale buckets.
+     * memory exhaustion under an attack; when still over capacity after pruning expired buckets,
+     * the oldest active buckets are evicted by earliest hit timestamp — active counters are
+     * never wiped as a whole-table reset.
      */
     private boolean localAllow(String key, int limit, long nowMs) {
         List<Long> hits = localBuckets.computeIfAbsent(key, k -> new ArrayList<>());
@@ -305,8 +314,32 @@ public class RateLimitFilter extends OncePerRequestFilter {
             }
         });
         if (localBuckets.size() > MAX_LOCAL_KEYS) {
-            log.warn("Local rate-limit fallback bucket map exceeded {} keys; resetting in-memory counters", MAX_LOCAL_KEYS);
-            localBuckets.clear();
+            int excess = localBuckets.size() - MAX_LOCAL_KEYS;
+            // Evict the oldest active buckets (by earliest hit in window) instead of resetting
+            // every counter; hot keys still inside their window are preserved.
+            List<Map.Entry<String, Long>> oldest = localBuckets.entrySet().stream()
+                    .map(entry -> Map.entry(entry.getKey(), earliestHit(entry.getValue())))
+                    .filter(entry -> entry.getValue() != null)
+                    .sorted(Comparator.comparingLong(Map.Entry::getValue))
+                    .limit(excess)
+                    .toList();
+            for (Map.Entry<String, Long> entry : oldest) {
+                List<Long> bucket = localBuckets.get(entry.getKey());
+                if (bucket != null) {
+                    synchronized (bucket) {
+                        bucket.clear();
+                    }
+                }
+            }
+            localBuckets.entrySet().removeIf(entry -> entry.getValue().isEmpty());
+            log.warn("Local rate-limit fallback bucket map exceeded {} keys; evicted {} oldest active buckets",
+                    MAX_LOCAL_KEYS, excess);
+        }
+    }
+
+    private static Long earliestHit(List<Long> hits) {
+        synchronized (hits) {
+            return hits.isEmpty() ? null : hits.get(0);
         }
     }
 
