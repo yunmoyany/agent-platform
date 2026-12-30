@@ -19,12 +19,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 import java.net.URLEncoder;
+import java.sql.ResultSetMetaData;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -195,9 +197,30 @@ public class AgentTools {
             // Second-layer guard: configurable dynamic allowlist + hard-deny sensitive tables,
             // enforced after the validator passes and before any JDBC execution.
             SqlToolTableGuard.checkAllowed(safeSql, sqlToolProperties.normalizedAllowedTables());
-            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> sqlToolJdbcTemplate.queryForList(safeSql));
-            // Mask sensitive columns by name before rows are rendered back to the LLM.
-            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns());
+            // Read through a ResultSetExtractor so we keep both the output label (alias) and the
+            // physical source column name from JDBC metadata; the masker uses the source column
+            // name too, closing the alias-bypass leak (SELECT password AS nickname ...).
+            Map<String, String> sourceByLabel = new LinkedHashMap<>();
+            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status ->
+                    sqlToolJdbcTemplate.query(safeSql, (ResultSetExtractor<List<Map<String, Object>>>) rs -> {
+                        ResultSetMetaData meta = rs.getMetaData();
+                        int cols = meta.getColumnCount();
+                        sourceByLabel.clear();
+                        for (int i = 1; i <= cols; i++) {
+                            sourceByLabel.put(meta.getColumnLabel(i), meta.getColumnName(i));
+                        }
+                        List<Map<String, Object>> result = new ArrayList<>();
+                        while (rs.next()) {
+                            Map<String, Object> row = new LinkedHashMap<>();
+                            for (int i = 1; i <= cols; i++) {
+                                row.put(meta.getColumnLabel(i), rs.getObject(i));
+                            }
+                            result.add(row);
+                        }
+                        return result;
+                    }));
+            // Mask sensitive columns by label and source column name before rows are rendered to the LLM.
+            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns(), sourceByLabel);
             if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }

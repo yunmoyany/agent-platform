@@ -100,7 +100,7 @@ class SqlGuardRedteamTest {
     @Test
     void deepParenNestingDoesNotEscapeStackOverflowError() {
         String deep = "SELECT name FROM demo_city WHERE id IN ("
-                + "(".repeat(2000) + "1" + ")".repeat(2000) + ")";
+                + "(".repeat(5000) + "1" + ")".repeat(5000) + ")";
         try {
             SafeSqlValidator.validateAndNormalize(deep);
             // Acceptable outcome: either rejected gracefully, or normalized within safe bounds.
