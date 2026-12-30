@@ -63,6 +63,8 @@ const loading = ref(false)
 const form = reactive({ username: '', password: '', nickname: '' })
 
 async function submit() {
+  // 请求飞行中拒绝重复提交：防止狂点/连按回车产生并发登录，也天然规避两次响应乱序回填 token
+  if (loading.value) return
   if (!form.username.trim() || !form.password) {
     ElMessage.warning('请填写用户名和密码')
     return
