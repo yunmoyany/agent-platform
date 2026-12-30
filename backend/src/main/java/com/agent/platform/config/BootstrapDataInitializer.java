@@ -13,15 +13,21 @@ import com.agent.platform.mapper.ModelProviderMapper;
 import com.agent.platform.mapper.UserMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.env.Environment;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 
+import java.util.Locale;
+import java.util.Set;
+
 /**
  * Idempotent bootstrap seeder:
- *   1. Default demo user (admin / admin123)
+ *   1. Default demo user (dev: admin/admin123 fallback; prod: fail-fast on missing/weak initial password)
  *   2. Default model providers from env vars
  *   3. Default Knowledge Base & Built-in MCP Server (Streamable HTTP)
  *   4. Built-in Agents with real tools (Web Search, Controlled Text-to-SQL, HITL approval policy, RAG)
@@ -61,6 +67,19 @@ public class BootstrapDataInitializer implements ApplicationRunner {
     @Value("${app.bootstrap.admin-initial-password:}")
     private String adminInitialPassword;
 
+    /** Active profiles; injected by Spring at startup, null in plain unit tests. */
+    @Autowired(required = false)
+    private Environment environment;
+
+    /**
+     * Well-known weak admin passwords rejected for a seeded admin account in the prod profile.
+     * Length alone is not enough: short or dictionary passwords are treated as weak.
+     */
+    private static final Set<String> COMMON_WEAK_ADMIN_PASSWORDS = Set.of(
+            "admin", "admin123", "admin@123", "administrator", "123456", "12345678", "123456789",
+            "password", "passw0rd", "root", "qwerty", "letmein", "changeme", "demo1234"
+    );
+
     public BootstrapDataInitializer(UserMapper userMapper,
                                     ModelProviderMapper providerMapper,
                                     AgentMapper agentMapper,
@@ -88,26 +107,82 @@ public class BootstrapDataInitializer implements ApplicationRunner {
 
     private SysUser ensureDemoAdmin() {
         SysUser admin = userMapper.selectOne(Wrappers.<SysUser>lambdaQuery().eq(SysUser::getUsername, "admin"));
-        if (admin == null) {
-            if (!demoAdminEnabled) {
-                throw new IllegalStateException("演示管理员账号播种已禁用（app.bootstrap.demo-admin-enabled=false），但数据库中不存在 admin 用户");
+        if (admin != null) {
+            return admin;
+        }
+        if (!demoAdminEnabled) {
+            throw new IllegalStateException("演示管理员账号播种已禁用（app.bootstrap.demo-admin-enabled=false），但数据库中不存在 admin 用户");
+        }
+
+        String configuredPassword = adminInitialPassword == null ? "" : adminInitialPassword.trim();
+        if (isProdProfile()) {
+            // 生产 profile 下拒绝播种公开弱口令管理员：未显式配置强密码，或配置了短/字典弱口令时直接 fail-fast。
+            if (configuredPassword.isBlank()) {
+                throw new IllegalStateException("生产环境(profile=prod)未配置 ADMIN_INITIAL_PASSWORD，拒绝创建内置 admin 演示账号；"
+                        + "请在 .env 提供强随机初始密码，或保持 DEMO_ADMIN_ENABLED=false 不播种演示管理员");
             }
-            String initialPassword = (adminInitialPassword == null || adminInitialPassword.isBlank())
-                    ? "admin123" : adminInitialPassword;
-            admin = new SysUser();
-            admin.setUsername("admin");
-            admin.setPasswordHash(passwordEncoder.encode(initialPassword));
-            admin.setNickname("平台管理员");
-            admin.setRole("ADMIN");
-            userMapper.insert(admin);
-            if (initialPassword.equals("admin123")) {
-                log.warn("【安全告警】使用默认演示密码 admin123 播种管理员账号；生产环境请通过 ADMIN_INITIAL_PASSWORD / "
-                        + "app.bootstrap.admin-initial-password 注入强密码，并关闭 app.bootstrap.demo-admin-enabled");
-            } else {
-                log.info("Bootstrapped admin user with configured initial password");
+            if (isWeakAdminPassword(configuredPassword)) {
+                throw new IllegalStateException("生产环境(profile=prod)初始管理员密码强度不足（短于 12 位或为常见弱口令），"
+                        + "拒绝播种 admin 账号；请通过 ADMIN_INITIAL_PASSWORD 提供强随机密码");
             }
+            admin = insertAdmin(configuredPassword);
+            log.info("Bootstrapped admin user from an explicit strong initial password in prod profile");
+            return admin;
+        }
+
+        // 本地 dev / test：保持既有开箱行为，回退内置演示口令并给出安全告警（仅开发环境）。
+        String initialPassword = configuredPassword.isBlank() ? "admin123" : configuredPassword;
+        admin = insertAdmin(initialPassword);
+        if ("admin123".equals(initialPassword)) {
+            log.warn("【安全告警】使用默认演示密码 admin123 播种管理员账号；生产环境请通过 ADMIN_INITIAL_PASSWORD / "
+                    + "app.bootstrap.admin-initial-password 注入强密码，并关闭 app.bootstrap.demo-admin-enabled");
+        } else {
+            log.info("Bootstrapped admin user with configured initial password");
         }
         return admin;
+    }
+
+    private SysUser insertAdmin(String rawPassword) {
+        SysUser admin = new SysUser();
+        admin.setUsername("admin");
+        admin.setPasswordHash(passwordEncoder.encode(rawPassword));
+        admin.setNickname("平台管理员");
+        admin.setRole("ADMIN");
+        try {
+            userMapper.insert(admin);
+        } catch (DuplicateKeyException e) {
+            // 多实例并发启动：唯一用户名约束已被先到的实例占用，视为已存在，回查后复用，避免启动崩溃。
+            SysUser reselected = userMapper.selectOne(
+                    Wrappers.<SysUser>lambdaQuery().eq(SysUser::getUsername, "admin"));
+            if (reselected != null) {
+                return reselected;
+            }
+            throw e;
+        }
+        return admin;
+    }
+
+    private boolean isProdProfile() {
+        if (environment == null) {
+            return false;
+        }
+        for (String profile : environment.getActiveProfiles()) {
+            if (profile != null && profile.trim().equalsIgnoreCase("prod")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isWeakAdminPassword(String password) {
+        if (password == null || password.isBlank()) {
+            return true;
+        }
+        String lower = password.trim().toLowerCase(Locale.ROOT);
+        if (lower.length() < 12) {
+            return true;
+        }
+        return COMMON_WEAK_ADMIN_PASSWORDS.contains(lower);
     }
 
     private AiModelProvider ensureDefaultProviders(Long adminId) {
@@ -163,7 +238,19 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         p.setModelsJson(modelsJson);
         p.setIsSystem(1);
         p.setEnabled(1);
-        providerMapper.insert(p);
+        try {
+            providerMapper.insert(p);
+        } catch (DuplicateKeyException e) {
+            // 并发启动竞态：系统供应商唯一约束已被先到实例占用，回查复用。
+            AiModelProvider reselected = providerMapper.selectOne(
+                    Wrappers.<AiModelProvider>lambdaQuery()
+                            .eq(AiModelProvider::getIsSystem, 1)
+                            .eq(AiModelProvider::getProviderType, type));
+            if (reselected != null) {
+                return reselected;
+            }
+            throw e;
+        }
         return p;
     }
 
@@ -181,7 +268,19 @@ public class BootstrapDataInitializer implements ApplicationRunner {
             kb.setChunkSize(450);
             kb.setChunkOverlap(80);
             kb.setDocCount(0);
-            kbMapper.insert(kb);
+            try {
+                kbMapper.insert(kb);
+            } catch (DuplicateKeyException e) {
+                AiKnowledgeBase reselected = kbMapper.selectOne(
+                        Wrappers.<AiKnowledgeBase>lambdaQuery()
+                                .eq(AiKnowledgeBase::getUserId, adminId)
+                                .orderByAsc(AiKnowledgeBase::getId)
+                                .last("LIMIT 1"));
+                if (reselected != null) {
+                    return reselected;
+                }
+                throw e;
+            }
         }
         return kb;
     }
@@ -202,7 +301,18 @@ public class BootstrapDataInitializer implements ApplicationRunner {
             mcp.setHeadersJson("{}");
             mcp.setEnabled(1);
             mcp.setLastSyncStatus("UNCHECKED");
-            mcpServerMapper.insert(mcp);
+            try {
+                mcpServerMapper.insert(mcp);
+            } catch (DuplicateKeyException e) {
+                AiMcpServer reselected = mcpServerMapper.selectOne(
+                        Wrappers.<AiMcpServer>lambdaQuery()
+                                .eq(AiMcpServer::getUserId, adminId)
+                                .eq(AiMcpServer::getEndpointUrl, endpoint));
+                if (reselected != null) {
+                    return reselected;
+                }
+                throw e;
+            }
             log.info("Bootstrapped built-in MCP Server: {}", endpoint);
         }
         return mcp;
@@ -264,6 +374,11 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         a.setRagTopK(5);
         a.setRagThreshold(0.35);
         a.setIsBuiltin(1);
-        agentMapper.insert(a);
+        try {
+            agentMapper.insert(a);
+        } catch (DuplicateKeyException e) {
+            // 并发启动竞态：内置 agent 已被先到实例插入，跳过本次重复播种。
+            log.info("Built-in agent already seeded by another instance: {}", name);
+        }
     }
 }

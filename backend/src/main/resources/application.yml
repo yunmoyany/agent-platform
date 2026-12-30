@@ -103,7 +103,9 @@ app:
     deepseek-api-key: ${DEEPSEEK_API_KEY:}
     openai-api-key: ${OPENAI_API_KEY:}
     dashscope-chat-api-key: ${DASHSCOPE_CHAT_API_KEY:}
+    # 演示管理员播种开关；prod profile 下若开启，必须显式提供强初始密码，弱口令/留空将拒绝播种
     demo-admin-enabled: ${DEMO_ADMIN_ENABLED:true}
+    # 初始管理员密码（留空仅开发环境回退内置演示口令；prod profile 留空或弱口令会拒绝创建 admin）
     admin-initial-password: ${ADMIN_INITIAL_PASSWORD:}
   sql-tool:
     # Text-to-SQL 专属只读数据源；专用账号未显式配置时自动安全回退主数据源只读模式
