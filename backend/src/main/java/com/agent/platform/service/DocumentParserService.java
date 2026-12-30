@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -23,7 +24,11 @@ import java.util.Set;
  *   - Magic-byte sniffing prevents extension spoofing
  *   - PDF page count and total extracted text length are capped to defend against bombs / OOM
  *   - All parsers use try-with-resources to close underlying resources
+ *   - Parser-level parsing failures are converted to a friendly sanitized BusinessException; raw
+ *     parser messages (which may carry server temp paths, internal URLs or stack details) are logged
+ *     server-side only and never echoed to the frontend / LLM
  */
+@Slf4j
 @Service
 public class DocumentParserService {
 
@@ -32,6 +37,7 @@ public class DocumentParserService {
     private static final int MAX_PDF_PAGES = 300;
     private static final long MAX_EXTRACTED_CHARS = 5_000_000L;
     private static final int MAGIC_HEADER_BYTES = 8;
+    private static final char BOM = '\uFEFF';
 
     public String extractExtension(String filename) {
         if (filename == null || !filename.contains(".")) {
@@ -63,7 +69,7 @@ public class DocumentParserService {
         validateMagic(ext, magic);
 
         return switch (ext) {
-            case "txt", "md" -> capLength(Files.readString(filePath, StandardCharsets.UTF_8));
+            case "txt", "md" -> capLength(stripBom(Files.readString(filePath, StandardCharsets.UTF_8)));
             case "pdf" -> parsePdf(filePath);
             case "docx" -> parseDocx(filePath);
             default -> throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持的文件格式: " + fileType);
@@ -116,6 +122,14 @@ public class DocumentParserService {
             PDFTextStripper stripper = new PDFTextStripper();
             stripper.setSortByPosition(true);
             return capLength(stripper.getText(doc));
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            // Encrypted password, truncated/corrupt body, malformed trailer etc. Log the raw detail
+            // server-side only; return a fixed sanitized message without paths or stack text.
+            log.warn("PDF parse failed for {}: {}", filePath.getFileName(), e.toString());
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "文件解析失败：文件可能已损坏、加密或不是有效的 PDF，请检查后重试");
         }
     }
 
@@ -124,6 +138,12 @@ public class DocumentParserService {
              XWPFDocument doc = new XWPFDocument(in);
              XWPFWordExtractor extractor = new XWPFWordExtractor(doc)) {
             return capLength(extractor.getText());
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            log.warn("DOCX parse failed for {}: {}", filePath.getFileName(), e.toString());
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "文件解析失败：文件可能已损坏或不是有效的 Word 文档，请检查后重试");
         }
     }
 
@@ -133,5 +153,9 @@ public class DocumentParserService {
                     "文档解析文本超出上限（" + text.length() + " > " + MAX_EXTRACTED_CHARS + " 字符），请拆分后上传");
         }
         return text == null ? "" : text;
+    }
+
+    private static String stripBom(String text) {
+        return text != null && text.startsWith(String.valueOf(BOM)) ? text.substring(1) : text;
     }
 }
