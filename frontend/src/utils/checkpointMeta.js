@@ -128,12 +128,12 @@ export function checkpointDateMs(value) {
 /** 兼容字符串/数组/时间戳的时间显示，统一返回 `YYYY-MM-DD HH:mm:ss`，失败回退 '—'。 */
 export function formatCheckpointTime(value) {
   if (value == null || value === '') return '—'
+  const ms = checkpointDateMs(value)
+  if (Number.isNaN(ms)) return '—'
   if (typeof value === 'string' && !/^\d+$/.test(value.trim())) {
     const t = value.trim().replace('T', ' ')
     return t.length > 19 && t[10] === ' ' ? t.slice(0, 19) : t
   }
-  const ms = checkpointDateMs(value)
-  if (Number.isNaN(ms)) return '—'
   const d = new Date(ms)
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
 }
