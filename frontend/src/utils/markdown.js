@@ -80,7 +80,10 @@ export function renderMarkdown(text) {
   if (!text) return ''
   const rawHtml = md.render(text)
   return DOMPurify.sanitize(rawHtml, {
-    ADD_ATTR: ['data-code', 'type'],
+    // target / rel 需显式放行：DOMPurify 默认不保留 <a> 的 target 属性；
+    // 自定义 URI 白名单后 _blank 不再被默认 URI 正则放行，故同时加入 URI_SAFE_ATTR。
+    ADD_ATTR: ['data-code', 'type', 'target', 'rel'],
+    ADD_URI_SAFE_ATTR: ['target', 'rel'],
     ALLOWED_URI_REGEXP: SAFE_URI_REGEXP,
   })
 }
