@@ -13,6 +13,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
@@ -73,6 +74,7 @@ public class KnowledgeBaseService {
     private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
     private final Executor ragRetrievalExecutor;
     private final KnowledgeBaseService self;
+    private final SemanticSearchCache semanticSearchCache;
 
     /** Per-document ingestion generation: incremented on retry/delete to supersede old in-flight tasks. */
     private final ConcurrentHashMap<Long, Long> ingestionGeneration = new ConcurrentHashMap<>();
@@ -89,6 +91,27 @@ public class KnowledgeBaseService {
     @Value("${app.kb.stuck-timeout-minutes:10}")
     private long stuckTimeoutMinutes = 10;
 
+    /**
+     * Backward-compatible constructor for unit tests / manual wiring without semantic cache.
+     * Spring uses the 13-arg {@link Autowired} constructor below so the cache is wired in production.
+     */
+    public KnowledgeBaseService(KnowledgeBaseMapper kbMapper,
+                                DocumentMapper documentMapper,
+                                ChunkMapper chunkMapper,
+                                DocumentParserService parserService,
+                                TextChunker textChunker,
+                                QwenEmbeddingService embeddingService,
+                                QwenRerankService rerankService,
+                                QdrantClientService qdrantClient,
+                                HybridSearchFusion hybridFusion,
+                                io.micrometer.core.instrument.MeterRegistry meterRegistry,
+                                Executor ragRetrievalExecutor,
+                                KnowledgeBaseService self) {
+        this(kbMapper, documentMapper, chunkMapper, parserService, textChunker, embeddingService,
+                rerankService, qdrantClient, hybridFusion, meterRegistry, ragRetrievalExecutor, self, null);
+    }
+
+    @Autowired
     public KnowledgeBaseService(KnowledgeBaseMapper kbMapper,
                                 DocumentMapper documentMapper,
                                 ChunkMapper chunkMapper,
@@ -100,7 +123,8 @@ public class KnowledgeBaseService {
                                 HybridSearchFusion hybridFusion,
                                 io.micrometer.core.instrument.MeterRegistry meterRegistry,
                                 @Qualifier("ragRetrievalExecutor") Executor ragRetrievalExecutor,
-                                @Lazy KnowledgeBaseService self) {
+                                @Lazy KnowledgeBaseService self,
+                                SemanticSearchCache semanticSearchCache) {
         this.kbMapper = kbMapper;
         this.documentMapper = documentMapper;
         this.chunkMapper = chunkMapper;
@@ -113,6 +137,7 @@ public class KnowledgeBaseService {
         this.meterRegistry = meterRegistry;
         this.ragRetrievalExecutor = ragRetrievalExecutor;
         this.self = self;
+        this.semanticSearchCache = semanticSearchCache;
     }
 
     // ==================== Knowledge Base CRUD ====================
@@ -164,6 +189,7 @@ public class KnowledgeBaseService {
         for (AiDocument d : docs) {
             deleteFileQuietly(d.getStoragePath());
         }
+        invalidateSearchCache(userId, kb.getId());
     }
 
     // ==================== Document Upload & Async Ingestion ====================
@@ -202,6 +228,7 @@ public class KnowledgeBaseService {
 
         long gen = ingestionGeneration.merge(doc.getId(), 1L, Long::sum);
         refreshKbDocCount(kb.getId());
+        invalidateSearchCache(userId, kb.getId());
         // Dispatch async ingestion via Spring proxy
         self.processDocumentAsync(doc.getId(), kb.getChunkSize(), kb.getChunkOverlap(), gen);
         return doc;
@@ -306,6 +333,8 @@ public class KnowledgeBaseService {
             // Catch Throwable so OOM/LinkageError etc. still leave a recoverable FAILED state instead of hanging in PROCESSING
             log.error("Async RAG ingestion failed for docId={}: {}", docId, t.getMessage(), t);
             markFailed(docId, t);
+        } finally {
+            invalidateSearchCache(doc.getUserId(), doc.getKbId());
         }
     }
 
@@ -317,6 +346,7 @@ public class KnowledgeBaseService {
     private void markFailed(Long docId, Throwable t) {
         try {
             AiDocument patch = new AiDocument();
+            patch.setId(docId);
             patch.setStatus(ST_FAILED);
             String msg = t.getMessage() == null ? "入库异常" : t.getMessage();
             patch.setErrorMessage(msg.length() > 480 ? msg.substring(0, 480) : msg);
@@ -340,9 +370,11 @@ public class KnowledgeBaseService {
         for (AiDocument d : stuck) {
             ingestionGeneration.merge(d.getId(), 1L, Long::sum);
             AiDocument patch = new AiDocument();
+            patch.setId(d.getId());
             patch.setStatus(ST_FAILED);
             patch.setErrorMessage("入库超时中断，可点击重试");
             documentMapper.updateById(patch);
+            invalidateSearchCache(d.getUserId(), d.getKbId());
             log.warn("Recovered stuck document docId={} (status={}) -> FAILED", d.getId(), d.getStatus());
         }
         return stuck.size();
@@ -395,6 +427,7 @@ public class KnowledgeBaseService {
         if (claimed == 0) {
             throw new BusinessException(ErrorCode.CONFLICT, "文档正在入库中，请勿重复重试");
         }
+        invalidateSearchCache(userId, doc.getKbId());
         self.processDocumentAsync(docId, kb.getChunkSize(), kb.getChunkOverlap(), gen);
         return documentMapper.selectById(docId);
     }
@@ -410,6 +443,7 @@ public class KnowledgeBaseService {
         chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, doc.getId()));
         documentMapper.deleteById(doc.getId());
         refreshKbDocCount(doc.getKbId());
+        invalidateSearchCache(userId, doc.getKbId());
         // 3. Delete physical uploaded file
         deleteFileQuietly(doc.getStoragePath());
         log.info("Document deleted cleanly (Qdrant + MySQL + Disk): docId={}, filename={}", doc.getId(), doc.getFilename());
@@ -424,6 +458,14 @@ public class KnowledgeBaseService {
         }
         String effectiveMode = (mode == null || mode.isBlank()) ? "HYBRID_RERANK" : mode.trim().toUpperCase();
         int safeTopK = Math.max(1, Math.min(MAX_TOP_K, topK));
+
+        if (semanticSearchCache != null) {
+            var cached = semanticSearchCache.lookup(userId, kbIds, query, topK, scoreThreshold, effectiveMode);
+            if (cached.isPresent()) {
+                return cached.get().hits();
+            }
+        }
+
         long startNs = System.nanoTime();
         try {
             int candidateK = Math.min(MAX_TOP_K, Math.max(safeTopK * 3, 12));
@@ -446,21 +488,28 @@ public class KnowledgeBaseService {
                 lexicalItems = needLexical ? searchLexical(userId, kbIds, query, candidateK) : List.of();
             }
 
+            List<HybridSearchFusion.FusedHit> result;
             if ("VECTOR".equals(effectiveMode)) {
-                return vectorItems.stream().limit(safeTopK)
+                result = vectorItems.stream().limit(safeTopK)
                         .map(v -> new HybridSearchFusion.FusedHit(
                                 v.getDocId(), v.getKbId(), v.getFilename(), v.getChunkIndex(),
                                 v.getContent(), Math.round(v.getScore() * 10000.0) / 10000.0, 0.0, "vector"))
                         .toList();
-            }
-            if ("HYBRID_RERANK".equals(effectiveMode)) {
+            } else if ("HYBRID_RERANK".equals(effectiveMode)) {
                 List<HybridSearchFusion.FusedHit> stage1 = hybridFusion.fuse(vectorItems, lexicalItems, Math.max(safeTopK * 2, 10));
-                return rerankService.rerank(query, stage1, safeTopK);
+                result = rerankService.rerank(query, stage1, safeTopK);
+            } else {
+                result = hybridFusion.fuse(vectorItems, lexicalItems, safeTopK);
             }
-            return hybridFusion.fuse(vectorItems, lexicalItems, safeTopK);
+            if (semanticSearchCache != null) {
+                semanticSearchCache.put(userId, kbIds, query, topK, scoreThreshold, effectiveMode, result);
+            }
+            return result;
         } finally {
-            meterRegistry.timer("agent.rag.search.duration", "mode", effectiveMode)
-                    .record(System.nanoTime() - startNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+            if (meterRegistry != null) {
+                meterRegistry.timer("agent.rag.search.duration", "mode", effectiveMode)
+                        .record(System.nanoTime() - startNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+            }
         }
     }
 
@@ -583,6 +632,12 @@ public class KnowledgeBaseService {
             }
         }
         return new ArrayList<>(terms);
+    }
+
+    private void invalidateSearchCache(Long userId, Long kbId) {
+        if (semanticSearchCache != null) {
+            semanticSearchCache.invalidateKb(userId, kbId);
+        }
     }
 
     private AiKnowledgeBase requireOwnedKb(Long userId, Long kbId) {
