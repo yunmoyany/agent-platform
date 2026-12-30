@@ -104,28 +104,42 @@ public class HitlApprovalService {
                     break;
                 }
                 try {
-                    return holder.future.get(Math.min(RECONCILE_INTERVAL_MS, remaining), TimeUnit.MILLISECONDS);
+                    return finalizeDecision(approvalId, holder.future.get(Math.min(RECONCILE_INTERVAL_MS, remaining), TimeUnit.MILLISECONDS));
                 } catch (TimeoutException te) {
                     // Wake-up signal was lost (multi-node / dropped Pub/Sub): reconcile against the DB.
                     ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
                     if (dbDecision != null) {
                         holder.future.complete(dbDecision);
                         syncCheckpointToDbDecision(approvalId, dbDecision);
-                        return dbDecision;
+                        return finalizeDecision(approvalId, dbDecision);
                     }
                     if (System.currentTimeMillis() >= deadlineMs) {
                         break;
                     }
                 }
             }
-            markTimedOut(approvalId);
+            boolean timedOutByUs = markTimedOut(approvalId);
+            if (!timedOutByUs) {
+                ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
+                if (dbDecision != null) {
+                    syncCheckpointToDbDecision(approvalId, dbDecision);
+                    return finalizeDecision(approvalId, dbDecision);
+                }
+            }
             return new ApprovalDecision(false, "TIMEOUT", "审批超时（超过 " + timeoutSeconds + " 秒未确认）");
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            markTimedOut(approvalId);
+            boolean timedOutByUs = markTimedOut(approvalId);
+            if (!timedOutByUs) {
+                ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
+                if (dbDecision != null) {
+                    return finalizeDecision(approvalId, dbDecision);
+                }
+            }
             return new ApprovalDecision(false, "TIMEOUT", "审批被中断");
         } catch (Exception e) {
-            return new ApprovalDecision(false, "REJECTED", e.getMessage());
+            log.warn("Unexpected error while awaiting HITL approval {}: {}", approvalId, e.getMessage());
+            return new ApprovalDecision(false, "REJECTED", "审批等待过程发生内部异常，已终止本次工具调用");
         } finally {
             pending.remove(approvalId);
         }
@@ -199,11 +213,24 @@ public class HitlApprovalService {
 
     public void cancelPending(String approvalId) {
         if (approvalId == null) return;
-        PendingHolder removed = pending.remove(approvalId);
-        if (removed != null && !removed.future.isDone()) {
-            removed.future.complete(new ApprovalDecision(false, "TIMEOUT", "审批流提前中止"));
+        // Commit DB CAS BEFORE completing local futures: never overwrite a just-committed APPROVED
+        // decision with a local-only TIMEOUT and never expire an already-approved checkpoint.
+        boolean timedOutByUs = markTimedOut(approvalId);
+        ApprovalDecision outcome;
+        if (timedOutByUs) {
+            outcome = new ApprovalDecision(false, "TIMEOUT", "审批流提前中止");
+        } else {
+            ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
+            outcome = dbDecision != null ? dbDecision : new ApprovalDecision(false, "TIMEOUT", "审批流提前中止");
         }
-        markTimedOut(approvalId);
+        PendingHolder removed = pending.remove(approvalId);
+        if (removed != null) {
+            if (!removed.future.isDone()) {
+                removed.future.complete(outcome);
+            }
+        } else {
+            completeLocal(approvalId, outcome);
+        }
     }
 
     public List<AiApprovalRequest> listRecent(Long userId) {
@@ -255,18 +282,49 @@ public class HitlApprovalService {
         }
     }
 
-    private void markTimedOut(String approvalId) {
+    /**
+     * Atomically marks a still-PENDING approval as TIMEOUT. Only when our CAS actually won
+     * ({@code updated > 0}) do we expire the waiting checkpoint; if another thread/node already
+     * decided (APPROVED / REJECTED / TIMEOUT), we leave both the approval row and checkpoint untouched.
+     */
+    private boolean markTimedOut(String approvalId) {
         try {
-            approvalMapper.update(null,
+            int updated = approvalMapper.update(null,
                     Wrappers.<AiApprovalRequest>lambdaUpdate()
                             .eq(AiApprovalRequest::getId, approvalId)
                             .eq(AiApprovalRequest::getStatus, "PENDING")
                             .set(AiApprovalRequest::getStatus, "TIMEOUT")
                             .set(AiApprovalRequest::getDecisionNote, "等待人工审批超时")
                             .set(AiApprovalRequest::getDecidedTime, LocalDateTime.now()));
-        } catch (Exception ignored) {
+            if (updated > 0) {
+                safeExpireIfStale(approvalId);
+                return true;
+            }
+        } catch (Exception e) {
+            log.debug("Mark approval {} timed out failed: {}", approvalId, e.getMessage());
         }
-        safeExpireIfStale(approvalId);
+        return false;
+    }
+
+    /**
+     * Before releasing an APPROVED decision to the live ReAct thread, atomically consume any resumable
+     * checkpoint so manual resumeApproved() cannot execute the same approved tool a second time.
+     */
+    private ApprovalDecision finalizeDecision(String approvalId, ApprovalDecision decision) {
+        if (decision == null || !decision.isApproved() || checkpointService == null) {
+            return decision;
+        }
+        boolean ownedByLive;
+        try {
+            ownedByLive = checkpointService.claimLiveExecution(approvalId);
+        } catch (Exception e) {
+            log.warn("Checkpoint live-execution claim failed for {} (fail-open): {}", approvalId, e.getMessage());
+            ownedByLive = true;
+        }
+        if (!ownedByLive) {
+            return new ApprovalDecision(false, "ALREADY_HANDLED", "该审批已通过恢复流程处理，本次不再重复执行");
+        }
+        return decision;
     }
 
     // ==================== Checkpoint hooks (non-blocking) ====================
