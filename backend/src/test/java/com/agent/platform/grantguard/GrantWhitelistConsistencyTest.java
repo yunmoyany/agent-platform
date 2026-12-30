@@ -52,6 +52,14 @@ class GrantWhitelistConsistencyTest {
     private static final Pattern GRANT_LINE = Pattern.compile(
             "^\\s*GRANT\\s+(.+?)\\s+ON\\s+", Pattern.CASE_INSENSITIVE);
 
+    /**
+     * Operational grant on a stored routine (PROCEDURE/FUNCTION), e.g. granting the app account
+     * EXECUTE on the backfill routine. These are not privilege grants to the read-only account
+     * and are excluded from the SELECT-only / table-target assertions below.
+     */
+    private static final Pattern ROUTINE_GRANT_LINE = Pattern.compile(
+            "^\\s*GRANT\\s+.+?\\s+ON\\s+(?:PROCEDURE|FUNCTION)\\b", Pattern.CASE_INSENSITIVE);
+
     private static final Pattern CREATE_USER_IF_NOT_EXISTS = Pattern.compile(
             "CREATE\\s+USER\\s+IF\\s+NOT\\s+EXISTS", Pattern.CASE_INSENSITIVE);
 
@@ -197,6 +205,12 @@ class GrantWhitelistConsistencyTest {
             for (String line : sql.split("\\r?\\n")) {
                 Matcher grantLine = GRANT_LINE.matcher(line);
                 if (!grantLine.find()) {
+                    continue;
+                }
+                // Routine-level EXECUTE grants target the app account so it can call the
+                // backfill procedure; they are not privileges on the read-only account and
+                // must not be evaluated by the SELECT-only table grant assertions.
+                if (ROUTINE_GRANT_LINE.matcher(line).find()) {
                     continue;
                 }
                 String privilege = grantLine.group(1).trim().toUpperCase(Locale.ROOT);
