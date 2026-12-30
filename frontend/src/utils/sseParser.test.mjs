@@ -71,3 +71,95 @@ test('reset 清空缓冲与待处理事件', () => {
   assert.equal(events.length, 1)
   assert.equal(events[0].event, 'done')
 })
+
+test('Spring 无空格变体：event:xxx / data:{json} 冒号后不带空格', () => {
+  const parser = createSseParser()
+  const events = parser.push('event:token\ndata:{"delta":"你好"}\n\n')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].event, 'token')
+  assert.deepEqual(events[0].data, { delta: '你好' })
+})
+
+test('兼容单独 \\r 换行与 \\r\\r 块分隔', () => {
+  const parser = createSseParser()
+  const events = parser.push('event: token\rdata: {"content": "A"}\r\revent: done\rdata: {"sessionId": 7}\r\r')
+  assert.equal(events.length, 2)
+  assert.equal(events[0].event, 'token')
+  assert.deepEqual(events[0].data, { content: 'A' })
+  assert.equal(events[1].event, 'done')
+  assert.deepEqual(events[1].data, { sessionId: 7 })
+})
+
+test('EOF 兜底：末尾事件未带尾部空行也能派发，纯空白残留不产出垃圾', () => {
+  const parser = createSseParser()
+  parser.push('event: token\ndata: {"content": "x"}\n\n')
+  parser.push('event: done\ndata: {"sessionId": 1}')
+  const rest = parser.flush()
+  assert.equal(rest.length, 1)
+  assert.equal(rest[0].event, 'done')
+  assert.deepEqual(rest[0].data, { sessionId: 1 })
+
+  const trailing = createSseParser()
+  trailing.push('event: token\ndata: {"content": "x"}\n\n\n  \r\n')
+  assert.deepEqual(trailing.flush(), [])
+})
+
+test('4090 / 401 error 事件载荷解析不崩，code 与 message 完整保留', () => {
+  const parser = createSseParser()
+  const events = parser.push(
+    'event:error\ndata:{"code":4090,"message":"当前会话正在生成回复，请稍后再试"}\n\n' +
+    'event:error\ndata:{"code":401,"message":"登录已过期"}\n\n'
+  )
+  assert.equal(events.length, 2)
+  assert.equal(events[0].event, 'error')
+  assert.deepEqual(events[0].data, { code: 4090, message: '当前会话正在生成回复，请稍后再试' })
+  assert.equal(events[1].data.code, 401)
+  assert.equal(events[1].data.message, '登录已过期')
+})
+
+test('无冒号行与未知字段被忽略，不影响事件解析', () => {
+  const parser = createSseParser()
+  const events = parser.push('retry:1000\nunknown-field\nevent:token\ndata:{"content":"k"}\n\n')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].event, 'token')
+  assert.deepEqual(events[0].data, { content: 'k' })
+})
+
+test('随机切点碎包：100 次随机切分后事件序列与完整 JSON 完全一致', () => {
+  const payload = [
+    'event: meta\ndata: {"sessionId": 1, "model": "qwen"}\n\n',
+    'event: token\ndata: {"content": "你好，世界"}\n\n',
+    'event: citation\ndata: {"hits": [{"filename": "a.pdf", "chunkIndex": 3}]}\n\n',
+    'event: error\ndata: {"code": 4090, "message": "当前会话正在生成回复，请稍后再试"}\n\n',
+    'event: done\ndata: {"sessionId": 1, "promptTokens": 10, "completionTokens": 20, "totalTokens": 30, "latencyMs": 120}\n\n',
+  ].join('')
+
+  const direct = createSseParser()
+  const expected = direct.push(payload)
+  expected.push(...direct.flush())
+
+  for (let trial = 0; trial < 100; trial++) {
+    const parser = createSseParser()
+    const events = []
+    const cuts = new Set([0, payload.length])
+    const n = 3 + Math.floor(Math.random() * 8)
+    for (let i = 0; i < n; i++) {
+      cuts.add(Math.floor(Math.random() * (payload.length + 1)))
+    }
+    const sorted = [...cuts].sort((a, b) => a - b)
+    let pos = 0
+    for (const cut of sorted) {
+      if (cut > pos) {
+        events.push(...parser.push(payload.slice(pos, cut)))
+        pos = cut
+      }
+    }
+    events.push(...parser.flush())
+
+    assert.equal(events.length, expected.length, `trial ${trial} 事件数`)
+    for (let i = 0; i < expected.length; i++) {
+      assert.equal(events[i].event, expected[i].event, `trial ${trial} 事件名 #${i}`)
+      assert.deepEqual(events[i].data, expected[i].data, `trial ${trial} 载荷 #${i}`)
+    }
+  }
+})

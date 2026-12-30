@@ -508,7 +508,14 @@ function dispatchStreamEvent(eventName, data, reactiveAiMsg) {
     reactiveAiMsg.totalTokens = data.totalTokens || 0
     reactiveAiMsg.latencyMs = data.latencyMs || 0
   } else if (eventName === 'error') {
+    // 后端 SSE error 事件载荷：{ code: 4090 | 403 | 5001 | 401, message }
+    const code = data?.code
     const msg = data?.message || '模型调用失败'
+    if (code === 401) {
+      // 与 B-04 一致：清本地登录态并跳转登录（带安全回跳）
+      handleStreamUnauthorized()
+      return
+    }
     reactiveAiMsg.content += (reactiveAiMsg.content ? '\n\n' : '') + `> **错误**：${msg}`
   }
   scrollToBottom()
@@ -593,6 +600,11 @@ async function send() {
         if (stale()) continue
         dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
       }
+    }
+    // EOF 兜底：派发最后一个未带尾部空行的完整事件（不产生半截垃圾行）
+    for (const ev of parser.flush()) {
+      if (stale()) continue
+      dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
     }
   } catch (e) {
     if (isUnmounted) return
