@@ -1,5 +1,7 @@
 package com.agent.platform.tool;
 
+import com.agent.platform.common.BusinessException;
+import com.agent.platform.common.ErrorCode;
 import com.agent.platform.service.HitlApprovalService;
 import com.agent.platform.service.ToolLogService;
 import lombok.extern.slf4j.Slf4j;
@@ -70,6 +72,7 @@ public class ObservableToolCallback implements ToolCallback {
         if (requireApproval && hitlApprovalService != null) {
             String approvalId = hitlApprovalService.createPending(
                     ctx.getUserId(), ctx.getSessionId(), ctx.getTraceId(), toolName, toolSource, safeInput);
+            ctx.addApprovalId(approvalId);
             Map<String, Object> aprEvent = new LinkedHashMap<>();
             aprEvent.put("approvalId", approvalId);
             aprEvent.put("callId", callId);
@@ -85,6 +88,8 @@ public class ObservableToolCallback implements ToolCallback {
             } catch (RuntimeException ex) {
                 hitlApprovalService.cancelPending(approvalId);
                 throw ex;
+            } finally {
+                ctx.removeApprovalId(approvalId);
             }
 
             Map<String, Object> resolvedEvent = new LinkedHashMap<>();
@@ -142,8 +147,10 @@ public class ObservableToolCallback implements ToolCallback {
         } catch (Exception e) {
             long costMs = System.currentTimeMillis() - start;
             String errMsg = truncate(e.getMessage(), 400);
-            log.warn("Tool execution failed [{}]: {}", toolName, errMsg);
+            // Full stack stays in the audit log; the model-facing string only carries a classified category + trimmed message.
+            log.warn("Tool execution failed [{}]: {}", toolName, errMsg, e);
 
+            String prefix = classifyErrorPrefix(e);
             Map<String, Object> endEvent = new LinkedHashMap<>();
             endEvent.put("callId", callId);
             endEvent.put("toolName", toolName);
@@ -159,10 +166,24 @@ public class ObservableToolCallback implements ToolCallback {
             toolLogService.record(ctx.getUserId(), ctx.getSessionId(), null, ctx.getTraceId(),
                     toolName, toolSource, safeInput, null, "ERROR", errMsg, costMs);
 
-            return "工具执行失败: " + errMsg;
+            return prefix + " 工具执行失败: " + errMsg;
         } finally {
             ToolContextHolder.clear();
         }
+    }
+
+    private String classifyErrorPrefix(Exception e) {
+        if (e instanceof InterruptedException) {
+            return "[TIMEOUT]";
+        }
+        if (e instanceof BusinessException be) {
+            ErrorCode ec = be.getErrorCode();
+            if (ec == ErrorCode.MCP_ERROR) return "[MCP_ERROR]";
+            if (ec == ErrorCode.EMBEDDING_ERROR) return "[EMBEDDING_ERROR]";
+            if (ec == ErrorCode.RAG_ERROR) return "[RAG_ERROR]";
+            if (ec == ErrorCode.MODEL_ERROR) return "[MODEL_ERROR]";
+        }
+        return "[TOOL_ERROR]";
     }
 
     private String truncate(String s, int max) {

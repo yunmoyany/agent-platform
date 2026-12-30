@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.entity.AiMessage;
 import com.agent.platform.entity.AiSession;
+import com.agent.platform.mapper.AgentMapper;
 import com.agent.platform.mapper.MessageMapper;
 import com.agent.platform.mapper.SessionMapper;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
@@ -44,7 +45,7 @@ class HistoryServiceTest {
         owned.setMessageCount(0);
         when(sessionMapper.selectById(42L)).thenReturn(owned);
 
-        HistoryService service = new HistoryService(sessionMapper, messageMapper, redisTemplate, new ObjectMapper());
+        HistoryService service = new HistoryService(sessionMapper, messageMapper, mock(AgentMapper.class), redisTemplate, new ObjectMapper());
         service.appendUserMessage(1L, 42L, "Explain RRF fusion", 10L, "deepseek-chat");
 
         verify(redisTemplate, never()).keys(anyString());
@@ -72,7 +73,7 @@ class HistoryServiceTest {
         // selectList returns DESC order; service reverses to chronological ASC
         when(messageMapper.selectList(any())).thenReturn(new ArrayList<>(List.of(m2, m1)));
 
-        HistoryService service = new HistoryService(sessionMapper, messageMapper, redisTemplate, new ObjectMapper());
+        HistoryService service = new HistoryService(sessionMapper, messageMapper, mock(AgentMapper.class), redisTemplate, new ObjectMapper());
         List<Message> history = service.buildHistory(9L, 10, null);
 
         assertEquals(2, history.size());

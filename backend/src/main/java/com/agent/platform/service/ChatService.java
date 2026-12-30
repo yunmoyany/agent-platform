@@ -99,14 +99,19 @@ public class ChatService {
         }
         final Long sessionId = session.getId();
 
-        // 3. Persist current user message & load strictly PRIOR history (fixes v1 duplicate user message bug!)
+        // 3. Create reactive SSE sink & per-turn observability context BEFORE assembling tools/client.
+        //    Any assembly failure (unknown provider, missing API key, unreachable MCP) then aborts before
+        //    the user message is persisted, avoiding orphan user messages with no assistant reply.
+        Sinks.Many<ServerSentEvent<Object>> sink = Sinks.many().unicast().onBackpressureBuffer();
+        ToolExecutionContext ctx = new ToolExecutionContext(userId, sessionId, finalTraceId, sink);
+
+        List<ToolCallback> callbacks = buildTurnTools(userId, agent, ctx);
+        ChatClient chatClient = chatModelFactory.createChatClient(provider, effectiveModel, agent.getTemperature());
+
+        // 4. Persist current user message & load strictly PRIOR history (fixes v1 duplicate user message bug!)
         AiMessage userMsg = historyService.appendUserMessage(userId, sessionId, req.getMessage(), agent.getId(), effectiveModel);
         int maxHistory = agent.getMaxHistory() == null ? 20 : agent.getMaxHistory();
         List<Message> history = historyService.buildHistory(sessionId, maxHistory, userMsg.getId());
-
-        // 4. Create reactive SSE sink & per-turn observability context
-        Sinks.Many<ServerSentEvent<Object>> sink = Sinks.many().unicast().onBackpressureBuffer();
-        ToolExecutionContext ctx = new ToolExecutionContext(userId, sessionId, finalTraceId, sink);
 
         // Immediately emit `meta` so frontend syncs sessionId & model cleanly
         Map<String, Object> meta = new LinkedHashMap<>();
@@ -117,10 +122,6 @@ public class ChatService {
         meta.put("provider", provider.getName());
         meta.put("traceId", finalTraceId);
         ctx.emit("meta", meta);
-
-        // 5. Build observable ToolCallbacks (Built-in + RAG + MCP)
-        List<ToolCallback> callbacks = buildTurnTools(userId, agent, ctx);
-        ChatClient chatClient = chatModelFactory.createChatClient(provider, effectiveModel, agent.getTemperature());
 
         StringBuilder fullText = new StringBuilder();
         AtomicInteger promptTokens = new AtomicInteger(0);
@@ -163,6 +164,7 @@ public class ChatService {
                 },
                 err -> {
                     if (!finalized.compareAndSet(false, true)) return;
+                    cancelPendingApproval(ctx);
                     long latency = System.currentTimeMillis() - startMs;
                     String msg = err.getMessage() == null ? "模型请求异常" : err.getMessage();
                     log.error("Chat stream error [session={}, trace={}]: {}", sessionId, finalTraceId, msg);
@@ -208,6 +210,7 @@ public class ChatService {
 
         // Cancel upstream LLM stream & interrupt any suspended HITL thread when the SSE client disconnects
         return sink.asFlux().doOnCancel(() -> {
+            cancelPendingApproval(ctx);
             upstream.dispose();
             if (finalized.compareAndSet(false, true)) {
                 long latency = System.currentTimeMillis() - startMs;
@@ -224,6 +227,21 @@ public class ChatService {
                 }
             }
         });
+    }
+
+    /**
+     * Wakes every HITL approval still suspended in this turn so the blocked tool thread does not stay
+     * pinned on the future until the 120s timeout. Invoked on SSE disconnect and on stream error.
+     */
+    private void cancelPendingApproval(ToolExecutionContext ctx) {
+        if (hitlApprovalService == null || ctx == null) return;
+        for (String approvalId : ctx.getPendingApprovalIds()) {
+            try {
+                hitlApprovalService.cancelPending(approvalId);
+            } catch (Exception e) {
+                log.warn("Failed to cancel HITL approval {}: {}", approvalId, e.getMessage());
+            }
+        }
     }
 
     private List<ToolCallback> buildTurnTools(Long userId, AiAgent agent, ToolExecutionContext ctx) {
