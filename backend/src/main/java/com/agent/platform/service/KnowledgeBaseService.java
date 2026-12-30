@@ -24,10 +24,14 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
@@ -37,10 +41,25 @@ import java.util.stream.Collectors;
  *   - Multi-format parsing (TXT / MD / PDF / DOCX)
  *   - Qwen text-embedding-v4 (1024d) + Qdrant HNSW + MySQL Lexical RRF + gte-rerank-v2 Two-Stage RAG
  *   - Clean cascading deletion (Qdrant vectors + MySQL chunks/doc + disk file)
+ *
+ * Concurrency guards:
+ *   - Per-document generation token invalidates superseded in-flight ingestion tasks
+ *   - CAS state claim prevents concurrent duplicate ingestion / retry
+ *   - Qdrant write compensation when MySQL chunk insert fails
  */
 @Slf4j
 @Service
 public class KnowledgeBaseService {
+
+    public static final String ST_PENDING = "PENDING";
+    public static final String ST_PROCESSING = "PROCESSING";
+    public static final String ST_COMPLETED = "COMPLETED";
+    public static final String ST_FAILED = "FAILED";
+
+    private static final int MAX_TOP_K = 15;
+    private static final long VECTOR_TIMEOUT_MS = 8_000L;
+    private static final long LEXICAL_TIMEOUT_MS = 5_000L;
+    private static final long MAX_UPLOAD_BYTES = 50L * 1024 * 1024;
 
     private final KnowledgeBaseMapper kbMapper;
     private final DocumentMapper documentMapper;
@@ -55,6 +74,9 @@ public class KnowledgeBaseService {
     private final Executor ragRetrievalExecutor;
     private final KnowledgeBaseService self;
 
+    /** Per-document ingestion generation: incremented on retry/delete to supersede old in-flight tasks. */
+    private final ConcurrentHashMap<Long, Long> ingestionGeneration = new ConcurrentHashMap<>();
+
     @Value("${app.kb.upload-dir:./data/kb/uploads}")
     private String uploadDir;
 
@@ -63,6 +85,9 @@ public class KnowledgeBaseService {
 
     @Value("${app.kb.default-chunk-overlap:80}")
     private int defaultChunkOverlap;
+
+    @Value("${app.kb.stuck-timeout-minutes:10}")
+    private long stuckTimeoutMinutes = 10;
 
     public KnowledgeBaseService(KnowledgeBaseMapper kbMapper,
                                 DocumentMapper documentMapper,
@@ -125,8 +150,12 @@ public class KnowledgeBaseService {
         AiKnowledgeBase kb = requireOwnedKb(userId, kbId);
         List<AiDocument> docs = documentMapper.selectList(
                 Wrappers.<AiDocument>lambdaQuery().eq(AiDocument::getKbId, kb.getId()));
-        // 1. Delete vectors in Qdrant
-        qdrantClient.deleteByKbId(kb.getId());
+        // Invalidate in-flight ingestion tasks for every document under this KB
+        for (AiDocument d : docs) {
+            ingestionGeneration.merge(d.getId(), 1L, Long::sum);
+        }
+        // 1. Delete vectors in Qdrant (failure propagates so caller can retry; no silent orphan vectors)
+        qdrantClient.deleteByKbId(userId, kb.getId());
         // 2. Delete chunks & documents in MySQL
         chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getKbId, kb.getId()));
         documentMapper.delete(Wrappers.<AiDocument>lambdaQuery().eq(AiDocument::getKbId, kb.getId()));
@@ -141,6 +170,13 @@ public class KnowledgeBaseService {
 
     public AiDocument uploadDocument(Long userId, Long kbId, MultipartFile file) throws IOException {
         AiKnowledgeBase kb = requireOwnedKb(userId, kbId);
+        if (file == null || file.isEmpty()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "上传文件为空");
+        }
+        if (file.getSize() > MAX_UPLOAD_BYTES) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "文件大小超出上限（" + file.getSize() + " 字节 > " + MAX_UPLOAD_BYTES + " 字节），请拆分后上传");
+        }
         String filename = parserService.sanitizeFilename(file.getOriginalFilename());
         String ext = parserService.extractExtension(filename);
 
@@ -161,24 +197,43 @@ public class KnowledgeBaseService {
         doc.setFileType(ext);
         doc.setFileSize(file.getSize());
         doc.setChunkCount(0);
-        doc.setStatus("PENDING");
+        doc.setStatus(ST_PENDING);
         documentMapper.insert(doc);
 
+        long gen = ingestionGeneration.merge(doc.getId(), 1L, Long::sum);
         refreshKbDocCount(kb.getId());
         // Dispatch async ingestion via Spring proxy
-        self.processDocumentAsync(doc.getId(), kb.getChunkSize(), kb.getChunkOverlap());
+        self.processDocumentAsync(doc.getId(), kb.getChunkSize(), kb.getChunkOverlap(), gen);
         return doc;
     }
 
     @Async("ragIngestionExecutor")
-    public void processDocumentAsync(Long docId, int chunkSize, int chunkOverlap) {
+    public void processDocumentAsync(Long docId, int chunkSize, int chunkOverlap, long expectedGen) {
         AiDocument doc = documentMapper.selectById(docId);
-        if (doc == null) return;
+        if (doc == null) {
+            return;
+        }
+        Long currentGen = ingestionGeneration.get(docId);
+        if (currentGen != null && currentGen != expectedGen) {
+            log.info("Ingestion superseded before start: docId={}, expectedGen={}, currentGen={}", docId, expectedGen, currentGen);
+            return;
+        }
 
-        doc.setStatus("PROCESSING");
-        doc.setErrorMessage(null);
-        documentMapper.updateById(doc);
+        // CAS claim: only PENDING/FAILED may transition to PROCESSING; blocks concurrent duplicate ingestion
+        AiDocument claim = new AiDocument();
+        claim.setStatus(ST_PROCESSING);
+        claim.setErrorMessage(null);
+        int claimed = documentMapper.update(claim,
+                Wrappers.<AiDocument>lambdaQuery()
+                        .eq(AiDocument::getId, docId)
+                        .eq(AiDocument::getUserId, doc.getUserId())
+                        .in(AiDocument::getStatus, ST_PENDING, ST_FAILED));
+        if (claimed == 0) {
+            log.info("Document {} already claimed by another ingestion task, skip.", docId);
+            return;
+        }
 
+        List<AiChunk> chunkRows = new ArrayList<>();
         try {
             String rawText = parserService.parseText(Path.of(doc.getStoragePath()), doc.getFileType());
             List<String> pieces = textChunker.chunk(rawText, chunkSize, chunkOverlap);
@@ -188,7 +243,6 @@ public class KnowledgeBaseService {
 
             List<List<Double>> vectors = embeddingService.embedBatch(pieces);
 
-            List<AiChunk> chunkRows = new ArrayList<>(pieces.size());
             List<QdrantClientService.QdrantPoint> qdrantPoints = new ArrayList<>(pieces.size());
             for (int i = 0; i < pieces.size(); i++) {
                 String pointId = UUID.randomUUID().toString();
@@ -215,24 +269,89 @@ public class KnowledgeBaseService {
                 qdrantPoints.add(new QdrantClientService.QdrantPoint(pointId, vectors.get(i), payload));
             }
 
+            // Abort if superseded (retry/delete) before any write
+            if (!generationCurrent(docId, expectedGen)) {
+                log.info("Ingeneration superseded before write: docId={}", docId);
+                return;
+            }
+
             qdrantClient.upsertPoints(qdrantPoints);
-            chunkMapper.insert(chunkRows);
+            try {
+                chunkMapper.insert(chunkRows);
+            } catch (Exception dbEx) {
+                // Compensate: remove the Qdrant points just written so no orphan vector remains retrievable
+                log.error("MySQL chunk insert failed for docId={}, compensating Qdrant vectors: {}", docId, dbEx.getMessage());
+                try {
+                    qdrantClient.deleteByDocId(doc.getUserId(), docId);
+                } catch (Exception cleanupEx) {
+                    log.error("Qdrant compensation delete failed for docId={}: {}", docId, cleanupEx.getMessage());
+                }
+                throw dbEx;
+            }
+
+            // Abort + clean our own partial writes if superseded after writes
+            if (!generationCurrent(docId, expectedGen)) {
+                log.info("Ingestion superseded after write: docId={}, cleaning partial data", docId);
+                qdrantClient.deleteByDocId(doc.getUserId(), docId);
+                chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, docId));
+                return;
+            }
 
             doc.setChunkCount(pieces.size());
-            doc.setStatus("COMPLETED");
+            doc.setStatus(ST_COMPLETED);
             documentMapper.updateById(doc);
             log.info("Async RAG ingestion completed: docId={}, filename={}, chunks={}",
                     doc.getId(), doc.getFilename(), pieces.size());
-        } catch (Exception e) {
-            log.error("Async RAG ingestion failed for docId={}: {}", docId, e.getMessage(), e);
-            doc.setStatus("FAILED");
-            String msg = e.getMessage() == null ? "入库异常" : e.getMessage();
-            doc.setErrorMessage(msg.length() > 480 ? msg.substring(0, 480) : msg);
-            documentMapper.updateById(doc);
+        } catch (Throwable t) {
+            // Catch Throwable so OOM/LinkageError etc. still leave a recoverable FAILED state instead of hanging in PROCESSING
+            log.error("Async RAG ingestion failed for docId={}: {}", docId, t.getMessage(), t);
+            markFailed(docId, t);
         }
     }
 
+    private boolean generationCurrent(Long docId, long expectedGen) {
+        Long gen = ingestionGeneration.get(docId);
+        return gen == null || gen == expectedGen;
+    }
+
+    private void markFailed(Long docId, Throwable t) {
+        try {
+            AiDocument patch = new AiDocument();
+            patch.setStatus(ST_FAILED);
+            String msg = t.getMessage() == null ? "入库异常" : t.getMessage();
+            patch.setErrorMessage(msg.length() > 480 ? msg.substring(0, 480) : msg);
+            documentMapper.updateById(patch);
+        } catch (Exception ignore) {
+            log.error("Failed to persist FAILED state for docId={}: {}", docId, ignore.getMessage());
+        }
+    }
+
+    /**
+     * Startup / manual recovery: mark PENDING/PROCESSING documents stuck beyond the timeout as FAILED.
+     * Limited batch to avoid a full-table scan.
+     */
+    public int recoverStuckDocuments() {
+        LocalDateTime cutoff = LocalDateTime.now().minusMinutes(stuckTimeoutMinutes);
+        List<AiDocument> stuck = documentMapper.selectList(
+                Wrappers.<AiDocument>lambdaQuery()
+                        .in(AiDocument::getStatus, ST_PENDING, ST_PROCESSING)
+                        .lt(AiDocument::getUpdatedTime, cutoff)
+                        .last("LIMIT 100"));
+        for (AiDocument d : stuck) {
+            ingestionGeneration.merge(d.getId(), 1L, Long::sum);
+            AiDocument patch = new AiDocument();
+            patch.setStatus(ST_FAILED);
+            patch.setErrorMessage("入库超时中断，可点击重试");
+            documentMapper.updateById(patch);
+            log.warn("Recovered stuck document docId={} (status={}) -> FAILED", d.getId(), d.getStatus());
+        }
+        return stuck.size();
+    }
+
     public List<AiDocument> listDocuments(Long userId, Long kbId) {
+        if (kbId != null) {
+            requireOwnedKb(userId, kbId);
+        }
         var q = Wrappers.<AiDocument>lambdaQuery().eq(AiDocument::getUserId, userId);
         if (kbId != null) {
             q.eq(AiDocument::getKbId, kbId);
@@ -254,21 +373,39 @@ public class KnowledgeBaseService {
         if (doc.getStoragePath() == null || !Files.exists(Path.of(doc.getStoragePath()))) {
             throw new BusinessException(ErrorCode.RAG_ERROR, "原始上传文件已不存在，请重新上传文档");
         }
-        qdrantClient.deleteByDocId(doc.getId());
-        chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, doc.getId()));
-        doc.setStatus("PENDING");
-        doc.setChunkCount(0);
-        doc.setErrorMessage(null);
-        documentMapper.updateById(doc);
-        self.processDocumentAsync(doc.getId(), kb.getChunkSize(), kb.getChunkOverlap());
-        return doc;
+        if (ST_PROCESSING.equals(doc.getStatus())) {
+            throw new BusinessException(ErrorCode.CONFLICT, "文档正在入库中，请勿重复重试");
+        }
+
+        // Invalidate any in-flight old task before claiming the retry
+        long gen = ingestionGeneration.merge(docId, 1L, Long::sum);
+        // Idempotent cleanup of previous vectors / chunks
+        qdrantClient.deleteByDocId(userId, docId);
+        chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, docId));
+
+        AiDocument claim = new AiDocument();
+        claim.setStatus(ST_PENDING);
+        claim.setChunkCount(0);
+        claim.setErrorMessage(null);
+        int claimed = documentMapper.update(claim,
+                Wrappers.<AiDocument>lambdaQuery()
+                        .eq(AiDocument::getId, docId)
+                        .eq(AiDocument::getUserId, userId)
+                        .ne(AiDocument::getStatus, ST_PROCESSING));
+        if (claimed == 0) {
+            throw new BusinessException(ErrorCode.CONFLICT, "文档正在入库中，请勿重复重试");
+        }
+        self.processDocumentAsync(docId, kb.getChunkSize(), kb.getChunkOverlap(), gen);
+        return documentMapper.selectById(docId);
     }
 
     @Transactional(rollbackFor = Exception.class)
     public void deleteDocument(Long userId, Long docId) {
         AiDocument doc = requireOwnedDoc(userId, docId);
-        // 1. Delete vectors from Qdrant
-        qdrantClient.deleteByDocId(doc.getId());
+        // Supersede any in-flight ingestion for this document
+        ingestionGeneration.merge(docId, 1L, Long::sum);
+        // 1. Delete vectors from Qdrant (failure propagates; caller may retry)
+        qdrantClient.deleteByDocId(userId, doc.getId());
         // 2. Delete chunks & document record in MySQL
         chunkMapper.delete(Wrappers.<AiChunk>lambdaQuery().eq(AiChunk::getDocId, doc.getId()));
         documentMapper.deleteById(doc.getId());
@@ -286,9 +423,10 @@ public class KnowledgeBaseService {
             return List.of();
         }
         String effectiveMode = (mode == null || mode.isBlank()) ? "HYBRID_RERANK" : mode.trim().toUpperCase();
+        int safeTopK = Math.max(1, Math.min(MAX_TOP_K, topK));
         long startNs = System.nanoTime();
         try {
-            int candidateK = Math.max(topK * 3, 12);
+            int candidateK = Math.max(safeTopK * 3, 12);
 
             boolean needVector = !"KEYWORD".equals(effectiveMode);
             boolean needLexical = !"VECTOR".equals(effectiveMode);
@@ -301,25 +439,25 @@ public class KnowledgeBaseService {
                         CompletableFuture.supplyAsync(() -> searchVector(userId, kbIds, query, candidateK, scoreThreshold), ragRetrievalExecutor);
                 CompletableFuture<List<HybridSearchFusion.RankedItem>> lexFuture =
                         CompletableFuture.supplyAsync(() -> searchLexical(userId, kbIds, query, candidateK), ragRetrievalExecutor);
-                vectorItems = unwrapFuture(vecFuture);
-                lexicalItems = unwrapFuture(lexFuture);
+                vectorItems = unwrapFuture(vecFuture, VECTOR_TIMEOUT_MS, "vector");
+                lexicalItems = unwrapFuture(lexFuture, LEXICAL_TIMEOUT_MS, "keyword");
             } else {
                 vectorItems = needVector ? searchVector(userId, kbIds, query, candidateK, scoreThreshold) : List.of();
                 lexicalItems = needLexical ? searchLexical(userId, kbIds, query, candidateK) : List.of();
             }
 
             if ("VECTOR".equals(effectiveMode)) {
-                return vectorItems.stream().limit(topK)
+                return vectorItems.stream().limit(safeTopK)
                         .map(v -> new HybridSearchFusion.FusedHit(
                                 v.getDocId(), v.getKbId(), v.getFilename(), v.getChunkIndex(),
                                 v.getContent(), Math.round(v.getScore() * 10000.0) / 10000.0, 0.0, "vector"))
                         .toList();
             }
             if ("HYBRID_RERANK".equals(effectiveMode)) {
-                List<HybridSearchFusion.FusedHit> stage1 = hybridFusion.fuse(vectorItems, lexicalItems, Math.max(topK * 2, 10));
-                return rerankService.rerank(query, stage1, topK);
+                List<HybridSearchFusion.FusedHit> stage1 = hybridFusion.fuse(vectorItems, lexicalItems, Math.max(safeTopK * 2, 10));
+                return rerankService.rerank(query, stage1, safeTopK);
             }
-            return hybridFusion.fuse(vectorItems, lexicalItems, topK);
+            return hybridFusion.fuse(vectorItems, lexicalItems, safeTopK);
         } finally {
             meterRegistry.timer("agent.rag.search.duration", "mode", effectiveMode)
                     .record(System.nanoTime() - startNs, java.util.concurrent.TimeUnit.NANOSECONDS);
@@ -338,14 +476,24 @@ public class KnowledgeBaseService {
                 .toList();
     }
 
-    private <T> T unwrapFuture(CompletableFuture<T> future) {
+    private List<HybridSearchFusion.RankedItem> unwrapFuture(CompletableFuture<List<HybridSearchFusion.RankedItem>> future,
+                                                                  long timeoutMs, String label) {
         try {
-            return future.join();
-        } catch (CompletionException ce) {
-            if (ce.getCause() instanceof RuntimeException re) {
+            List<HybridSearchFusion.RankedItem> result = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            return result == null ? List.of() : result;
+        } catch (TimeoutException te) {
+            future.cancel(true);
+            log.warn("RAG {} recall timed out after {}ms, degrading to empty result", label, timeoutMs);
+            return List.of();
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+            if (cause instanceof RuntimeException re) {
                 throw re;
             }
-            throw new BusinessException(ErrorCode.RAG_ERROR, "并发混合检索失败: " + ce.getMessage(), ce.getCause());
+            throw new BusinessException(ErrorCode.RAG_ERROR, "并发混合检索失败: " + cause.getMessage(), cause);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(ErrorCode.RAG_ERROR, "检索被中断", ie);
         }
     }
 
@@ -360,7 +508,7 @@ public class KnowledgeBaseService {
         wrapper.and(w -> {
             for (int i = 0; i < terms.size(); i++) {
                 if (i > 0) w.or();
-                w.like(AiChunk::getContent, terms.get(i));
+                w.like(AiChunk::getContent, likeEscape(terms.get(i)));
             }
         });
         wrapper.last("LIMIT " + Math.min(limit * 3, 40));
@@ -387,6 +535,11 @@ public class KnowledgeBaseService {
                 .sorted(Comparator.comparingDouble(HybridSearchFusion.RankedItem::getScore).reversed())
                 .limit(limit)
                 .toList();
+    }
+
+    /** Escape LIKE wildcards (% _ \) so literal query characters are not interpreted as wildcards. */
+    private String likeEscape(String term) {
+        return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
     private static final Set<String> STOPWORDS = Set.of(
@@ -447,7 +600,9 @@ public class KnowledgeBaseService {
     }
 
     private void refreshKbDocCount(Long kbId) {
-        Long cnt = documentMapper.selectCount(Wrappers.<AiDocument>lambdaQuery().eq(AiDocument::getKbId, kbId));
+        Long cnt = documentMapper.selectCount(Wrappers.<AiDocument>lambdaQuery()
+                .eq(AiDocument::getKbId, kbId)
+                .eq(AiDocument::getStatus, ST_COMPLETED));
         AiKnowledgeBase patch = new AiKnowledgeBase();
         patch.setId(kbId);
         patch.setDocCount(cnt == null ? 0 : cnt.intValue());

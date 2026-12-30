@@ -21,6 +21,7 @@ import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.stereotype.Service;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -36,18 +37,29 @@ import java.util.concurrent.*;
  *   1. Streamable HTTP JSON-RPC endpoints (POST JSON-RPC directly)
  *   2. Classic MCP SSE endpoints (GET SSE -> receive `endpoint` -> POST JSON-RPC -> receive `message` event)
  *
- * Discovers remote tools via `tools/list` and exposes them as Spring AI ToolCallback instances
- * so any configured Agent can invoke external MCP tools seamlessly inside the ReAct loop.
+ * Security / resource guards:
+ *   - Resolved SSE endpoint is re-validated by SafeUrlValidator and constrained to the same origin
+ *     (host + no scheme downgrade), preventing a malicious MCP server from redirecting later RPCs
+ *     to an internal / link-local address.
+ *   - SSE sessions are cached per serverId with an idle/eviction cap; the reader thread and response
+ *     body are reliably closed on failure or eviction.
  */
 @Slf4j
 @Service
 public class McpClientService {
+
+    private static final int MAX_SSE_SESSIONS = 64;
+    private static final long SESSION_IDLE_MS = 10 * 60_000L;
+    private static final Set<String> SUPPORTED_TRANSPORTS = Set.of("SSE", "STREAMABLE_HTTP");
 
     private final McpServerMapper mcpServerMapper;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
+
+    /** Reusable SSE sessions keyed by MCP server id. */
+    private final ConcurrentHashMap<Long, SseSession> sseSessions = new ConcurrentHashMap<>();
 
     public McpClientService(McpServerMapper mcpServerMapper, ObjectMapper objectMapper) {
         this.mcpServerMapper = mcpServerMapper;
@@ -73,6 +85,7 @@ public class McpClientService {
 
     public McpServerVO update(Long userId, Long id, SaveMcpReq req) {
         AiMcpServer s = requireOwned(userId, id);
+        invalidateSession(s.getId());
         applyFields(s, req);
         mcpServerMapper.updateById(s);
         return toVO(s);
@@ -80,6 +93,7 @@ public class McpClientService {
 
     public void delete(Long userId, Long id) {
         AiMcpServer s = requireOwned(userId, id);
+        invalidateSession(s.getId());
         mcpServerMapper.deleteById(s.getId());
     }
 
@@ -164,9 +178,9 @@ public class McpClientService {
     private List<McpToolMeta> discoverTools(AiMcpServer server) throws Exception {
         SafeUrlValidator.validateMcpEndpoint(server.getEndpointUrl());
         Map<String, String> headers = parseHeaders(server.getHeadersJson());
-        JsonNode listResult = "STREAMABLE_HTTP".equalsIgnoreCase(server.getTransportType())
+        JsonNode listResult = "STREAMABLE_HTTP".equals(server.getTransportType())
                 ? executeStreamableHttp(server.getEndpointUrl(), headers, "tools/list", Map.of())
-                : executeSseRpc(server.getEndpointUrl(), headers, "tools/list", Map.of());
+                : executeSseRpc(server, headers, "tools/list", Map.of());
 
         List<McpToolMeta> tools = new ArrayList<>();
         JsonNode arr = listResult.path("tools");
@@ -193,9 +207,9 @@ public class McpClientService {
             Map<String, String> headers = parseHeaders(server.getHeadersJson());
             Map<String, Object> params = Map.of("name", remoteToolName, "arguments", args);
 
-            JsonNode result = "STREAMABLE_HTTP".equalsIgnoreCase(server.getTransportType())
+            JsonNode result = "STREAMABLE_HTTP".equals(server.getTransportType())
                     ? executeStreamableHttp(server.getEndpointUrl(), headers, "tools/call", params)
-                    : executeSseRpc(server.getEndpointUrl(), headers, "tools/call", params);
+                    : executeSseRpc(server, headers, "tools/call", params);
 
             JsonNode content = result.path("content");
             if (content.isArray()) {
@@ -254,77 +268,142 @@ public class McpClientService {
     }
 
     /**
-     * Classic MCP SSE transport: open SSE stream -> wait for `endpoint` -> send initialize + RPC -> await matching JSON-RPC id.
+     * Classic MCP SSE transport: reuse a cached SSE session; open one on first use.
+     * The reader thread persists and dispatches replies by JSON-RPC id.
      */
-    private JsonNode executeSseRpc(String sseUrl, Map<String, String> headers,
+    private JsonNode executeSseRpc(AiMcpServer server, Map<String, String> headers,
                                    String method, Map<String, Object> params) throws Exception {
-        CompletableFuture<String> endpointFuture = new CompletableFuture<>();
+        SseSession session = getOrCreateSseSession(server, headers);
         String reqId = UUID.randomUUID().toString();
-        CompletableFuture<JsonNode> resultFuture = new CompletableFuture<>();
+        CompletableFuture<JsonNode> future = new CompletableFuture<>();
+        session.pending.put(reqId, future);
+        try {
+            postJsonRpc(session.postEndpoint, headers, Map.of(
+                    "jsonrpc", "2.0", "id", reqId, "method", method, "params", params));
+            return future.get(15, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            // Session is broken: evict and close it so the next call rebuilds a fresh one.
+            invalidateSession(server.getId());
+            throw e;
+        } finally {
+            session.pending.remove(reqId);
+        }
+    }
 
-        HttpRequest.Builder sseReq = HttpRequest.newBuilder(URI.create(sseUrl))
+    private SseSession getOrCreateSseSession(AiMcpServer server, Map<String, String> headers) throws Exception {
+        evictIdleSessions();
+        SseSession cached = sseSessions.get(server.getId());
+        if (cached != null && !cached.closed) {
+            cached.touch();
+            return cached;
+        }
+        synchronized (sseSessions) {
+            cached = sseSessions.get(server.getId());
+            if (cached != null && !cached.closed) {
+                cached.touch();
+                return cached;
+            }
+            SseSession fresh = openSseSession(server, headers);
+            sseSessions.put(server.getId(), fresh);
+            return fresh;
+        }
+    }
+
+    private SseSession openSseSession(AiMcpServer server, Map<String, String> headers) throws Exception {
+        SseSession session = new SseSession(server.getId(), server.getEndpointUrl(), headers);
+        HttpRequest.Builder sseReq = HttpRequest.newBuilder(URI.create(server.getEndpointUrl()))
                 .timeout(Duration.ofSeconds(25))
                 .header("Accept", "text/event-stream")
                 .GET();
         headers.forEach(sseReq::header);
 
-        ExecutorService readerPool = Executors.newSingleThreadExecutor();
-        Future<?> readerTask = readerPool.submit(() -> {
-            try {
-                HttpResponse<java.io.InputStream> resp = httpClient.send(sseReq.build(), HttpResponse.BodyHandlers.ofInputStream());
-                if (resp.statusCode() != 200) {
-                    endpointFuture.completeExceptionally(new IllegalStateException("SSE HTTP " + resp.statusCode()));
-                    return;
-                }
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
-                    String currentEvent = "message";
-                    String line;
-                    while ((line = br.readLine()) != null && !resultFuture.isDone()) {
-                        if (line.startsWith("event:")) {
-                            currentEvent = line.substring(6).trim();
-                        } else if (line.startsWith("data:")) {
-                            String data = line.substring(5).trim();
-                            if ("endpoint".equals(currentEvent) && !endpointFuture.isDone()) {
-                                endpointFuture.complete(resolveRelativeUrl(sseUrl, data));
-                            } else if ("message".equals(currentEvent) && data.startsWith("{")) {
-                                JsonNode msg = objectMapper.readTree(data);
-                                if (reqId.equals(msg.path("id").asText())) {
-                                    if (msg.has("error")) {
-                                        resultFuture.completeExceptionally(new IllegalStateException(msg.get("error").toString()));
-                                    } else {
-                                        resultFuture.complete(msg.path("result"));
-                                    }
-                                }
+        HttpResponse<InputStream> resp = httpClient.send(sseReq.build(), HttpResponse.BodyHandlers.ofInputStream());
+        if (resp.statusCode() != 200) {
+            session.close();
+            throw new IllegalStateException("SSE HTTP " + resp.statusCode());
+        }
+        session.response = resp;
+        session.executor.submit(() -> sseReadLoop(session));
+
+        if (!session.endpointReady.await(10, TimeUnit.SECONDS)) {
+            session.close();
+            throw new IllegalStateException("MCP SSE endpoint 事件等待超时");
+        }
+        if (session.postEndpoint == null) {
+            session.close();
+            throw new IllegalStateException("MCP SSE 未下发 endpoint 事件");
+        }
+
+        // MCP initialize handshake once per session
+        postJsonRpc(session.postEndpoint, headers, Map.of(
+                "jsonrpc", "2.0", "id", "init-" + server.getId(), "method", "initialize",
+                "params", Map.of(
+                        "protocolVersion", "2024-11-05",
+                        "capabilities", Map.of(),
+                        "clientInfo", Map.of("name", "agent-platform", "version", "2.8.0")
+                )));
+        postJsonRpc(session.postEndpoint, headers, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"));
+        return session;
+    }
+
+    private void sseReadLoop(SseSession session) {
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(session.response.body(), StandardCharsets.UTF_8))) {
+            session.bufferedReader = br;
+            String currentEvent = "message";
+            String line;
+            while ((line = br.readLine()) != null && !session.closed) {
+                if (line.startsWith("event:")) {
+                    currentEvent = line.substring(6).trim();
+                } else if (line.startsWith("data:")) {
+                    String data = line.substring(5).trim();
+                    if ("endpoint".equals(currentEvent) && session.postEndpoint == null) {
+                        session.postEndpoint = resolveRelativeUrl(session.sseUrl, data);
+                        session.endpointReady.countDown();
+                    } else if ("message".equals(currentEvent) && data.startsWith("{")) {
+                        JsonNode msg = objectMapper.readTree(data);
+                        String id = msg.path("id").asText();
+                        CompletableFuture<JsonNode> fut = session.pending.remove(id);
+                        if (fut != null) {
+                            if (msg.has("error")) {
+                                fut.completeExceptionally(new IllegalStateException(msg.get("error").toString()));
+                            } else {
+                                fut.complete(msg.path("result"));
                             }
                         }
                     }
                 }
-            } catch (Exception e) {
-                if (!endpointFuture.isDone()) endpointFuture.completeExceptionally(e);
-                if (!resultFuture.isDone()) resultFuture.completeExceptionally(e);
             }
-        });
-
-        try {
-            String postEndpoint = endpointFuture.get(10, TimeUnit.SECONDS);
-            // 1. initialize
-            postJsonRpc(postEndpoint, headers, Map.of(
-                    "jsonrpc", "2.0", "id", "init-1", "method", "initialize",
-                    "params", Map.of(
-                            "protocolVersion", "2024-11-05",
-                            "capabilities", Map.of(),
-                            "clientInfo", Map.of("name", "agent-platform", "version", "2.8.0")
-                    )));
-            // 2. notifications/initialized
-            postJsonRpc(postEndpoint, headers, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"));
-            // 3. actual target RPC
-            postJsonRpc(postEndpoint, headers, Map.of(
-                    "jsonrpc", "2.0", "id", reqId, "method", method, "params", params));
-
-            return resultFuture.get(15, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            if (!session.closed) {
+                session.pending.values().forEach(f -> f.completeExceptionally(e));
+            }
         } finally {
-            readerTask.cancel(true);
-            readerPool.shutdownNow();
+            session.endpointReady.countDown();
+        }
+    }
+
+    private void evictIdleSessions() {
+        long now = System.currentTimeMillis();
+        sseSessions.entrySet().removeIf(e -> {
+            boolean idle = now - e.getValue().lastActive > SESSION_IDLE_MS;
+            if (idle) e.getValue().close();
+            return idle;
+        });
+        if (sseSessions.size() > MAX_SSE_SESSIONS) {
+            sseSessions.entrySet().stream()
+                    .sorted(Comparator.comparingLong(e -> e.getValue().lastActive))
+                    .limit(sseSessions.size() - MAX_SSE_SESSIONS)
+                    .forEach(e -> {
+                        e.getValue().close();
+                        sseSessions.remove(e.getKey());
+                    });
+        }
+    }
+
+    private void invalidateSession(Long serverId) {
+        SseSession session = sseSessions.remove(serverId);
+        if (session != null) {
+            session.close();
         }
     }
 
@@ -340,11 +419,30 @@ public class McpClientService {
         }
     }
 
-    private String resolveRelativeUrl(String baseUrl, String path) {
-        if (path.startsWith("http://") || path.startsWith("https://")) {
-            return path;
+    /**
+     * Resolve a possibly-relative SSE endpoint event URL against the base URL, then re-run the
+     * outbound URL validator and enforce same-origin policy (host match; https cannot downgrade to http).
+     */
+    String resolveRelativeUrl(String baseUrl, String path) {
+        URI base = URI.create(baseUrl);
+        URI resolved = base.resolve(path);
+        String abs = resolved.toString();
+        SafeUrlValidator.validateMcpEndpoint(abs);
+        requireSameOrigin(base, resolved);
+        return abs;
+    }
+
+    private static void requireSameOrigin(URI base, URI resolved) {
+        String bHost = base.getHost() == null ? "" : base.getHost().toLowerCase();
+        String rHost = resolved.getHost() == null ? "" : resolved.getHost().toLowerCase();
+        if (bHost.isEmpty() || !bHost.equals(rHost)) {
+            throw new BusinessException(ErrorCode.MCP_ERROR, "MCP endpoint 跳转到非同源地址: " + resolved);
         }
-        return URI.create(baseUrl).resolve(path).toString();
+        String bScheme = base.getScheme();
+        String rScheme = resolved.getScheme();
+        if (bScheme != null && "https".equalsIgnoreCase(bScheme) && rScheme != null && !"https".equalsIgnoreCase(rScheme)) {
+            throw new BusinessException(ErrorCode.MCP_ERROR, "MCP endpoint 协议降级被拦截: " + resolved);
+        }
     }
 
     private AiMcpServer requireOwned(Long userId, Long id) {
@@ -357,10 +455,14 @@ public class McpClientService {
     private void applyFields(AiMcpServer s, SaveMcpReq req) {
         String cleanUrl = req.getEndpointUrl().trim();
         SafeUrlValidator.validateMcpEndpoint(cleanUrl);
+        String transport = req.getTransportType() == null || req.getTransportType().isBlank()
+                ? "SSE" : req.getTransportType().trim().toUpperCase();
+        if (!SUPPORTED_TRANSPORTS.contains(transport)) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持的 MCP 传输类型: " + req.getTransportType());
+        }
         s.setName(req.getName().trim());
         s.setDescription(req.getDescription() == null ? "" : req.getDescription().trim());
-        s.setTransportType(req.getTransportType() == null || req.getTransportType().isBlank()
-                ? "SSE" : req.getTransportType().trim().toUpperCase());
+        s.setTransportType(transport);
         s.setEndpointUrl(cleanUrl);
         s.setEnabled(req.getEnabled() == null ? 1 : (req.getEnabled() ? 1 : 0));
         try {
@@ -406,6 +508,52 @@ public class McpClientService {
     private String truncate(String s, int max) {
         if (s == null) return "";
         return s.length() <= max ? s : s.substring(0, max) + "...";
+    }
+
+    /** Reusable cached SSE session state. */
+    private static final class SseSession {
+        final Long serverId;
+        final String sseUrl;
+        final Map<String, String> headers;
+        final ExecutorService executor;
+        final ConcurrentHashMap<String, CompletableFuture<JsonNode>> pending = new ConcurrentHashMap<>();
+        final CountDownLatch endpointReady = new CountDownLatch(1);
+        volatile String postEndpoint;
+        volatile boolean closed = false;
+        volatile long lastActive = System.currentTimeMillis();
+        HttpResponse<InputStream> response;
+        BufferedReader bufferedReader;
+
+        SseSession(Long serverId, String sseUrl, Map<String, String> headers) {
+            this.serverId = serverId;
+            this.sseUrl = sseUrl;
+            this.headers = headers;
+            this.executor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "mcp-sse-" + serverId);
+                t.setDaemon(true);
+                return t;
+            });
+        }
+
+        void touch() {
+            lastActive = System.currentTimeMillis();
+        }
+
+        synchronized void close() {
+            if (closed) return;
+            closed = true;
+            pending.values().forEach(f -> f.completeExceptionally(new IllegalStateException("MCP SSE 会话已关闭")));
+            pending.clear();
+            executor.shutdownNow();
+            try {
+                if (bufferedReader != null) bufferedReader.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (response != null && response.body() != null) response.body().close();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Data

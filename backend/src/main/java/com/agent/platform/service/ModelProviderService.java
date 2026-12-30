@@ -69,6 +69,10 @@ public class ModelProviderService {
 
     public Map<String, Object> testConnectivity(Long userId, Long id) {
         AiModelProvider p = requireAccessible(userId, id, false);
+        // Private providers may only be tested by their owner; system (platform-shared) providers are readable to all.
+        if (!Integer.valueOf(1).equals(p.getIsSystem()) && (p.getUserId() == null || !p.getUserId().equals(userId))) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "无权测试该模型配置");
+        }
         SafeUrlValidator.validateModelBaseUrl(p.getBaseUrl(), p.getProviderType());
         String apiKey = decryptApiKey(p);
         if ((apiKey == null || apiKey.isBlank()) && !"OLLAMA".equalsIgnoreCase(p.getProviderType())) {
@@ -254,6 +258,18 @@ public class ModelProviderService {
                         + (lastErr == null ? "无响应" : lastErr.getMessage()));
     }
 
+    private void validateCompletionsPath(String path) {
+        if (path == null || path.isBlank() || path.length() > 128 || path.contains("..")) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "非法 completions 路径");
+        }
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c < 32 || c == 127) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "completions 路径包含非法控制字符");
+            }
+        }
+    }
+
     private AiModelProvider requireAccessible(Long userId, Long id, boolean write) {
         AiModelProvider p = providerMapper.selectById(id);
         if (p == null) {
@@ -278,6 +294,7 @@ public class ModelProviderService {
         if (!path.startsWith("/")) {
             path = "/" + path;
         }
+        validateCompletionsPath(path);
         p.setCompletionsPath(path);
         if (req.getApiKey() != null && !req.getApiKey().isBlank()) {
             p.setApiKeyEnc(cryptoUtil.encrypt(req.getApiKey().trim()));

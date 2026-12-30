@@ -201,11 +201,20 @@ public class QwenEmbeddingService {
             for (JsonNode item : dataArr) {
                 int idx = item.path("index").asInt();
                 JsonNode embNode = item.path("embedding");
+                if (idx < 0 || idx >= sub.size() || embNode == null || !embNode.isArray()) {
+                    throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量接口返回缺少有效向量（index=" + idx + "）");
+                }
                 List<Double> vec = new ArrayList<>(embNode.size());
                 for (JsonNode v : embNode) {
                     vec.add(v.asDouble());
                 }
                 batchVectors.set(idx, vec);
+            }
+            for (int k = 0; k < sub.size(); k++) {
+                List<Double> vec = batchVectors.get(k);
+                if (vec == null || vec.isEmpty()) {
+                    throw new BusinessException(ErrorCode.EMBEDDING_ERROR, "千问向量接口返回缺少第 " + k + " 条向量");
+                }
             }
             log.info("Qwen embedding batch done: model={}, count={}, dim={}, cost={}ms",
                     model, sub.size(), batchVectors.get(0).size(), System.currentTimeMillis() - t0);

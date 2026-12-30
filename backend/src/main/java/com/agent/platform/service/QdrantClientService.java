@@ -121,12 +121,12 @@ public class QdrantClientService {
         }
     }
 
-    public void deleteByDocId(Long docId) {
-        deleteByField("doc_id", docId);
+    public void deleteByDocId(Long userId, Long docId) {
+        deleteByField(userId, "doc_id", docId);
     }
 
-    public void deleteByKbId(Long kbId) {
-        deleteByField("kb_id", kbId);
+    public void deleteByKbId(Long userId, Long kbId) {
+        deleteByField(userId, "kb_id", kbId);
     }
 
     public List<VectorHit> search(List<Double> queryVector, Long userId, List<Long> kbIds, int topK, double scoreThreshold) {
@@ -181,11 +181,16 @@ public class QdrantClientService {
         }
     }
 
-    private void deleteByField(String field, Long value) {
+    private void deleteByField(Long userId, String field, Long value) {
+        ensureCollection();
+        List<Map<String, Object>> must = new ArrayList<>();
+        if (userId != null) {
+            must.add(Map.of("key", "user_id", "match", Map.of("value", userId)));
+        }
+        must.add(Map.of("key", field, "match", Map.of("value", value)));
         try {
-            ensureCollection();
             Map<String, Object> req = Map.of(
-                    "filter", Map.of("must", List.of(Map.of("key", field, "match", Map.of("value", value))))
+                    "filter", Map.of("must", must)
             );
             restClient.post()
                     .uri(baseUrl() + "/collections/{col}/points/delete?wait=true", collection)
@@ -194,7 +199,8 @@ public class QdrantClientService {
                     .retrieve()
                     .toBodilessEntity();
         } catch (Exception e) {
-            log.warn("Qdrant delete by {}={} failed: {}", field, value, e.getMessage());
+            log.error("Qdrant delete by {}={} (user_id={}) failed: {}", field, value, userId, e.getMessage());
+            throw new BusinessException(ErrorCode.RAG_ERROR, "清理向量库失败: " + e.getMessage(), e);
         }
     }
 

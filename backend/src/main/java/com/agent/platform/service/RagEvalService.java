@@ -22,6 +22,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Quantitative RAG Evaluation Engine:
@@ -41,6 +42,9 @@ public class RagEvalService {
     private final KnowledgeBaseMapper kbMapper;
     private final KnowledgeBaseService kbService;
     private final ObjectMapper objectMapper;
+
+    /** In-flight evaluation guard: key = userId:datasetId (prevents concurrent duplicate runs). */
+    private final Set<String> runningEvalKeys = ConcurrentHashMap.newKeySet();
 
     public RagEvalService(EvalDatasetMapper datasetMapper,
                           EvalCaseMapper caseMapper,
@@ -158,6 +162,18 @@ public class RagEvalService {
      */
     public AiEvalRun runEvaluation(Long userId, Long datasetId, int topK, double threshold, boolean useRerank) {
         AiEvalDataset ds = requireOwnedDataset(userId, datasetId);
+        String guardKey = userId + ":" + ds.getId();
+        if (!runningEvalKeys.add(guardKey)) {
+            throw new BusinessException(ErrorCode.CONFLICT, "该评测集正在运行中，请勿重复提交");
+        }
+        try {
+            return doRunEvaluation(userId, ds, topK, threshold, useRerank);
+        } finally {
+            runningEvalKeys.remove(guardKey);
+        }
+    }
+
+    private AiEvalRun doRunEvaluation(Long userId, AiEvalDataset ds, int topK, double threshold, boolean useRerank) {
         List<AiEvalCase> cases = caseMapper.selectList(
                 Wrappers.<AiEvalCase>lambdaQuery()
                         .eq(AiEvalCase::getDatasetId, ds.getId())

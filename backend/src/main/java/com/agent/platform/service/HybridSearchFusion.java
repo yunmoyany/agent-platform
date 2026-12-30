@@ -40,8 +40,10 @@ public class HybridSearchFusion {
                 .sorted(Comparator.comparingDouble((Accumulator a) -> a.rrfScore).reversed())
                 .limit(Math.max(1, topK))
                 .map(a -> {
-                    // Display relevance score normalized to [0, 1] favoring dense cosine when present
-                    double displayScore = a.vectorScore > 0
+                    // Display relevance score normalized to [0, 1] favoring dense cosine when present.
+                    // Branch on the actual matched channel (not score sign, since cosine can be <= 0).
+                    boolean fromVector = a.matchSources.contains("vector");
+                    double displayScore = fromVector
                             ? Math.min(0.999, a.vectorScore + (a.matchSources.contains("keyword") ? 0.05 : 0.0))
                             : Math.min(0.85, 0.45 + a.lexicalScore * 0.35);
                     return new FusedHit(
