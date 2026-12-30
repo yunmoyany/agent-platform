@@ -93,7 +93,8 @@ public class HistoryService {
 
     public AiSession renameSession(Long userId, Long sessionId, String title) {
         AiSession s = requireOwnedSession(userId, sessionId);
-        s.setTitle(title.trim().length() > 100 ? title.trim().substring(0, 100) : title.trim());
+        String trimmed = title == null ? "" : title.trim();
+        s.setTitle(safeTruncate(trimmed, MAX_RENAME_TITLE_CODE_POINTS, null));
         sessionMapper.updateById(s);
         return s;
     }
@@ -106,12 +107,23 @@ public class HistoryService {
         evictCache(s.getId());
     }
 
+    /** Upper bound on messages returned by the history REST endpoint (newest 500, ascending order). */
+    private static final int LIST_MESSAGES_LIMIT = 500;
+    /** `ai_session.title` is VARCHAR(120) utf8mb4; keep manual rename well under the column width. */
+    private static final int MAX_RENAME_TITLE_CODE_POINTS = 100;
+    /** Auto-derived conversation title is capped at 24 code points plus an ellipsis. */
+    private static final int MAX_AUTO_TITLE_CODE_POINTS = 24;
+
     public List<AiMessage> listMessages(Long userId, Long sessionId) {
         AiSession s = requireOwnedSession(userId, sessionId);
-        return messageMapper.selectList(
+        // Newest N first, then reverse to chronological ascending order for the frontend.
+        List<AiMessage> rows = messageMapper.selectList(
                 Wrappers.<AiMessage>lambdaQuery()
                         .eq(AiMessage::getSessionId, s.getId())
-                        .orderByAsc(AiMessage::getId));
+                        .orderByDesc(AiMessage::getId)
+                        .last("LIMIT " + LIST_MESSAGES_LIMIT));
+        Collections.reverse(rows);
+        return rows;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -119,7 +131,7 @@ public class HistoryService {
         AiSession session = requireOwnedSession(userId, sessionId);
         if ((session.getMessageCount() == null || session.getMessageCount() == 0) && content != null) {
             String clean = content.replaceAll("\\s+", " ").trim();
-            session.setTitle(clean.length() > 24 ? clean.substring(0, 24) + "…" : clean);
+            session.setTitle(safeTruncate(clean, MAX_AUTO_TITLE_CODE_POINTS, "…"));
         }
         if (agentId != null) session.setAgentId(agentId);
         if (modelName != null && !modelName.isBlank()) session.setModelName(modelName);
@@ -264,6 +276,19 @@ public class HistoryService {
             }
         }
         return result;
+    }
+
+    /**
+     * Code-point-safe truncation so an emoji / surrogate pair is never split into an illegal half.
+     */
+    private static String safeTruncate(String text, int maxCodePoints, String ellipsis) {
+        if (text == null) return "";
+        int ellipsisPoints = ellipsis == null ? 0 : ellipsis.codePointCount(0, ellipsis.length());
+        int budget = Math.max(0, maxCodePoints - ellipsisPoints);
+        int count = text.codePointCount(0, text.length());
+        if (count <= maxCodePoints) return text;
+        int end = text.offsetByCodePoints(0, budget);
+        return text.substring(0, end) + (ellipsis == null ? "" : ellipsis);
     }
 
     private AiSession requireOwnedSession(Long userId, Long sessionId) {
