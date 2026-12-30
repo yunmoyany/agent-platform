@@ -3,6 +3,7 @@ package com.agent.platform.tool;
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
 import com.agent.platform.common.ErrorTextSanitizer;
+import com.agent.platform.common.ToolParamMasker;
 import com.agent.platform.service.HitlApprovalService;
 import com.agent.platform.service.ToolLogService;
 import lombok.extern.slf4j.Slf4j;
@@ -65,7 +66,7 @@ public class ObservableToolCallback implements ToolCallback {
         startEvent.put("callId", callId);
         startEvent.put("toolName", toolName);
         startEvent.put("source", toolSource);
-        startEvent.put("params", truncate(safeInput, 500));
+        startEvent.put("params", maskedParams(safeInput, 500));
         startEvent.put("requireApproval", requireApproval);
         ctx.emit("tool_start", startEvent);
 
@@ -79,7 +80,7 @@ public class ObservableToolCallback implements ToolCallback {
             aprEvent.put("callId", callId);
             aprEvent.put("toolName", toolName);
             aprEvent.put("source", toolSource);
-            aprEvent.put("params", truncate(safeInput, 1000));
+            aprEvent.put("params", maskedParams(safeInput, 1000));
             aprEvent.put("timeoutSeconds", HitlApprovalService.DEFAULT_TIMEOUT_SECONDS);
             HitlApprovalService.ApprovalDecision decision;
             try {
@@ -115,7 +116,7 @@ public class ObservableToolCallback implements ToolCallback {
                 ctx.emit("tool_end", endEvent);
 
                 ctx.recordToolCall(new ToolExecutionContext.ToolCallRecord(
-                        callId, toolName, toolSource, truncate(safeInput, 1000), "", decision.getStatus(), reason, costMs));
+                        callId, toolName, toolSource, maskedParams(safeInput, 1000), "", decision.getStatus(), reason, costMs));
                 toolLogService.record(ctx.getUserId(), ctx.getSessionId(), null, ctx.getTraceId(),
                         toolName, toolSource, safeInput, null, decision.getStatus(), reason, costMs);
 
@@ -139,7 +140,7 @@ public class ObservableToolCallback implements ToolCallback {
             ctx.emit("tool_end", endEvent);
 
             ctx.recordToolCall(new ToolExecutionContext.ToolCallRecord(
-                    callId, toolName, toolSource, truncate(safeInput, 1000), preview, "SUCCESS", null, costMs));
+                    callId, toolName, toolSource, maskedParams(safeInput, 1000), preview, "SUCCESS", null, costMs));
 
             toolLogService.record(ctx.getUserId(), ctx.getSessionId(), null, ctx.getTraceId(),
                     toolName, toolSource, safeInput, result, "SUCCESS", null, costMs);
@@ -172,7 +173,7 @@ public class ObservableToolCallback implements ToolCallback {
             ctx.emit("tool_end", endEvent);
 
             ctx.recordToolCall(new ToolExecutionContext.ToolCallRecord(
-                    callId, toolName, toolSource, truncate(safeInput, 1000), "", "ERROR", errMsg, costMs));
+                    callId, toolName, toolSource, maskedParams(safeInput, 1000), "", "ERROR", errMsg, costMs));
 
             toolLogService.record(ctx.getUserId(), ctx.getSessionId(), null, ctx.getTraceId(),
                     toolName, toolSource, safeInput, null, "ERROR", errMsg, costMs);
@@ -197,8 +198,15 @@ public class ObservableToolCallback implements ToolCallback {
         return "[TOOL_ERROR]";
     }
 
+    /** Params published to SSE / session snapshots: masked first, then code-point-safe truncated. */
+    private String maskedParams(String input, int max) {
+        return ToolParamMasker.maskAndTruncate(input, max);
+    }
+
     private String truncate(String s, int max) {
         if (s == null) return "";
-        return s.length() <= max ? s : s.substring(0, max) + "...";
+        if (s.length() <= max) return s;
+        int end = s.offsetByCodePoints(0, max);
+        return s.substring(0, end) + "...";
     }
 }
