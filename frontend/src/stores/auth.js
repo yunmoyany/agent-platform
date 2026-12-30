@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import request, { getToken, setToken } from '../api/request'
+import request, { getToken, setToken, clearAuth } from '../api/request'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref(getToken())
@@ -11,9 +11,14 @@ export const useAuthStore = defineStore('auth', () => {
   function persist(t, u) {
     token.value = t || ''
     user.value = u || null
-    setToken(t || '')
-    if (u) localStorage.setItem('agent_platform_user', JSON.stringify(u))
-    else localStorage.removeItem('agent_platform_user')
+    if (t) {
+      setToken(t)
+      if (u) localStorage.setItem('agent_platform_user', JSON.stringify(u))
+      else localStorage.removeItem('agent_platform_user')
+    } else {
+      // 登出 / 401：按前缀清理全部用户级缓存键（token、userInfo 及后续新增键）
+      clearAuth()
+    }
   }
 
   async function login(username, password) {

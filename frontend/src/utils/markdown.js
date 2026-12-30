@@ -60,10 +60,18 @@ const md = new MarkdownIt({
   },
 })
 
+// 危险协议：在渲染层就剥离 href，避免产出可执行 / 可跳转目标（DOMPurify 白名单之外的防御纵深）。
+const DANGEROUS_SCHEME_RE = /^(?:javascript|data|vbscript|file|blob)\s*:/i
+
 // 外链安全加固（B-10）：外链新标签打开并带 noopener/noreferrer；站内相对锚点保持同标签。
 md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   const token = tokens[idx]
   const href = token.attrGet('href') || ''
+  if (DANGEROUS_SCHEME_RE.test(href)) {
+    const hrefIdx = token.attrIndex('href')
+    if (hrefIdx >= 0) token.attrs.splice(hrefIdx, 1)
+    return self.renderToken(tokens, idx, options)
+  }
   const isExternal = /^https?:\/\//i.test(href) || /^mailto:/i.test(href)
   if (isExternal) {
     token.attrSet('target', '_blank')
