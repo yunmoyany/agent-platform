@@ -14,7 +14,7 @@
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Version](https://img.shields.io/badge/version-v2.9-6DB33F)
 
-[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [性能与容错报告](./docs/performance.md) · [部署与开发指南](./docs/deployment.md) · [Text-to-SQL 只读数据源](./docs/readonly-sql.md) · [语义检索缓存](./docs/semantic-cache.md) · [分布式追踪](./docs/tracing.md) · [Checkpoint 恢复中心](./docs/agent-checkpoint.md) · [运维手册](./docs/ops-runbook.md) · [契约校验报告](./docs/contract-audit-report.md) · [环境配置审计](./docs/env-config-audit.md)
+[界面预览](#界面预览) · [架构设计](./docs/architecture.md) · [RAG 评测报告](./docs/rag-evaluation.md) · [性能与容错报告](./docs/performance.md) · [部署与开发指南](./docs/deployment.md) · [Text-to-SQL 只读数据源](./docs/readonly-sql.md) · [语义检索缓存](./docs/semantic-cache.md) · [分布式追踪](./docs/tracing.md) · [Checkpoint 恢复中心](./docs/agent-checkpoint.md) · [运维手册](./docs/ops-runbook.md) · [契约校验报告](./docs/contract-audit-report.md) · [环境配置审计](./docs/env-config-audit.md) · [代码沙箱](./docs/code-sandbox.md)
 
 <br />
 
@@ -60,6 +60,7 @@
 - **语义检索缓存组件**（详见 [**docs/semantic-cache.md**](./docs/semantic-cache.md)）：独立 Spring Bean，已接入检索主链路——`KnowledgeBaseService.search()` 先 `lookup` 命中短路、真实检索完成后 `put` 回写；支持精确文本短路 + 向量余弦相似度匹配（默认阈值 `0.96`、TTL 600s）；按 `userId / kbIds / topK / scoreThreshold / mode` 分桶做租户硬隔离，Caffeine 有界容量 + TTL 过期，Embedding 异常一律降级为 miss 放行主流程；知识库删除、文档上传 / 删除 / 重试、异步入库收尾（含失败）与卡死恢复等变更点均已接入 `invalidateKb` 失效闭环；指标 `agent_semantic_cache_requests_total`（`result=hit/miss/bypass`），配置项前缀 `app.semantic-cache.*`（`enabled / ttl-seconds / similarity-threshold / max-entries / max-per-scope / cache-empty-results`）。
 - **OpenTelemetry 分布式追踪**（详见 [**docs/tracing.md**](./docs/tracing.md)）：基于 Micrometer `ObservationRegistry` + `micrometer-tracing-bridge-otel` + OTLP exporter，AOP 切面零侵入埋点 `agent.chat.turn` / `rag.search` / `llm.embedding` / `rag.rerank` / `llm.client.build` 等 Span；`TracingContextConfig` 为 `ragIngestionExecutor` / `ragRetrievalExecutor` 注入 TaskDecorator，跨线程池快照并还原 MDC 与父 `Observation`，避免 traceId 串号；`TraceIdFilter` 桥接活跃 spanId 且不破坏原 16 位 traceId header 契约。OTLP 导出器默认关闭（`OTLP_TRACING_ENABLED=false`），按需用 `docker compose -f docker-compose.yml -f docker-compose.tracing.yml up -d --build` 拉起 Collector + Jaeger（UI `http://localhost:16686`），日志 pattern 带 `[%X{traceId:-},%X{spanId:-}]`。
 - **长周期 Agent Checkpoint 状态机**（详见 [**docs/agent-checkpoint.md**](./docs/agent-checkpoint.md)）：7 态持久化状态机（`WAITING_APPROVAL / APPROVED_PENDING_RESUME / REJECTED / EXPIRED / RESUMING / RESUMED / RESUME_FAILED`）落库 `ai_agent_checkpoint`（Flyway V5 迁移）；`POST /api/checkpoints/{key}/resume` 一次性 CAS 认领防重复执行，仅放行 7 个白名单纯只读内置工具；前端 `/checkpoints`「Checkpoint 恢复中心」页面与菜单已合入。**HITL 主流程自动落 checkpoint 的钩子（创建审批 / 决议回调 / 超时对账清扫）已全自动接入（非阻断 try/catch 兜底）**，超期 `RESUMING`（10 分钟）由清扫器 CAS 终结为 `RESUME_FAILED` 防止重复执行；当前也可在恢复中心手动触发恢复，下一步为长流自动断点续传（尚不支持跨进程流式恢复）。
+- **Docker 隔离代码沙箱（Python）**（详见 [**docs/code-sandbox.md**](./docs/code-sandbox.md)）：`GET /api/sandbox/status` 查询能力与开关状态、`POST /api/sandbox/run` 运行代码（后端强制取登录态 `userId`，忽略伪造 userId）；默认 `app.sandbox.enabled=false` 安全关闭，容器以 `--network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65532:65532` 隔离执行，代码经 stdin 传入 `python -B -` 不拼命令行，带超时强制 `docker rm -f` 清理、stdout/stderr 截断、按用户限流与全局并发槽限制。前端 `/sandbox`「代码沙箱」面板已接入（纯文本插值防 XSS，关闭态友好提示且禁用运行，展示状态/退出码/耗时与截断标识）。
 
 ---
 
@@ -240,6 +241,7 @@ cd frontend && npm ci && npm test && npm run test:unit && npm run build
 
 ## 演进路线（Next Horizon）
 
+- **Docker 隔离代码沙箱**（✅ 后端引擎 + 前端面板均已落地，默认安全关闭）：多层容器隔离与资源/超时/限流约束，前后端 API 契约一致并通过 `check-contracts.mjs` 交叉校验，见 [**docs/code-sandbox.md**](./docs/code-sandbox.md)。
 - **长周期 Agent Checkpoint 状态机**（✅ 状态机 / REST / 前端恢复中心已落地，HITL 自动落库钩子已接入）：7 态持久化状态机 + 一次性 CAS 认领恢复白名单只读工具，已落 `ai_agent_checkpoint` 表（V5 迁移）；`createWaitingApproval` / `onApprovalResolved` / `expireIfStale` 三处 HITL 主流程钩子已全部接入主干，审批通过/决议/超时自动同步 Checkpoint 状态机，可在恢复中心续传。下一步为长流自动断点续传（尚不支持跨进程流式恢复），见 [**docs/agent-checkpoint.md**](./docs/agent-checkpoint.md)。
 - **数据库账号级权限分离**（✅ 已完成）：在应用层 AST 只读校验与只读事务之外，为 Text-to-SQL 装配仅具 8 张白名单表 `SELECT` 权限的专属只读账号与独立连接池，见 [**docs/readonly-sql.md**](./docs/readonly-sql.md)。
 - **语义检索缓存**（✅ 已接入检索主链路与失效闭环）：本地内存语义缓存（分桶租户隔离 + 余弦相似度匹配，默认阈值 0.96 / TTL 600s）已在 `KnowledgeBaseService.search` 命中短路并在知识库 / 文档变更点失效，Embedding 异常降级 miss 放行，见 [**docs/semantic-cache.md**](./docs/semantic-cache.md)。
