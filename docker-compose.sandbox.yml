@@ -36,3 +36,7 @@ services:
     volumes:
       # 宿主机 Docker socket → 后端容器内 docker CLI 调用宿主 Engine 拉起沙箱容器
       - /var/run/docker.sock:/var/run/docker.sock
+    # 非 root app 用户访问 Linux 宿主 root:docker 660 socket：在 .env 中把 DOCKER_GID 设为
+    # `stat -c '%g' /var/run/docker.sock` 的组 ID；默认 0 仅作占位，不授予 socket 组权限。
+    group_add:
+      - "${DOCKER_GID:-0}"

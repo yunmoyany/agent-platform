@@ -159,9 +159,9 @@ powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action up -Sandbox
 
 ### 7.2 前置条件
 
-- 后端镜像已在运行阶段通过 `apk add --no-cache docker-cli` 装入**最小 Docker 客户端**（不含 dockerd 引擎）；容器内通过子进程调用 `docker` CLI，经挂载的宿主机 socket 拉起一次性沙箱容器。
+- 后端镜像（含 `Dockerfile` 与预编译 `Dockerfile.prebuilt`）已在运行阶段通过 `apk add --no-cache docker-cli` 装入**最小 Docker 客户端**（不含 dockerd 引擎）；容器内通过子进程调用 `docker` CLI，经挂载的宿主机 socket 拉起一次性沙箱容器。
 - 宿主机 Docker Engine / Docker Desktop 已启动，并提前拉取沙箱镜像：`docker pull python:3.12-alpine`。
-- 后端容器需要能访问挂载进来的 Docker socket：Linux 宿主默认 socket 为 `root:docker 660`，需将后端运行用户加入 `docker` 组或调整 socket ACL；Docker Desktop（Windows / Mac，Linux 容器模式）由桌面端在 Linux 虚拟机内代理 `/var/run/docker.sock`，同一路径映射可用。
+- 后端容器需要能访问挂载进来的 Docker socket：Linux 宿主默认 socket 为 `root:docker 660`。`docker-compose.sandbox.yml` 已支持通过 `group_add` 附加属组：在 `.env` 中把 `DOCKER_GID` 设为 `stat -c '%g' /var/run/docker.sock` 的输出（如 `989`），即可让容器内非 root `app` 进程获得 socket 组访问权限；也可改用 ACL 授权。Docker Desktop（Windows / Mac，Linux 容器模式）由桌面端在 Linux 虚拟机内代理 `/var/run/docker.sock`，同一路径映射可用。
 
 ### 7.3 环境变量（Spring 宽松绑定，对应 `app.sandbox.*`）
 

@@ -5,6 +5,8 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceProperties;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -33,8 +35,25 @@ import javax.sql.DataSource;
  */
 @Slf4j
 @Configuration
-@EnableConfigurationProperties(SqlToolProperties.class)
+@EnableConfigurationProperties({SqlToolProperties.class, DataSourceProperties.class})
 public class SqlToolDataSourceConfig {
+
+    /**
+     * Primary business {@link DataSource} (bean name {@code dataSource}, matching Boot's convention).
+     *
+     * <p><b>Why this must be declared explicitly</b>: {@code sqlToolDataSource} below is itself a
+     * user-defined {@code DataSource} bean definition, which causes Spring Boot's
+     * {@code DataSourceAutoConfiguration} ({@code @ConditionalOnMissingBean(DataSource.class)}) to back
+     * off completely. Without this bean, the container would contain only {@code sqlToolDataSource} as
+     * a {@code DataSource} — causing its own {@code primaryDataSource} parameter to self-inject in a
+     * cycle and misrouting MyBatis/Flyway onto the read-only account.</p>
+     */
+    @Primary
+    @Bean(name = "dataSource")
+    @ConfigurationProperties("spring.datasource.hikari")
+    public DataSource dataSource(DataSourceProperties properties) {
+        return properties.initializeDataSourceBuilder().build();
+    }
 
     /**
      * Primary JdbcTemplate bound to the primary datasource, preserving the original by-type injection
@@ -42,7 +61,7 @@ public class SqlToolDataSourceConfig {
      */
     @Primary
     @Bean(name = "jdbcTemplate")
-    public JdbcTemplate primaryJdbcTemplate(DataSource dataSource) {
+    public JdbcTemplate primaryJdbcTemplate(@Qualifier("dataSource") DataSource dataSource) {
         return new JdbcTemplate(dataSource);
     }
 
@@ -52,7 +71,8 @@ public class SqlToolDataSourceConfig {
      * read-only transaction on the primary pool) instead of failing startup.
      */
     @Bean(name = "sqlToolDataSource")
-    public DataSource sqlToolDataSource(SqlToolProperties properties, DataSource primaryDataSource) {
+    public DataSource sqlToolDataSource(SqlToolProperties properties,
+                                       @Qualifier("dataSource") DataSource primaryDataSource) {
         SqlToolProperties.Datasource ds = properties.getDatasource();
         boolean dedicated = properties.isEnabled()
                 && ds.getUsername() != null && !ds.getUsername().isBlank();

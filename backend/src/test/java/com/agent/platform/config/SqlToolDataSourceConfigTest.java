@@ -82,15 +82,34 @@ class SqlToolDataSourceConfigTest {
 
     @Test
     void contextKeepsPrimaryJdbcTemplateAndNoExtraTransactionManager() {
+        // Do NOT manually register a stub "dataSource": the config itself must provide the primary
+        // DataSource bean so a missing Boot auto-configured datasource cannot hide behind test stubs.
+        org.springframework.core.env.MapPropertySource props = new org.springframework.core.env.MapPropertySource(
+                "test-ds",
+                java.util.Map.of(
+                        "spring.datasource.url", "jdbc:mysql://127.0.0.1:3306/unused_test?useSSL=false",
+                        "spring.datasource.username", "tester",
+                        "spring.datasource.password", "tester-pw",
+                        "spring.datasource.driver-class-name", "com.mysql.cj.jdbc.Driver",
+                        "spring.datasource.hikari.initialization-fail-timeout", "-1"
+                ));
         try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
-            ctx.registerBean("dataSource", DataSource.class, () -> mock(DataSource.class));
+            ctx.getEnvironment().getPropertySources().addFirst(props);
             ctx.register(SqlToolDataSourceConfig.class);
             ctx.refresh();
+
+            // Primary business DataSource exists, is named "dataSource", and wins by-type injection.
+            DataSource primaryDs = ctx.getBean("dataSource", DataSource.class);
+            assertSame(primaryDs, ctx.getBean(DataSource.class));
+            assertTrue(ctx.getBeanFactory().getBeanDefinition("dataSource").isPrimary());
+            // With no dedicated readonly username configured, sqlToolDataSource falls back to primary.
+            assertSame(primaryDs, ctx.getBean("sqlToolDataSource", DataSource.class));
 
             // 按类型解析必须命中 @Primary 主模板，不能出现候选歧义
             JdbcTemplate primary = ctx.getBean(JdbcTemplate.class);
             assertNotNull(primary);
             assertSame(primary, ctx.getBean("jdbcTemplate", JdbcTemplate.class));
+            assertSame(primaryDs, primary.getDataSource());
             assertNotNull(ctx.getBean("sqlToolJdbcTemplate", JdbcTemplate.class));
             assertNotNull(ctx.getBean("sqlToolTxTemplate", TransactionTemplate.class));
 

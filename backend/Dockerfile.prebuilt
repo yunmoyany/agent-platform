@@ -1,7 +1,8 @@
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories \
-    && apk add --no-cache tzdata wget \
+    # docker-cli 与多阶段 Dockerfile 对齐：供容器内沙箱子进程经宿主机 socket 拉起一次性容器
+    && apk add --no-cache tzdata wget docker-cli \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone \
     && addgroup -S app && adduser -S app -G app
