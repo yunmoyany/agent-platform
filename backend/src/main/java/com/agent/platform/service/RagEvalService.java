@@ -23,6 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 
 /**
  * Quantitative RAG Evaluation Engine:
@@ -43,8 +44,17 @@ public class RagEvalService {
     private final KnowledgeBaseService kbService;
     private final ObjectMapper objectMapper;
 
+    /** 单次评测最多执行的用例数，超出则拒绝运行，避免 N 条用例 × 三路检索把 embedding / 检索资源打爆。 */
+    static final int MAX_CASES_PER_RUN = 200;
+
+    /** 全局并发评测槽位上限：同时在跑的评测任务数，超出即 429，避免请求线程被长同步评测占满。 */
+    static final int MAX_CONCURRENT_RUNS = 2;
+
     /** In-flight evaluation guard: key = userId:datasetId (prevents concurrent duplicate runs). */
     private final Set<String> runningEvalKeys = ConcurrentHashMap.newKeySet();
+
+    /** Fair global bound on in-flight heavy evaluation runs; non-blocking acquire so requests are rejected, not queued. */
+    private final Semaphore evalConcurrency = new Semaphore(MAX_CONCURRENT_RUNS, true);
 
     public RagEvalService(EvalDatasetMapper datasetMapper,
                           EvalCaseMapper caseMapper,
@@ -102,6 +112,12 @@ public class RagEvalService {
         }
         if (req.getExpectedKeyword() == null || req.getExpectedKeyword().isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "期望命中关键词不能为空");
+        }
+        Long existing = caseMapper.selectCount(
+                Wrappers.<AiEvalCase>lambdaQuery().eq(AiEvalCase::getDatasetId, ds.getId()));
+        if (existing != null && existing >= MAX_CASES_PER_RUN) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "评测集用例数已达上限（" + MAX_CASES_PER_RUN + " 条），请拆分评测集后再添加");
         }
         AiEvalCase c = new AiEvalCase();
         c.setDatasetId(ds.getId());
@@ -166,9 +182,14 @@ public class RagEvalService {
         if (!runningEvalKeys.add(guardKey)) {
             throw new BusinessException(ErrorCode.CONFLICT, "该评测集正在运行中，请勿重复提交");
         }
+        if (!evalConcurrency.tryAcquire()) {
+            runningEvalKeys.remove(guardKey);
+            throw new BusinessException(ErrorCode.TOO_MANY_REQUESTS, "评测服务繁忙，请稍后再试");
+        }
         try {
             return doRunEvaluation(userId, ds, topK, threshold, useRerank);
         } finally {
+            evalConcurrency.release();
             runningEvalKeys.remove(guardKey);
         }
     }
@@ -181,8 +202,13 @@ public class RagEvalService {
         if (cases.isEmpty()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "该评测集暂无测试用例，请先添加用例或一键生成基准集");
         }
+        if (cases.size() > MAX_CASES_PER_RUN) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "单次评测用例数超过上限（" + MAX_CASES_PER_RUN + " 条），请拆分评测集后再运行");
+        }
 
         int k = Math.max(1, Math.min(15, topK));
+        double scoreThreshold = clampThreshold(threshold);
         List<Long> kbIds = List.of(ds.getKbId());
 
         int vHitCount = 0, kHitCount = 0, hHitCount = 0;
@@ -202,19 +228,19 @@ public class RagEvalService {
             // Alternate execution order so VECTOR and HYBRID share cold/warm cache equally
             if (idx % 2 == 0) {
                 long t1 = System.currentTimeMillis();
-                vHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "VECTOR");
+                vHits = kbService.search(userId, kbIds, c.getQuery(), k, scoreThreshold, "VECTOR");
                 vMs = System.currentTimeMillis() - t1;
 
                 long t3 = System.currentTimeMillis();
-                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, hybridMode);
+                hHits = kbService.search(userId, kbIds, c.getQuery(), k, scoreThreshold, hybridMode);
                 hMs = System.currentTimeMillis() - t3;
             } else {
                 long t3 = System.currentTimeMillis();
-                hHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, hybridMode);
+                hHits = kbService.search(userId, kbIds, c.getQuery(), k, scoreThreshold, hybridMode);
                 hMs = System.currentTimeMillis() - t3;
 
                 long t1 = System.currentTimeMillis();
-                vHits = kbService.search(userId, kbIds, c.getQuery(), k, threshold, "VECTOR");
+                vHits = kbService.search(userId, kbIds, c.getQuery(), k, scoreThreshold, "VECTOR");
                 vMs = System.currentTimeMillis() - t1;
             }
 
@@ -246,7 +272,7 @@ public class RagEvalService {
         run.setDatasetId(ds.getId());
         run.setKbId(ds.getKbId());
         run.setTopK(k);
-        run.setThreshold(threshold);
+        run.setThreshold(scoreThreshold);
         run.setTotalCases(n);
         run.setVectorRecall(pct(vHitCount, n));
         run.setKeywordRecall(pct(kHitCount, n));
@@ -310,6 +336,14 @@ public class RagEvalService {
 
     private double round4(double v) {
         return Math.round(v * 10000.0) / 10000.0;
+    }
+
+    /** Clamps retrieval score threshold to [0, 1]; NaN/Inf treated as 0.0 so an out-of-range input cannot reach the search layer. */
+    private double clampThreshold(double t) {
+        if (Double.isNaN(t) || Double.isInfinite(t)) {
+            return 0.0;
+        }
+        return Math.max(0.0, Math.min(1.0, t));
     }
 
     private String truncate(String s, int max) {
