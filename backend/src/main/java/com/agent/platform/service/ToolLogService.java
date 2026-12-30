@@ -37,6 +37,11 @@ public class ToolLogService {
 
     private static final String MASK = "***";
 
+    /** 单页最大返回条数，避免一次拉取超大结果集撑爆堆内存。 */
+    private static final int MAX_PAGE_SIZE = 100;
+    /** 页码最大钳制：避免极端大页码产生超大 LIMIT 偏移量；超出回退到最后一个合法页码。 */
+    private static final int MAX_PAGE = 10_000;
+
     private final ToolLogMapper toolLogMapper;
     private final MessageMapper messageMapper;
     private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
@@ -107,7 +112,17 @@ public class ToolLogService {
         if (status != null && !status.isBlank()) {
             wrapper.eq(AiToolLog::getStatus, status.trim().toUpperCase());
         }
-        return toolLogMapper.selectPage(new Page<>(Math.max(1, pageNum), Math.min(100, Math.max(1, pageSize))), wrapper);
+        return toolLogMapper.selectPage(safePaged(pageNum, pageSize), wrapper);
+    }
+
+    /**
+     * Long 安全的分页参数归一化：page<=0 归一到 1，size 归一到 [1, MAX_PAGE_SIZE]，
+     * 页码钳制到 [1, MAX_PAGE]，避免极端大页码在偏移量计算时产生超大 LIMIT。
+     */
+    private Page<AiToolLog> safePaged(int pageNum, int pageSize) {
+        long current = Math.min(MAX_PAGE, Math.max(1L, pageNum));
+        long size = Math.min(MAX_PAGE_SIZE, Math.max(1L, pageSize));
+        return new Page<>(current, size);
     }
 
     /**
@@ -119,7 +134,7 @@ public class ToolLogService {
         long totalCalls = toLong(toolSummary, "totalCalls");
         long successCalls = toLong(toolSummary, "successCalls");
         long avgLatencyMs = toLong(toolSummary, "avgLatencyMs");
-        double successRate = totalCalls == 0 ? 100.0 : Math.round((successCalls * 1000.0) / totalCalls) / 10.0;
+        double successRate = successRate(totalCalls, successCalls);
 
         List<Map<String, Object>> rawTop = toolLogMapper.topToolsByUser(userId);
         List<Map<String, Object>> topTools = (rawTop == null ? List.<Map<String, Object>>of() : rawTop).stream()
@@ -144,6 +159,21 @@ public class ToolLogService {
         res.put("totalTokens", promptTokens + completionTokens);
         res.put("topTools", topTools);
         return res;
+    }
+
+    /**
+     * 成功率归一化：零调用视为 100%；非零调用按四舍五入到 0.1 个百分点，并钳制到 [0,100]，
+     * 杜绝 NaN / Infinity（Jackson 默认会把 Double.NaN 序列化为非标准 JSON，导致前端解析失败）。
+     */
+    private static double successRate(long totalCalls, long successCalls) {
+        if (totalCalls <= 0) {
+            return 100.0;
+        }
+        double ratio = Math.round((successCalls * 1000.0) / totalCalls) / 10.0;
+        if (Double.isNaN(ratio) || Double.isInfinite(ratio)) {
+            return 0.0;
+        }
+        return Math.max(0.0, Math.min(100.0, ratio));
     }
 
     private long toLong(Map<String, Object> row, String key) {
