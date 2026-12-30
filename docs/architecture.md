@@ -35,7 +35,7 @@ flowchart TB
     end
 
     subgraph Infra["数据与基础设施"]
-        MySQL[("MySQL 8.0 + Flyway<br/>14 张业务与审计表")]
+        MySQL[("MySQL 8.0 + Flyway V1–V5<br/>15 张业务 / 审计 / 评测 / Checkpoint 表")]
         Redis[("Redis 7<br/>Lua 滑动窗口 / PubSub / Hash 缓存 / JWT 黑名单 / 向量缓存")]
         Qdrant[("Qdrant v1.13<br/>1024d HNSW Cosine + 多租户 Payload 索引")]
     end
@@ -111,13 +111,17 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    Q["用户 Query"] --> P1["CompletableFuture 1<br/>QwenEmbeddingService (Redis 24h SHA-256)<br/>→ Qdrant HNSW (Payload: user_id + kb_id)"]
-    Q --> P2["CompletableFuture 2<br/>extractTerms (ASCII 技术词 + 停用词过滤)<br/>→ MySQL ai_chunk 词法匹配"]
+    Q["用户 Query"] --> CACHE["SemanticSearchCache 命中短路<br/>userId/kbIds/topK/threshold/mode 分桶隔离<br/>精确文本 + 余弦相似度 (≥0.96)"]
+    CACHE -->|"miss / bypass"| P1["CompletableFuture 1<br/>QwenEmbeddingService (Redis 24h SHA-256)<br/>→ Qdrant HNSW (Payload: user_id + kb_id)"]
+    CACHE -->|"miss / bypass"| P2["CompletableFuture 2<br/>extractTerms (ASCII 技术词 + 停用词过滤)<br/>→ MySQL ai_chunk 词法匹配"]
     P1 --> RRF["Stage-1: HybridSearchFusion<br/>并发双路汇合 · 加权 RRF (0.7/0.3, k=60) → Top-10"]
     P2 --> RRF
     RRF --> RERANK["Stage-2: QwenRerankService<br/>gte-rerank-v2 交叉编码器精排 → Top-K"]
     RERANK -.->|"API 异常自动降级"| RRF
+    RERANK --> PUT["检索完成后 put 回写缓存<br/>Embedding 异常降级 miss 不阻断主流程"]
 ```
+
+`KnowledgeBaseService.search(...)` 入口先经 `SemanticSearchCache.lookup(...)` 短路：命中即返回缓存快照，未命中才并发跑双路召回；结果汇总后 `put(...)` 回写。知识库删除、文档上传 / 删除 / 重试、异步入库收尾（含失败）与卡死恢复等语料变更点均调用 `invalidateKb(userId, kbId)` 精确失效 ALL 桶与相关列表桶。缓存分桶键首维为 `userId` 做租户硬隔离，Caffeine 有界容量 + TTL 600s 过期；Embedding 不可用或内部异常一律降级 miss 放行。详细设计见 [semantic-cache.md](./semantic-cache.md)。
 
 详细的定量评测方法与实测数据见 [rag-evaluation.md](./rag-evaluation.md)。
 
@@ -137,22 +141,23 @@ flowchart LR
 
 `HistoryService` 负责把多轮对话历史安全地装配进 Prompt，缓存、过滤与预算三者协同如下：
 
-- **Redis 热缓存与严格排除过滤协同**：会话上下文按 `limit` 维度缓存在 Redis Hash（`agent:ctx:session:<sessionId>`）；读取时先取缓存候选，再在读取路径上严格按 `id < excludeMessageId` 过滤，排除当前轮尚未持久化的提问——**缓存本身不承担排除语义**，`excludeMessageId` 过滤与字符预算都在读取时应用，因此缓存窗口跨回合复用也不会把当前提问重复注入 Prompt。
+- **Redis 热缓存与严格排除过滤协同**：会话上下文按 `limit` 维度缓存在 Redis Hash（`agent:ctx:session:<sessionId>`）；读取时先取缓存候选，再在读取路径上严格按 `id < excludeMessageId` 过滤，排除当前轮尚未持久化的提问——**缓存本身不承担排除语义**，`excludeMessageId` 过滤与字符预算都在读取时应用，因此缓存窗口跨回合复用也不会把当前提问重复注入 Prompt。带 `excludeMessageId` 的裁剪读取不回写共享 `limit` 缓存字段（`buildHistory` 内仅当 `excludeMessageId == null` 才 `writeCache`），避免被排除裁剪后的快照污染后续非排除读取。
 - **消息计数原子自增**：`ai_session.message_count` 由 SQL 原子更新 `COALESCE(message_count, 0) + 1` 完成，替代并发下的读-改-写，消除计数漂移。
 - **字符滑窗预算**：历史窗口按 **16000 字符**预算截断（单条注入消息上限 2000 字符），始终保留最近一轮；缓存变更时 `O(1)` 精确 `DEL` 淘汰，严禁 `KEYS *`。
 - **归属纵深校验**：创建会话、追加消息、读取历史等路径逐层校验会话 `user_id` 与智能体归属（本人或内置智能体），越权访问直接拒绝。
 
 ---
 
-## 5. 数据库设计概览（Flyway V1–V4）
+## 5. 数据库设计概览（Flyway V1–V5）
 
-全部表结构与覆盖索引由 Flyway 增量脚本管理（`backend/src/main/resources/db/migration/`），共 **14 张表 + V4 联合覆盖索引**：
+全部表结构与覆盖索引由 Flyway 增量脚本管理（`backend/src/main/resources/db/migration/`），共 **15 张表 + V4 联合覆盖索引 + V5 Checkpoint 状态机表**：
 
 - **认证与模型扩展**：`sys_user`、`ai_model_provider`、`ai_mcp_server`
 - **智能体与多轮对话**：`ai_agent`（含 `approval_tools_json`）、`ai_session`、`ai_message`（持久化 `tool_calls_json`、`citations_json`、Token 用量与耗时；V4 覆盖索引 `idx_msg_user_role_tokens` 支撑零 `LONGTEXT` 回表聚合）
 - **多租户知识库**：`ai_knowledge_base`、`ai_document`、`ai_chunk`（记录 Qdrant `point_id` 双向关联）
 - **可观测与 HITL 审计**：`ai_tool_log`（V4 覆盖索引 `idx_tool_log_user_stats` 与 `idx_tool_log_backfill` 支撑 SQL 聚合下推与快速回填 `message_id`）、`ai_approval_request`
 - **RAG 定量评测**：`ai_eval_dataset`、`ai_eval_case`（含 `reference_answer` 纯答案语料字段）、`ai_eval_run`
+- **长周期 Checkpoint**：`ai_agent_checkpoint`（V5 迁移；`checkpoint_key` 唯一、`approval_id` 唯一索引、`(user_id, state, id)` 列表查询与 `idx_chk_expire` 清扫索引，持久化 7 态恢复状态机）
 - **演示只读表**：`demo_city`（公共演示城市数据表）
 
 ---
@@ -160,6 +165,35 @@ flowchart LR
 ## 6. 高可用容错、多级缓存与可观测性体系
 
 - **多级缓存与防击穿**：`QwenEmbeddingService` 实现 **Caffeine L1（10m）+ Redis L2（24h）+ Single-Flight 请求合并**（50 并发冷查询仅触发 1 次上游 API 调用）；`DynamicChatModelFactory` 使用有界 Caffeine 池化复用 `ChatClient`。
-- **语义检索缓存组件**：`SemanticSearchCache` 为独立 Spring Bean，在检索管道前提供本地内存语义缓存（精确文本短路 + 向量余弦相似度，默认阈值 `0.96`），按 `userId / kbIds / topK / scoreThreshold / mode` 分桶做租户硬隔离，Caffeine 有界容量 + TTL 过期，Embedding 异常一律降级为 miss 放行主流程；当前组件已落地，接入 `KnowledgeBaseService.search` 检索入口与失效调用点同步推进中，详见 [semantic-cache.md](./semantic-cache.md)。
+- **语义检索缓存组件**：`SemanticSearchCache` 为独立 Spring Bean，已接入 `KnowledgeBaseService.search` 检索主链路（先 `lookup` 命中短路、检索完成后 `put` 回写）；提供精确文本短路 + 向量余弦相似度匹配（默认阈值 `0.96`、TTL 600s），按 `userId / kbIds / topK / scoreThreshold / mode` 分桶做租户硬隔离，Caffeine 有界容量 + LRU 淘汰；知识库删除、文档上传 / 删除 / 重试、异步入库收尾（含失败）与卡死恢复等变更点接入 `invalidateKb` 失效闭环；Embedding 异常一律降级为 miss 放行主流程，详见 [semantic-cache.md](./semantic-cache.md)。
 - **熔断与重试（Resilience4j）**：`ResilienceConfig` 为 Stage-2 `gte-rerank-v2` 挂载计数滑动窗口 `CircuitBreaker`（失败率 ≥ 50% 跳闸后 `<1 ms` 降级回 Stage-1 RRF），为 `QwenEmbeddingService` 挂载指数退避随机抖动 `Retry`，全量指标自动绑定 Micrometer 暴露至 Prometheus，且实时熔断状态同步透出至 `/api/health`。
-- **全链路 TraceId 与指标**：`TraceIdFilter` 注入 MDC `traceId`；暴露 `agent_tool_calls_total`、`agent_rag_search_duration_seconds`、`agent_embedding_cache_requests_total`、`agent_semantic_cache_requests_total`、`agent_rerank_fallback_total` 及 Resilience4j 标准指标；集成 `springdoc-openapi` 提供 Bearer JWT 调试界面。详细压测与微基准结果见 [performance.md](./performance.md)。
+- **全链路 TraceId / SpanId 与指标**：`TraceIdFilter` 桥接活跃 Span 的 `traceId` / `spanId` 写入 MDC，且不破坏原 16 位 traceId header 兼容契约；暴露 `agent_tool_calls_total`、`agent_rag_search_duration_seconds`、`agent_embedding_cache_requests_total`、`agent_semantic_cache_requests_total`、`agent_rerank_fallback_total` 及 Resilience4j 标准指标；集成 `springdoc-openapi` 提供 Bearer JWT 调试界面。详细压测与微基准结果见 [performance.md](./performance.md)。
+- **OpenTelemetry 分布式追踪层**：基于 Micrometer `ObservationRegistry` + `micrometer-tracing-bridge-otel` + OTLP exporter（默认 `OTLP_TRACING_ENABLED=false` 关闭导出，本地裸启动不连 Collector）。独立切面 [`AgentTracingAspect`](../backend/src/main/java/com/agent/platform/service/observability/AgentTracingAspect.java) 零侵入埋点 `agent.chat.turn` / `rag.search` / `llm.embedding` / `rag.rerank` / `llm.client.build` Span，只记录低基数标签（模型 / 供应商 / 条数），不挂 prompt 原文与 API Key；[`TracingContextConfig`](../backend/src/main/java/com/agent/platform/config/TracingContextConfig.java) 经 `BeanPostProcessor` 为 `ragIngestionExecutor` / `ragRetrievalExecutor` 注入 TaskDecorator，提交时快照 MDC 与父 `Observation`、池线程执行前还原、`finally` 恢复原 MDC，避免跨请求 traceId 串号。叠加 [`docker-compose.tracing.yml`](../docker-compose.tracing.yml) 后链路为 backend → otel-collector → Jaeger（`http://localhost:16686`），日志 pattern 带 `[%X{traceId:-},%X{spanId:-}]`，详见 [tracing.md](./tracing.md)。
+
+---
+
+## 7. 长周期 Agent Checkpoint 状态机
+
+针对小时级 / 跨天 HITL 审批：待审批与待恢复的工具调用持久化到 `ai_agent_checkpoint`（V5 迁移），审批通过后由用户在恢复中心显式触发恢复，配合一次性 CAS 认领保证被批准的工具最多执行一次，且仅放行白名单纯只读内置工具。
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAITING_APPROVAL: createWaitingApproval
+    WAITING_APPROVAL --> APPROVED_PENDING_RESUME: onApprovalResolved(approved=true)
+    WAITING_APPROVAL --> REJECTED: onApprovalResolved(approved=false)
+    WAITING_APPROVAL --> EXPIRED: sweep / expireIfStale (超 expire_at)
+    APPROVED_PENDING_RESUME --> RESUMING: resumeApproved CAS 认领
+    APPROVED_PENDING_RESUME --> EXPIRED: sweep / expireIfStale (超 expire_at)
+    RESUMING --> RESUMED: 工具执行成功
+    RESUMING --> RESUME_FAILED: 工具执行异常
+    REJECTED --> [*]
+    EXPIRED --> [*]
+    RESUMED --> [*]
+    RESUME_FAILED --> [*]
+```
+
+- **一次性 CAS 认领防重复执行**：`APPROVED_PENDING_RESUME → RESUMING` 更新带 `eq(state, APPROVED_PENDING_RESUME)` 条件，影响行数为 0 即抛 409 CONFLICT，并发 / 重复恢复请求被拒绝，工具方法不会被第二次调用。
+- **只读工具白名单**：`RESUMABLE_TOOLS` 仅含 `executeReadOnlySql`、`calculate`、`queryCityInfo`、`getWeather`、`webSearch`、`getCurrentTime`、`inspectAnalyticsTables`；写工具 / MCP 工具不进 checkpoint（`createWaitingApproval` 返回 `null`）。
+- **归属隔离与线程清理**：查询按 `user_id + checkpoint_key` 定位，他人 / 不存在记录抛 `NOT_FOUND`；恢复执行期间 `ToolContextHolder.bind(userId)` 绑定租户，`finally` 清理；定时清扫每 5 分钟批量将超期记录 CAS 为 `EXPIRED`。
+- **HTTP 接口**：`GET /api/checkpoints?state=&limit=` 列表、`GET /api/checkpoints/{key}` 详情、`POST /api/checkpoints/{key}/resume` 恢复（重复恢复返回 409）；前端 `/checkpoints`「Checkpoint 恢复中心」页面与菜单已合入。
+- **接线状态（如实说明）**：状态机、Service、REST 接口与前端恢复中心已落地；`HitlApprovalService` 内 `createWaitingApproval` / `onApprovalResolved` / `expireIfStale` 三处 HITL 主流程钩子正在合入最后接线，接入后审批通过即可自动落库并在恢复中心续传；当前可在恢复中心手动触发白名单只读工具恢复，下一步为长流自动断点续传（尚不支持跨进程流式恢复）。详见 [agent-checkpoint.md](./agent-checkpoint.md)。
