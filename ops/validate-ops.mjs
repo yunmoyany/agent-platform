@@ -22,15 +22,17 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFileSync(path.join(root, rel), 'utf8');
 
 // Metrics registered explicitly in backend Micrometer code:
-//   - agent.tool.calls.total            -> agent_tool_calls_total        (tags: tool, source, status)
-//   - agent.embedding.cache.requests    -> agent_embedding_cache_requests_total (tag: tier)
-//   - agent.rerank.fallback.total      -> agent_rerank_fallback_total   (tag: reason)
-//   - agent.rag.search.duration (Timer) -> agent_rag_search_duration_seconds (tag: mode)
+//   - agent.tool.calls.total              -> agent_tool_calls_total              (tags: tool, source, status)
+//   - agent.embedding.cache.requests     -> agent_embedding_cache_requests_total (tag: tier)
+//   - agent.rerank.fallback.total         -> agent_rerank_fallback_total         (tag: reason)
+//   - agent.rag.search.duration (Timer)   -> agent_rag_search_duration_seconds  (tag: mode)
+//   - agent.semantic.cache.requests      -> agent_semantic_cache_requests_total  (tag: result: hit|miss|bypass)
 const KNOWN_CUSTOM_METRICS = new Set([
   'agent_tool_calls_total',
   'agent_embedding_cache_requests_total',
   'agent_rerank_fallback_total',
   'agent_rag_search_duration_seconds',
+  'agent_semantic_cache_requests_total',
 ]);
 
 // Standard metrics expected from Micrometer bindings (Resilience4j 2.3.0 tagged meter,

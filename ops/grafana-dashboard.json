@@ -105,6 +105,34 @@
           "legendFormat": "Heap Max"
         }
       ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Semantic Cache Requests by Result (5m)",
+      "description": "语义检索缓存命中分布：hit=语义/精确命中，miss=未命中，bypass=未启用或缺少租户身份而跳过。隔离桶按 userId + kbIds + topK + threshold + mode 划分，跨租户硬隔离；相似度阈值默认 0.96，TTL 默认 600s。",
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 8 },
+      "unit": "reqps",
+      "targets": [
+        {
+          "expr": "sum by (result) (rate(agent_semantic_cache_requests_total[5m]))",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Semantic Cache Hit Rate (5m)",
+      "description": "近 5 分钟语义缓存命中率 = hit / 全部查询（含 miss、bypass）。相似度阈值默认 0.96，TTL 默认 600s，按租户/知识库/检索参数隔离，跨租户硬隔离。",
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 8 },
+      "unit": "percent",
+      "targets": [
+        {
+          "expr": "100 * sum(rate(agent_semantic_cache_requests_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(agent_semantic_cache_requests_total[5m])), 1)",
+          "legendFormat": "Hit %"
+        }
+      ]
     }
   ]
 }
