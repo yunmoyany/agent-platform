@@ -16,6 +16,7 @@ import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.Join;
 import net.sf.jsqlparser.statement.select.Limit;
 import net.sf.jsqlparser.statement.select.Offset;
+import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
 import net.sf.jsqlparser.statement.select.WithItem;
@@ -138,6 +139,12 @@ public final class SafeSqlValidator {
         List<WithItem<?>> withItems = select.getWithItemsList();
         if (withItems != null) {
             for (WithItem<?> item : withItems) {
+                // A CTE body must itself be a read-only SELECT. Reject INSERT/UPDATE/DELETE/VALUES
+                // bodies here before the visitor traversal, where JSqlParser would otherwise
+                // ClassCastException a non-select parenthesized statement.
+                if (!(item.getParenthesedStatement() instanceof ParenthesedSelect)) {
+                    throw new IllegalArgumentException("WITH 子句仅允许包含只读 SELECT 查询语句");
+                }
                 if (item.getAlias() != null && item.getAlias().getName() != null) {
                     cteNames.add(stripQuotes(item.getAlias().getName()).toLowerCase(Locale.ROOT));
                 }
