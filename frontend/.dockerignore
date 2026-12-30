@@ -1,0 +1,15 @@
+# Secrets & VCS (never bake into image layers)
+.env
+.env.*
+!.env.example
+.git/
+.github/
+.idea/
+.vscode/
+
+# Local dependency tree (rebuilt inside the builder stage).
+# NOTE: dist/ is intentionally NOT ignored — the prebuilt Dockerfile consumes the
+# locally produced build output as its COPY input.
+node_modules/
+dist-ssr/
+*.log

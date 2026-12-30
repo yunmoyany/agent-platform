@@ -1,0 +1,24 @@
+# Secrets & VCS (never bake into image layers)
+.env
+.env.*
+!.env.example
+.git/
+.github/
+.idea/
+.vscode/
+*.iml
+
+# Local Maven build leftovers (builder stage rebuilds from pom.xml + src;
+# the prebuilt stage still consumes the locally packaged target/*.jar)
+target/classes/
+target/test-*
+target/site/
+*.class
+
+# Local runtime uploads, demo data and logs
+data/
+*.log
+
+# Docs and IDE noise
+docs/
+README.md
