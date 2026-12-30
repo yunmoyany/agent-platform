@@ -10,10 +10,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
@@ -43,20 +43,18 @@ public class AgentTools {
     private static final Pattern BING_SNIPPET = Pattern.compile("<p[^>]*>([\\s\\S]*?)</p>");
 
     private final CityMapper cityMapper;
-    private final JdbcTemplate jdbcTemplate;
+    private final JdbcTemplate sqlToolJdbcTemplate;
     private final TransactionTemplate readOnlyTxTemplate;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
 
     public AgentTools(CityMapper cityMapper,
-                      JdbcTemplate jdbcTemplate,
-                      PlatformTransactionManager transactionManager,
+                      @Qualifier("sqlToolJdbcTemplate") JdbcTemplate sqlToolJdbcTemplate,
+                      @Qualifier("sqlToolTxTemplate") TransactionTemplate readOnlyTxTemplate,
                       ObjectMapper objectMapper) {
         this.cityMapper = cityMapper;
-        this.jdbcTemplate = jdbcTemplate;
-        this.readOnlyTxTemplate = new TransactionTemplate(transactionManager);
-        this.readOnlyTxTemplate.setReadOnly(true);
-        this.readOnlyTxTemplate.setTimeout(5);
+        this.sqlToolJdbcTemplate = sqlToolJdbcTemplate;
+        this.readOnlyTxTemplate = readOnlyTxTemplate;
         this.objectMapper = objectMapper;
         SimpleClientHttpRequestFactory f = new SimpleClientHttpRequestFactory();
         f.setConnectTimeout(5_000);
@@ -164,7 +162,7 @@ public class AgentTools {
         try {
             Long tenantUserId = ToolContextHolder.currentUserId();
             String safeSql = SafeSqlValidator.validateForTenant(sql, tenantUserId);
-            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> jdbcTemplate.queryForList(safeSql));
+            List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> sqlToolJdbcTemplate.queryForList(safeSql));
             if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }

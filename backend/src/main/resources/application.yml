@@ -80,6 +80,20 @@ app:
     deepseek-api-key: ${DEEPSEEK_API_KEY:}
     openai-api-key: ${OPENAI_API_KEY:}
     dashscope-chat-api-key: ${DASHSCOPE_CHAT_API_KEY:}
+  sql-tool:
+    # Text-to-SQL 专属只读数据源；专用账号未显式配置时自动安全回退主数据源只读模式
+    enabled: ${SQL_TOOL_ENABLED:true}
+    query-timeout-seconds: ${SQL_TOOL_QUERY_TIMEOUT_SECONDS:5}
+    datasource:
+      url: ${DB_URL:jdbc:mysql://localhost:3306/agent_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}
+      username: ${SQL_READONLY_DB_USERNAME:}
+      password: ${SQL_READONLY_DB_PASSWORD:}
+      driver-class-name: com.mysql.cj.jdbc.Driver
+      maximum-pool-size: 4
+      minimum-idle: 1
+      connection-timeout: 5000
+      max-lifetime: 1800000
+      read-only: true
 
 mybatis-plus:
   configuration:
