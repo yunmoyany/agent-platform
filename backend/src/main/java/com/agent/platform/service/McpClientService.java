@@ -357,7 +357,18 @@ public class McpClientService {
             throw new IllegalStateException("SSE HTTP " + resp.statusCode());
         }
         session.response = resp;
-        session.executor.submit(() -> sseReadLoop(session));
+        // Wrap the reader loop so any Throwable that escapes the loop's internal catch is logged
+        // on the reader thread instead of being swallowed by the single-thread executor's future.
+        session.executor.submit(() -> {
+            try {
+                sseReadLoop(session);
+            } catch (Throwable t) {
+                if (!session.closed) {
+                    log.warn("MCP SSE reader loop failed for server {}: {}", server.getId(), t.getMessage());
+                }
+                throw t;
+            }
+        });
 
         if (!session.endpointReady.await(10, TimeUnit.SECONDS)) {
             session.close();
@@ -631,7 +642,17 @@ public class McpClientService {
             closed = true;
             pending.values().forEach(f -> f.completeExceptionally(new IllegalStateException("MCP SSE 会话已关闭")));
             pending.clear();
+            // Stop accepting new tasks and interrupt the reader thread; wait a bounded moment so
+            // the thread exits instead of lingering after the session is evicted/closed.
             executor.shutdownNow();
+            try {
+                if (!executor.awaitTermination(1, TimeUnit.SECONDS)) {
+                    // Reader still blocked on the stream; the response body close below unblocks it,
+                    // and the thread is a daemon so it cannot block JVM shutdown.
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
             try {
                 if (bufferedReader != null) bufferedReader.close();
             } catch (Exception ignored) {
