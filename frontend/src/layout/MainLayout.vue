@@ -185,10 +185,7 @@ const commandItems = computed(() => {
       label: `切换智能体：${a.name}`,
       group: 'Agent',
       icon: 'Cpu',
-      run: () => {
-        chatStore.selectedAgentId = a.id
-        router.push('/chat')
-      },
+      run: () => switchAgent(a.id),
     })),
   ]
   return base
@@ -244,6 +241,23 @@ async function handleNewChat() {
   }
 }
 
+/**
+ * 命令面板切换智能体（B-14，最小惊讶原则）：
+ * 选择智能体后开启一个新会话草稿，避免把已有历史会话静默绑定到新智能体；
+ * 新会话创建失败则保留当前会话，仅更新本地选中项。
+ */
+async function switchAgent(agentId) {
+  chatStore.selectedAgentId = agentId
+  try {
+    await chatStore.createSession()
+  } catch {
+    // 保留当前会话，仅更新本地选中项
+  }
+  if (route.path !== '/chat') {
+    router.push('/chat')
+  }
+}
+
 function openSession(id) {
   chatStore.currentSessionId = id
   if (route.path !== '/chat') {
@@ -291,7 +305,9 @@ onMounted(async () => {
   try {
     const data = await request.get('/health')
     healthOk.value = data?.status === 'UP'
-    healthText.value = healthOk.value ? `在线 · ${data.embeddingModel || 'text-embedding-v4'}` : '服务异常'
+    healthText.value = healthOk.value
+      ? `在线 · ${data.components?.embedding?.model || 'text-embedding-v4'}`
+      : '服务异常'
   } catch {
     healthOk.value = false
     healthText.value = '离线'

@@ -52,6 +52,7 @@ import { ref, reactive } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../../stores/auth'
+import { sanitizeRedirect } from '../../utils/redirect'
 
 const router = useRouter()
 const route = useRoute()
@@ -74,7 +75,7 @@ async function submit() {
       await authStore.register(form.username.trim(), form.password, form.nickname.trim())
     }
     ElMessage.success(mode.value === 'login' ? '登录成功' : '注册成功')
-    router.replace(String(route.query.redirect || '/chat'))
+    router.replace(sanitizeRedirect(route.query.redirect))
   } finally {
     loading.value = false
   }

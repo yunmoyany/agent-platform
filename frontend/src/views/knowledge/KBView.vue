@@ -183,6 +183,9 @@ const searched = ref(false)
 const hits = ref([])
 
 let pollTimer = null
+// 竞态守卫（B-02）：请求序号 + 卸载标志，旧响应 / 卸载后不再回写状态
+let kbSeq = 0
+let disposed = false
 
 const kbForm = reactive({
   name: '',
@@ -200,10 +203,16 @@ onMounted(async () => {
   }
 })
 
-onUnmounted(() => stopPolling())
+onUnmounted(() => {
+  disposed = true
+  stopPolling()
+})
 
 async function loadKbs() {
-  kbs.value = (await request.get('/kb/bases')) || []
+  const seq = ++kbSeq
+  const list = await request.get('/kb/bases')
+  if (disposed || seq !== kbSeq) return
+  kbs.value = list || []
 }
 
 async function selectKb(id) {
@@ -215,7 +224,12 @@ async function selectKb(id) {
 
 async function loadDocs() {
   if (!activeKbId.value) return
-  docs.value = (await request.get('/kb/documents', { params: { kbId: activeKbId.value } })) || []
+  const seq = ++kbSeq
+  const target = activeKbId.value
+  const list = await request.get('/kb/documents', { params: { kbId: target } })
+  // 响应返回前若已切换知识库或卸载，丢弃旧结果（B-02 / B-12）
+  if (disposed || seq !== kbSeq || activeKbId.value !== target) return
+  docs.value = list || []
   const hasPending = docs.value.some((d) => d.status === 'PENDING' || d.status === 'PROCESSING')
   if (hasPending) startPolling()
   else stopPolling()
@@ -251,7 +265,11 @@ async function createKb() {
 }
 
 async function removeKb(kb) {
-  await ElMessageBox.confirm(`确认删除知识库「${kb.name}」及其全部文档与向量索引？`, '高危操作', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除知识库「${kb.name}」及其全部文档与向量索引？`, '高危操作', { type: 'warning' })
+  } catch {
+    return // 用户取消 / 关闭弹窗
+  }
   await request.delete(`/kb/bases/${kb.id}`)
   ElMessage.success('知识库已删除')
   await loadKbs()
@@ -292,7 +310,11 @@ async function retryDoc(doc) {
 }
 
 async function removeDoc(doc) {
-  await ElMessageBox.confirm(`确认删除文档「${doc.filename}」？（将同步清理 Qdrant 向量与磁盘文件）`, '提示', { type: 'warning' })
+  try {
+    await ElMessageBox.confirm(`确认删除文档「${doc.filename}」？（将同步清理 Qdrant 向量与磁盘文件）`, '提示', { type: 'warning' })
+  } catch {
+    return // 用户取消 / 关闭弹窗
+  }
   await request.delete(`/kb/documents/${doc.id}`)
   ElMessage.success('已删除')
   await loadDocs()

@@ -60,10 +60,30 @@ const md = new MarkdownIt({
   },
 })
 
+// 外链安全加固（B-10）：外链新标签打开并带 noopener/noreferrer；站内相对锚点保持同标签。
+md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+  const token = tokens[idx]
+  const href = token.attrGet('href') || ''
+  const isExternal = /^https?:\/\//i.test(href) || /^mailto:/i.test(href)
+  if (isExternal) {
+    token.attrSet('target', '_blank')
+    token.attrSet('rel', 'noopener noreferrer')
+  }
+  return self.renderToken(tokens, idx, options)
+}
+
+// DOMPurify 链接协议白名单：仅放行 http(s)、mailto、tel 与站内相对 / 锚点，
+// 显式拦截 javascript:、data:、vbscript: 等危险 URI。
+const SAFE_URI_REGEXP = /^(?:https?:|mailto:|tel:|\/|#|\.)/i
+
 export function renderMarkdown(text) {
   if (!text) return ''
   const rawHtml = md.render(text)
   return DOMPurify.sanitize(rawHtml, {
     ADD_ATTR: ['data-code', 'type'],
+    ALLOWED_URI_REGEXP: SAFE_URI_REGEXP,
   })
 }
+
+// 导出纯渲染实例，便于 Node 环境对链接 renderer 做单元测试（不经过 DOMPurify / DOM）。
+export { md }
