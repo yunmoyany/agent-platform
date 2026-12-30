@@ -87,6 +87,11 @@ app:
     default-chunk-overlap: 80
     default-top-k: 5
     default-score-threshold: 0.35
+  mcp:
+    pool:
+      max-sessions: ${MCP_POOL_MAX_SESSIONS:64}
+      idle-timeout-seconds: ${MCP_POOL_IDLE_TIMEOUT_SECONDS:300}
+      sweep-interval-seconds: ${MCP_POOL_SWEEP_INTERVAL_SECONDS:60}
   bootstrap:
     glm-api-key: ${GLM_API_KEY:}
     deepseek-api-key: ${DEEPSEEK_API_KEY:}
