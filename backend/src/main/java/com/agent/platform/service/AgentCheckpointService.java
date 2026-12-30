@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.ErrorTextSanitizer;
 import com.agent.platform.entity.AiAgentCheckpoint;
 import com.agent.platform.entity.AiMessage;
 import com.agent.platform.mapper.AgentCheckpointMapper;
@@ -228,24 +229,73 @@ public class AgentCheckpointService {
     // ==================== Timeout sweep ====================
 
     /**
-     * CAS a single waiting / approved-pending checkpoint to {@code EXPIRED}. No-op when the
-     * row is gone or already in a terminal / resuming state.
+     * CAS a still-WAITING_APPROVAL checkpoint to {@code EXPIRED} when its approval times out or is cancelled.
+     * Never expires an {@code APPROVED_PENDING_RESUME} checkpoint: time-based TTL expiry of already-approved
+     * checkpoints belongs exclusively to the scheduled {@link #sweepExpired()} scan past {@code expire_at}.
      */
     public void expireIfStale(String approvalId) {
         if (approvalId == null || approvalId.isBlank()) {
             return;
         }
         AiAgentCheckpoint row = findByApprovalId(approvalId);
-        if (row == null || !SWEEPABLE_STATES.contains(row.getState())) {
+        if (row == null || !STATE_WAITING_APPROVAL.equals(row.getState())) {
             return;
         }
         checkpointMapper.update(null,
                 Wrappers.<AiAgentCheckpoint>lambdaUpdate()
                         .eq(AiAgentCheckpoint::getId, row.getId())
-                        .in(AiAgentCheckpoint::getState, SWEEPABLE_STATES)
+                        .eq(AiAgentCheckpoint::getState, STATE_WAITING_APPROVAL)
                         .set(AiAgentCheckpoint::getState, STATE_EXPIRED)
-                        .set(AiAgentCheckpoint::getDecisionNote, "审批或恢复已超时")
+                        .set(AiAgentCheckpoint::getDecisionNote, "审批已超时或取消")
                         .set(AiAgentCheckpoint::getUpdatedAt, LocalDateTime.now()));
+    }
+
+    /**
+     * Atomically consumes a checkpoint for execution by the already-suspended live ReAct thread.
+     *
+     * <p>Without this handoff, approving a resumable HITL tool would leave an
+     * {@code APPROVED_PENDING_RESUME} checkpoint behind while the live thread also executes the tool,
+     * allowing manual {@code resumeApproved} to run the same tool a second time.</p>
+     *
+     * <p>Linearizable vs {@link #onApprovalResolved}: our CAS accepts both {@code WAITING_APPROVAL}
+     * and {@code APPROVED_PENDING_RESUME} and commits before the live thread returns; {@code onApprovalResolved}
+     * only accepts {@code WAITING_APPROVAL}. Whichever order the two CAS statements commit, the row ends
+     * in {@code RESUMED} and no subsequent {@code onApprovalResolved} or manual resume can move it again.</p>
+     *
+     * @return {@code true} if the live thread owns execution; {@code false} if the resume path already claimed it
+     */
+    public boolean claimLiveExecution(String approvalId) {
+        if (approvalId == null || approvalId.isBlank()) {
+            return true;
+        }
+        AiAgentCheckpoint row = findByApprovalId(approvalId);
+        if (row == null) {
+            return true; // Not a checkpointed tool: nothing to double-execute.
+        }
+        String state = row.getState();
+        if (STATE_RESUMING.equals(state) || STATE_RESUMED.equals(state) || STATE_RESUME_FAILED.equals(state)) {
+            return false; // Resume path already claimed/executed (or attempted) this approval.
+        }
+        if (STATE_WAITING_APPROVAL.equals(state) || STATE_APPROVED_PENDING_RESUME.equals(state)) {
+            int claimed = checkpointMapper.update(null,
+                    Wrappers.<AiAgentCheckpoint>lambdaUpdate()
+                            .eq(AiAgentCheckpoint::getId, row.getId())
+                            .in(AiAgentCheckpoint::getState, List.of(STATE_WAITING_APPROVAL, STATE_APPROVED_PENDING_RESUME))
+                            .set(AiAgentCheckpoint::getState, STATE_RESUMED)
+                            .set(AiAgentCheckpoint::getResultText, "已由在线会话同步执行（无需手动恢复）")
+                            .set(AiAgentCheckpoint::getUpdatedAt, LocalDateTime.now()));
+            if (claimed > 0) {
+                return true;
+            }
+            AiAgentCheckpoint fresh = findByApprovalId(approvalId);
+            if (fresh == null) {
+                return true;
+            }
+            String nowState = fresh.getState();
+            return !STATE_RESUMING.equals(nowState) && !STATE_RESUMED.equals(nowState) && !STATE_RESUME_FAILED.equals(nowState);
+        }
+        // EXPIRED / REJECTED checkpoints must not be executed by the live thread either.
+        return false;
     }
 
     /**
@@ -365,7 +415,7 @@ public class AgentCheckpointService {
             result = invokeResumableTool(row.getToolName(), row.getParamsJson());
         } catch (Exception e) {
             log.warn("Checkpoint resume tool failed [key={}]: {}", row.getCheckpointKey(), e.getMessage(), e);
-            String err = truncate(e.getMessage(), MAX_ERROR_CHARS);
+            String err = safeResumeError(e);
             checkpointMapper.update(null,
                     Wrappers.<AiAgentCheckpoint>lambdaUpdate()
                             .eq(AiAgentCheckpoint::getId, row.getId())
@@ -378,7 +428,7 @@ public class AgentCheckpointService {
             ToolContextHolder.clear();
         }
 
-        String summary = truncate(result, MAX_RESULT_CHARS);
+        String summary = truncate(result == null ? "" : result, MAX_RESULT_CHARS);
         int resumed = checkpointMapper.update(null,
                 Wrappers.<AiAgentCheckpoint>lambdaUpdate()
                         .eq(AiAgentCheckpoint::getId, row.getId())
@@ -516,6 +566,11 @@ public class AgentCheckpointService {
     private static String resumeMarker(String checkpointKey) {
         String suffix = checkpointKey.startsWith("chk_") ? checkpointKey.substring(4) : checkpointKey;
         return "cp-" + suffix;
+    }
+
+    private String safeResumeError(Exception e) {
+        String raw = e instanceof BusinessException ? e.getMessage() : null;
+        return truncate(ErrorTextSanitizer.scrubSensitive(raw, "工具内部执行异常（详情已记录服务端日志）"), MAX_ERROR_CHARS);
     }
 
     private static String truncate(String s, int max) {
