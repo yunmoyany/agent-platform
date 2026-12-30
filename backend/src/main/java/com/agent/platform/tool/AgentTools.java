@@ -197,8 +197,9 @@ public class AgentTools {
             SqlToolTableGuard.checkAllowed(safeSql, sqlToolProperties.normalizedAllowedTables(),
                     sqlToolProperties.normalizedMaskedColumns());
             List<Map<String, Object>> rows = readOnlyTxTemplate.execute(status -> sqlToolJdbcTemplate.queryForList(safeSql));
-            // Mask sensitive columns by name before rows are rendered back to the LLM.
-            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns());
+            // Mask sensitive columns by output label AND AST-resolved source column name before returning to LLM.
+            rows = SqlResultMasker.maskRows(rows, sqlToolProperties.normalizedMaskedColumns(),
+                    SqlToolTableGuard.deriveSourceColumnsByLabel(safeSql));
             if (rows == null || rows.isEmpty()) {
                 return "SQL 执行成功（" + safeSql + "），返回 0 条记录。";
             }

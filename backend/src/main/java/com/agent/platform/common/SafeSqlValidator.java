@@ -107,6 +107,28 @@ public final class SafeSqlValidator {
         if (upperMasked.contains("INTO OUTFILE") || upperMasked.contains("INTO DUMPFILE")) {
             throw new IllegalArgumentException("禁止使用 INTO OUTFILE / DUMPFILE 导出文件");
         }
+        // Reject BOM / invisible zero-width characters outside quoted literals (fail closed).
+        for (int i = 0; i < masked.length(); i++) {
+            char ch = masked.charAt(i);
+            if (ch == '\uFEFF' || ch == '\u200B' || ch == '\u200E' || ch == '\u200F') {
+                throw new IllegalArgumentException("SQL 包含非法的不可见控制字符，已拒绝执行");
+            }
+        }
+        // Pre-parse nesting depth guard: 2000 nested parentheses can overflow parser stacks (StackOverflowError).
+        int depth = 0;
+        int maxDepth = 0;
+        for (int i = 0; i < masked.length(); i++) {
+            char ch = masked.charAt(i);
+            if (ch == '(') {
+                depth++;
+                if (depth > maxDepth) maxDepth = depth;
+                if (depth > 100) {
+                    throw new IllegalArgumentException("SQL 括号嵌套层级超过安全上限（最大 100 层），已拒绝");
+                }
+            } else if (ch == ')') {
+                if (depth > 0) depth--;
+            }
+        }
 
         // 1. Parse full SQL into AST (rejects malformed or stacked statements)
         Statement stmt;
@@ -118,6 +140,8 @@ public final class SafeSqlValidator {
             stmt = parsed.get(0);
         } catch (IllegalArgumentException iae) {
             throw iae;
+        } catch (StackOverflowError soe) {
+            throw new IllegalArgumentException("SQL 结构过于复杂导致解析栈溢出风险，已安全拒绝", soe);
         } catch (JSQLParserException e) {
             // Never echo parser token dumps (raw user SQL fragments) back into tool output.
             throw new IllegalArgumentException("SQL 语法解析失败或包含不支持的危险语法", e);
@@ -138,6 +162,7 @@ public final class SafeSqlValidator {
         List<PlainSelect> visitedPlainSelects = new ArrayList<>();
         Map<PlainSelect, List<Table>> directPhysicalTables = new IdentityHashMap<>();
 
+        try {
         SqlAstScopeWalker.walk(select, new SqlAstScopeWalker.Listener() {
             @Override
             public void onPlainSelect(PlainSelect ps, Set<String> visibleCtes) {
@@ -183,6 +208,10 @@ public final class SafeSqlValidator {
                 }
             }
         });
+
+        } catch (StackOverflowError soe) {
+            throw new IllegalArgumentException("SQL 结构过于复杂导致遍历栈溢出风险，已安全拒绝", soe);
+        }
 
         if (physicalTableCount.get() == 0) {
             throw new IllegalArgumentException("SELECT 查询必须指定白名单中的分析表");

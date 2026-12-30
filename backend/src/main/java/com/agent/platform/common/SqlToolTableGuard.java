@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -106,6 +107,45 @@ public final class SqlToolTableGuard {
                 }
             }
         });
+    }
+
+    /**
+     * Derives an output-label -> source-column map for direct column projections (e.g. {@code phone AS p}
+     * maps {@code "p" -> "phone"}), passed to {@link SqlResultMasker#maskRows} for driver-independent
+     * second-layer masking. Simple top-level projections are sufficient here because pre-execution AST
+     * masking integrity checks already block unmasked aliases on sensitive columns.
+     */
+    public static Map<String, String> deriveSourceColumnsByLabel(String sql) {
+        Map<String, String> out = new java.util.LinkedHashMap<>();
+        if (sql == null || sql.isBlank()) return out;
+        try {
+            Statements parsed = CCJSqlParserUtil.parseStatements(sql);
+            if (parsed == null || parsed.size() != 1 || !(parsed.get(0) instanceof Select select)) return out;
+            SqlAstScopeWalker.walk(select, new SqlAstScopeWalker.Listener() {
+                @Override
+                public void onPlainSelect(PlainSelect ps, Set<String> visibleCtes) {
+                    if (ps.getSelectItems() == null) return;
+                    for (SelectItem<?> item : ps.getSelectItems()) {
+                        if (item == null) continue;
+                        Expression expr = item.getExpression();
+                        if (expr instanceof Column c && c.getColumnName() != null) {
+                            String src = SqlAstScopeWalker.unquote(c.getColumnName());
+                            String label;
+                            if (item.getAlias() != null && item.getAlias().getName() != null
+                                    && !item.getAlias().getName().isBlank()) {
+                                label = SqlAstScopeWalker.unquote(item.getAlias().getName());
+                            } else {
+                                label = src;
+                            }
+                            out.putIfAbsent(label, src);
+                        }
+                    }
+                }
+            });
+        } catch (Exception ignored) {
+            // Best-effort second-layer mapping only; execution path already passed strict guards.
+        }
+        return out;
     }
 
     /**
