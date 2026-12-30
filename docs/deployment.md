@@ -21,15 +21,30 @@
 | 变量名 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `WEB_PORT` | 否 | `8080` | 前端 Nginx 对外暴露端口 |
-| `MYSQL_DATABASE` / `MYSQL_USER` / `MYSQL_PASSWORD` | 否 | `agent_platform` / `agent` | MySQL 8.0 连接凭证 |
+| `MYSQL_DATABASE` / `MYSQL_USER` / `MYSQL_PASSWORD` | 否 | `agent_platform` / `agent` | MySQL 8.0 业务库连接凭证 |
+| `MYSQL_ROOT_PASSWORD` | 生产必填 | 内置开发值 | MySQL root 密码；prod override 强制非空 |
 | `SQL_READONLY_DB_USERNAME` | 否 | `agent_readonly` | Text-to-SQL 专属只读账号；留空则 SQL 工具安全回退主数据源只读模式 |
 | `SQL_READONLY_DB_PASSWORD` | 生产必填 | compose 内置开发默认值 | 专属只读账号密码；**生产必须覆盖**，勿使用脚本内开发默认密码 |
+| `SQL_TOOL_ENABLED` | 否 | `true` | Text-to-SQL 工具开关；关闭后不建专用只读池 |
+| `SQL_TOOL_QUERY_TIMEOUT_SECONDS` | 否 | `5` | 只读查询超时（秒）；其余 `SQL_TOOL_ALLOWED_TABLES` / `SQL_TOOL_MASKED_COLUMNS` / `SQL_TOOL_SLOW_QUERY_MS` 见 `.env.example` |
 | `REDIS_PASSWORD` | 否 | 见 compose | Redis 7 认证密码 |
 | `JWT_SECRET` | 生产必填 | 内置开发值 | HS256 JWT 签名密钥（建议 ≥ 64 字符） |
 | `CRYPTO_SECRET` | 生产必填 | 内置开发值 | 模型 API Key 静态加密主密钥（AES-256-GCM） |
+| `JWT_BLACKLIST_FAIL_OPEN` | 否 | `true` | Redis 故障时 JWT 黑名单是否放行（true=fail-open，false=fail-closed） |
+| `ENFORCE_STRONG_SECRETS` | 否 | `false` | 启动期强密钥校验；prod override 强制为 `true` |
+| `DEMO_ADMIN_ENABLED` | 否 | `true` | 是否播种演示管理员账号；prod override 默认 `false` |
+| `ADMIN_INITIAL_PASSWORD` | 否 | 空 | 初始管理员密码；留空回退演示密码 `admin123`（仅开发环境） |
+| `CORS_ALLOWED_ORIGINS` | 否 | 本机回环 + `5175` | 逗号分隔 CORS 允许来源，禁止 `*` 通配 |
+| `TRUSTED_PROXIES` | 否 | 本机回环 + 私网段 | 逗号分隔可信代理 IP/CIDR；仅在其后才采信 `X-Forwarded-For` |
+| `EMBEDDING_BASE_URL` | 否 | 百炼兼容端点 | 向量模型 OpenAI 兼容端点 |
 | `EMBEDDING_API_KEY` | 启用 RAG 时必填 | 空 | 阿里云百炼 DashScope API Key（同时复用为默认 Rerank Key） |
 | `EMBEDDING_MODEL` / `EMBEDDING_DIMENSIONS` | 否 | `text-embedding-v4` / `1024` | 向量模型与维度 |
+| `RERANK_API_KEY` | 否 | 空 | Rerank 精排 Key；留空复用 `EMBEDDING_API_KEY`（同一百炼账号） |
+| `RERANK_MODEL` / `RERANK_ENABLED` | 否 | `gte-rerank-v2` / `true` | 精排模型与精排开关 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` / `DASHSCOPE_CHAT_API_KEY` / `OPENAI_API_KEY` | 否 | 空 | 可选：启动时自动初始化的默认对话供应商 |
+| `APP_SANDBOX_*` | 否 | 见 `.env.example` 注释 | Docker 代码沙箱开关 / 镜像 / 限额，仅叠加 `docker-compose.sandbox.yml` 时生效；见 [code-sandbox.md §7](./code-sandbox.md) |
+
+> 完整键名、默认值与注释以 `.env.example` 为准；上表仅列部署时常用项。
 
 ---
 
@@ -55,7 +70,21 @@ cd frontend && npm ci && npm run build && cd ..
 docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --build
 ```
 
-### 3.1 Text-to-SQL 只读账号授权
+### 3.1 Compose 覆盖文件组合
+
+仓库根目录的 compose 文件均以 `docker-compose.yml` 为基础叠加使用，override 文件不能单独启动；按需叠加，可多选（基础文件始终排在最前）：
+
+| Compose 文件 | 用途 | 叠加命令示例 |
+| :--- | :--- | :--- |
+| `docker-compose.yml` | 基础编排（MySQL / Redis / Qdrant / backend / frontend），默认开发密钥可直接启动 | `docker compose up -d --build` |
+| `docker-compose.prebuilt.yml` | 预编译产物构建（切换 `Dockerfile.prebuilt`），适合内存受限服务器本地构建后打包 | `docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --build` |
+| `docker-compose.tracing.yml` | 追加 OTel Collector + Jaeger，开启后端 OTLP 链路导出（详见 [tracing.md](./tracing.md)） | `docker compose -f docker-compose.yml -f docker-compose.tracing.yml up -d --build` |
+| `docker-compose.prod.yml` | 生产强密钥校验、`prod` profile、关闭演示账号（见 §7.1） | `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build` |
+| `docker-compose.sandbox.yml` | 可选 Docker 代码沙箱（默认关闭；挂载宿主 Docker socket 有 root 等价风险，详见 [code-sandbox.md §7](./code-sandbox.md)） | `docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d` |
+
+> 叠加多个 override 时依次追加 `-f`，例如生产 + 追踪：`docker compose -f docker-compose.yml -f docker-compose.tracing.yml -f docker-compose.prod.yml up -d --build`。
+
+### 3.2 Text-to-SQL 只读账号授权
 
 Text-to-SQL 工具装配独立只读连接池与专属 MySQL 账号 `agent_readonly`，仅对白名单 8 张分析/演示表授予 `SELECT`，完整方案见 [**readonly-sql.md**](./readonly-sql.md)。
 
@@ -133,6 +162,8 @@ npm run build
 | **Swagger UI (OpenAPI 3)** | `http://localhost:8083/swagger-ui/index.html` | 支持 Bearer JWT 认证调试全部 REST 接口 |
 | **Prometheus 指标** | `http://localhost:8083/actuator/prometheus` | 暴露 JVM 指标及自定义业务指标（RAG 检索耗时、工具调用计数） |
 | **内置 MCP Server** | `http://localhost:8083/api/mcp-builtin/rpc` | 标准 Streamable HTTP JSON-RPC 2.0 运维工具端点（仅允许本机回环调用） |
+| **Jaeger UI**（仅叠加 `docker-compose.tracing.yml`） | `http://localhost:16686` | 链路追踪瀑布图；OTLP 接收端口 `127.0.0.1:4317`（gRPC）/ `127.0.0.1:4318`（HTTP） |
+| **Qdrant**（仅本机回环） | `http://localhost:6333` | 向量库 HTTP 接口，仅基础中间件调试时访问 |
 
 ---
 
@@ -164,3 +195,60 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 
 - `SPRING_PROFILES_ACTIVE=prod` 与 `ENFORCE_STRONG_SECRETS=true`：启动期校验 JWT/AES 密钥不得为源码内置默认值且长度达标，数据库主账号、Redis、只读账号密码不得为 `AgentDb#2026!` / `AgentRedis#2026!` / `AgentReadOnly#2026!` 等内置弱默认值，命中即拒绝启动。
 - override 同时默认关闭演示管理员账号（`DEMO_ADMIN_ENABLED=false`）；本地开发、CI 与开箱体验仍使用基础 `docker-compose.yml`，保持默认密钥可直接启动。
+
+---
+
+## 8. 运维脚本、一键门禁与国内镜像
+
+### 8.1 一键门禁与部署自检
+
+| 脚本 | 作用 | 用法 |
+| :--- | :--- | :--- |
+| `ops/verify-guards.ps1` | 串行跑契约交叉校验、环境变量/配置一致性校验、可观测配置校验，并对基础及各可选 override 组合做 `docker compose config -q` 静态校验；任一环节非零即非零退出，全过打印 `ALL GUARDS PASSED` | `powershell -ExecutionPolicy Bypass -File ops/verify-guards.ps1` |
+| `ops/scripts/preflight-check.ps1` | 部署前只读自检：工具链可用性、`.env` 必填键非空与弱密码提醒、compose 语法、磁盘剩余空间、本机端口占用；缺工具/缺 `.env` 仅 WARN，存在 FAIL 项才退出 1 | `powershell -ExecutionPolicy Bypass -File ops/scripts/preflight-check.ps1` |
+| `ops/dev.ps1` | 一键开发/运维入口（PowerShell 5.1 / 7 兼容），路径基于脚本自身目录解析，不依赖调用者当前目录 | 见下方参数说明 |
+
+`ops/dev.ps1` 参数：
+
+- `-Action`：`check`（默认，静态自检 + 门禁 + compose 静态校验）/ `test`（默认仅静态 + Node 守护脚本，前后端测试需显式开关）/ `up` / `down` / `restart` / `logs` / `ps` / `config`
+- `-Prod` / `-Tracing` / `-Sandbox`：分别叠加 `docker-compose.prod.yml` / `docker-compose.tracing.yml` / `docker-compose.sandbox.yml`，可组合
+- `-Build`：`up` 时附带 `--build`（默认不自动 pull / build）
+- `-Backend` / `-Frontend` / `-IncludeMaven`：`test` 动作下显式开启后端 Maven / 前端 npm 测试链路
+- `-EnvFile`：显式指定 env 文件；缺省时优先 `.env`，其次 `.env.example`，脚本不读取或打印 `.env` 密钥内容
+
+示例：
+
+```powershell
+# 本地开发完整静态自检（不启动容器、不跑 Maven）
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action check
+
+# 叠加追踪 + 生产编排做一次配置静态校验
+powershell -ExecutionPolicy Bypass -File ops/dev.ps1 -Action config -Tracing -Prod
+```
+
+### 8.2 数据库备份 / 恢复 / 只读账号校验
+
+Shell 脚本适配 Linux 与 Git Bash（Windows），密码一律通过 600 权限临时 cnf 经 `--defaults-extra-file` 传入，不进入命令行参数（避免出现在 `ps` 进程列表），退出时 `trap` 清理宿主机与容器内临时文件。
+
+| 脚本 | 作用 | 用法要点 |
+| :--- | :--- | :--- |
+| `ops/scripts/backup-mysql.sh` | 对 `agent_platform` 做 `mysqldump` 逻辑备份并 gzip 落盘；产物校验非空（<1KB 视为异常）与 gzip 完整性；仅清理匹配 `${DB_NAME}_*.sql.gz` 且超保留期的本脚本产物 | 需提供 `MYSQL_ROOT_PASSWORD`（环境变量或 `--env-file`）；`--backup-dir` / `--retention-days` 可选 |
+| `ops/scripts/restore-mysql.sh` | 把 `.sql.gz` 备份流经 `gunzip -c` 管道进容器内 `mysql` 客户端恢复；**必须同时提供 `--file` 与 `--confirm`**，缺任一参数只打印计划并以退出码 2 退出，不触碰数据库 | 恢复前建议先跑一次备份留存现状；恢复会覆盖目标库现有数据 |
+| `ops/scripts/verify-readonly-user.sh` | 双向断言只读账号最小授权：8 张白名单表可 SELECT、`sys_user` / `ai_model_provider` 与写操作应被拒绝；全部符合预期退出 0，越权或连接失败退出 1，参数错误退出 2 | 密码取 `SQL_READONLY_DB_PASSWORD`（或 `--password`，不建议命令行明文传入） |
+
+### 8.3 国内镜像加速（可选，不改动默认编排与 Dockerfile）
+
+后端镜像构建阶段已在 `Dockerfile` 内置阿里云 Maven 中央仓库与 npmmirror 前端源；下列模板仅用于本机直接 `mvn` / `npm` 构建加速，不影响默认行为：
+
+- **Maven**：`ops/maven-settings-cn.xml` 配置阿里云中央仓库镜像，本机命令行显式指定，不替换全局 `~/.m2/settings.xml`：
+
+  ```bash
+  mvn -s ops/maven-settings-cn.xml -B package -DskipTests
+  ```
+
+- **npm**：复制 `.npmrc.example` 为前端目录下的 `.npmrc` 启用 npmmirror 源：
+
+  ```bash
+  cp .npmrc.example frontend/.npmrc   # Windows: copy .npmrc.example frontend\.npmrc
+  ```
+
