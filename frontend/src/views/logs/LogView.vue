@@ -89,11 +89,13 @@
           <div class="pager">
             <el-pagination
               background
-              layout="total, prev, pager, next"
+              layout="total, sizes, prev, pager, next"
               :total="total"
+              :page-sizes="[10, 20, 50, 100]"
               :page-size="pageSize"
               :current-page="pageNum"
               @current-change="loadLogs"
+              @size-change="onSizeChange"
             />
           </div>
         </el-tab-pane>
@@ -123,7 +125,7 @@
       </el-tabs>
     </div>
 
-    <el-drawer v-model="drawerVisible" title="工具调用审计详情" size="520px">
+    <el-drawer v-model="drawerVisible" title="工具调用审计详情" size="520px" @close="activeRow = null">
       <div v-if="activeRow" class="detail-box">
         <el-descriptions :column="1" border size="small">
           <el-descriptions-item label="工具名">{{ activeRow.toolName }}</el-descriptions-item>
@@ -145,6 +147,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import request from '../../api/request'
+import { extractPage, normalizePageAfterDelete } from '../../utils/pageHelper'
 
 const activeTab = ref('tools')
 const stats = ref({})
@@ -156,6 +159,10 @@ const pageSize = ref(20)
 const total = ref(0)
 const drawerVisible = ref(false)
 const activeRow = ref(null)
+
+let logsSeq = 0
+let statsSeq = 0
+let approvalsSeq = 0
 
 const filters = reactive({
   toolName: '',
@@ -170,15 +177,22 @@ async function refreshAll() {
 }
 
 async function loadApprovals() {
-  approvals.value = (await request.get('/approvals')) || []
+  const seq = ++approvalsSeq
+  const res = await request.get('/approvals')
+  if (seq !== approvalsSeq) return
+  approvals.value = res || []
 }
 
 async function loadStats() {
-  stats.value = (await request.get('/logs/stats')) || {}
+  const seq = ++statsSeq
+  const res = await request.get('/logs/stats')
+  if (seq !== statsSeq) return
+  stats.value = res || {}
 }
 
 async function loadLogs(page = 1) {
-  pageNum.value = page
+  const seq = ++logsSeq
+  pageNum.value = Number.isFinite(Number(page)) && Number(page) >= 1 ? Math.floor(Number(page)) : 1
   loading.value = true
   try {
     const res = await request.get('/logs/tools', {
@@ -190,11 +204,25 @@ async function loadLogs(page = 1) {
         size: pageSize.value,
       },
     })
-    logs.value = res?.records || []
-    total.value = res?.total || 0
+    // 连续翻页 / 刷新时旧响应不得覆盖新列表
+    if (seq !== logsSeq) return
+    const { records, total: resTotal } = extractPage(res)
+    total.value = resTotal
+    // 当前页因过滤条件变化或删空后无数据时，回退到仍有数据的最后一页
+    const back = normalizePageAfterDelete(pageNum.value, pageSize.value, resTotal)
+    if (records.length === 0 && resTotal > 0 && back !== pageNum.value) {
+      loadLogs(back)
+      return
+    }
+    logs.value = records
   } finally {
     loading.value = false
   }
+}
+
+function onSizeChange(size) {
+  pageSize.value = size
+  loadLogs(1)
 }
 
 function openDetail(row) {

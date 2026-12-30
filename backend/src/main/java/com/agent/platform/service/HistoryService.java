@@ -215,7 +215,10 @@ public class HistoryService {
                 pair.put("content", r.getContent() == null ? "" : r.getContent());
                 compact.add(pair);
             }
-            writeCache(sessionId, safeLimit, compact);
+            if (excludeMessageId == null) {
+                // Only complete, un-excluded windows may be cached under the shared `limit` field.
+                writeCache(sessionId, safeLimit, compact);
+            }
         }
 
         compact = applyBudget(compact, safeLimit);

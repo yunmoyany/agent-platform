@@ -126,9 +126,9 @@ Grafana 建议面板：
 - **三类请求 QPS**：`sum by (result) (rate(agent_semantic_cache_requests_total[5m]))`。
 - **缓存收益估算**：命中率 × 检索管道平均耗时（可与 `agent.rag.search.duration` 计时器联动）。
 
-## 9. 与 `KnowledgeBaseService.search` 的接入点说明
+## 9. 与 `KnowledgeBaseService.search` 的接入说明（已接线）
 
-本组件不直接修改 `KnowledgeBaseService.java`（并行分支仍在改动该文件），接入由主协调合并时完成。`search(...)` 当前签名（已核实）：
+`SemanticSearchCache` 已接入 `KnowledgeBaseService.search(...)`，并在知识库删除、文档上传、重试、删除、异步入库收尾（含失败）及卡死恢复时调用 `invalidateKb` 失效缓存；同时保留原 12 参构造器兼容旧测试，生产 Spring 通过 13 参 `@Autowired` 构造器自动注入缓存 Bean。以下为接入契约说明：
 
 ```java
 public List<HybridSearchFusion.FusedHit> search(Long userId, List<Long> kbIds, String query,

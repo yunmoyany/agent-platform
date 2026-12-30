@@ -224,6 +224,7 @@ import { ElMessage } from 'element-plus'
 import request, { getToken, clearAuth, loginRedirectUrl } from '../../api/request'
 import { renderMarkdown } from '../../utils/markdown'
 import { createSseParser } from '../../utils/sseParser'
+import { filterSessionPending, matchApprovalCards } from '../../utils/approvalRestore'
 import { useChatStore } from '../../stores/chat'
 import { useAuthStore } from '../../stores/auth'
 
@@ -352,37 +353,25 @@ async function loadMessages(sessionId) {
 
 /**
  * 恢复当前会话尚未决策的 HITL 审批卡片（B-06，纯前端实现，不改后端）。
- * 后端 GET /approvals 返回最近 50 条，字段：id/sessionId/toolName/toolSource/
+ * 后端 GET /approvals 返回当前用户最近 50 条，字段：id/sessionId/toolName/toolSource/
  * toolParams/status/createdTime…（无 callId 持久化）。
  * 匹配策略：先按 toolName 匹配到含同名工具调用的助手消息；匹配不到则挂到最近一条助手消息。
  */
 async function restorePendingApprovals(sessionId) {
-  let approvals = []
+  const seq = loadSeq
+  let all = []
   try {
-    const all = (await request.get('/approvals')) || []
-    approvals = all.filter((a) => a.status === 'PENDING' && a.sessionId === sessionId)
+    all = (await request.get('/approvals')) || []
   } catch {
     return
   }
+  // 竞态守卫：拉取期间已卸载 / 切会话 / 被更新的加载取代，丢弃旧结果（B-02 / B-06 / B-12）
+  if (isUnmounted || seq !== loadSeq || chatStore.currentSessionId !== sessionId) return
+  const approvals = filterSessionPending(all, sessionId)
   if (!approvals.length) return
-  const assistantMsgs = messages.value.filter((m) => m.role === 'assistant')
-  for (const apr of approvals) {
-    const card = {
-      approvalId: apr.id,
-      callId: null,
-      toolName: apr.toolName,
-      source: apr.toolSource || 'BUILTIN',
-      params: apr.toolParams || '{}',
-      status: 'PENDING',
-      submitting: false,
-    }
-    const target =
-      assistantMsgs.find((m) => m.toolCalls?.some((t) => t.toolName === apr.toolName)) ||
-      assistantMsgs[assistantMsgs.length - 1]
-    if (target) {
-      if (!target.approvals) target.approvals = []
-      target.approvals.push(card)
-    }
+  for (const { card, target } of matchApprovalCards(approvals, messages.value)) {
+    if (!target.approvals) target.approvals = []
+    target.approvals.push(card)
   }
 }
 
@@ -508,7 +497,14 @@ function dispatchStreamEvent(eventName, data, reactiveAiMsg) {
     reactiveAiMsg.totalTokens = data.totalTokens || 0
     reactiveAiMsg.latencyMs = data.latencyMs || 0
   } else if (eventName === 'error') {
+    // 后端 SSE error 事件载荷：{ code: 4090 | 403 | 5001 | 401, message }
+    const code = data?.code
     const msg = data?.message || '模型调用失败'
+    if (code === 401) {
+      // 与 B-04 一致：清本地登录态并跳转登录（带安全回跳）
+      handleStreamUnauthorized()
+      return
+    }
     reactiveAiMsg.content += (reactiveAiMsg.content ? '\n\n' : '') + `> **错误**：${msg}`
   }
   scrollToBottom()
@@ -593,6 +589,11 @@ async function send() {
         if (stale()) continue
         dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
       }
+    }
+    // EOF 兜底：派发最后一个未带尾部空行的完整事件（不产生半截垃圾行）
+    for (const ev of parser.flush()) {
+      if (stale()) continue
+      dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
     }
   } catch (e) {
     if (isUnmounted) return

@@ -5,7 +5,7 @@
 > 实体：[`AiAgentCheckpoint.java`](../backend/src/main/java/com/agent/platform/entity/AiAgentCheckpoint.java) ·
 > Mapper：[`AgentCheckpointMapper.java`](../backend/src/main/java/com/agent/platform/mapper/AgentCheckpointMapper.java) ·
 > Controller：[`AgentCheckpointController.java`](../backend/src/main/java/com/agent/platform/controller/AgentCheckpointController.java) ·
-> 迁移脚本：[`V6__agent_checkpoint.sql`](../backend/src/main/resources/db/migration/V6__agent_checkpoint.sql) ·
+> 迁移脚本：[`V5__agent_checkpoint.sql`](../backend/src/main/resources/db/migration/V5__agent_checkpoint.sql) ·
 > 测试：[`AgentCheckpointServiceTest.java`](../backend/src/test/java/com/agent/platform/service/AgentCheckpointServiceTest.java)、[`AgentCheckpointControllerTest.java`](../backend/src/test/java/com/agent/platform/controller/AgentCheckpointControllerTest.java)
 
 ---
@@ -66,7 +66,7 @@ stateDiagram-v2
 - **参数快照边界**：`params_json` 只存工具入参（如 `{"sql": "..."}`），不存 API Key 等敏感配置；结果摘要截断 4000 字符，错误信息截断 500 字符，原始堆栈只进服务端日志。
 - **定时清扫有界**：`@Scheduled` 每 5 分钟（`app.checkpoint.sweep-interval-ms`）扫描一批（`app.checkpoint.sweep-batch-size`，默认 200）超期的 `WAITING_APPROVAL / APPROVED_PENDING_RESUME` 记录 CAS 为 `EXPIRED`，避免全表大更新。
 
-## 4. 数据表（V6 迁移）
+## 4. 数据表（V5 迁移）
 
 `ai_agent_checkpoint`：
 
@@ -168,3 +168,4 @@ agentCheckpointService.expireIfStale(approvalId);
 - 工具异常落 `RESUME_FAILED`，错误信息截断持久化；
 - 非白名单工具不跟踪；批量清扫两条超期记录；列表 limit 钳制到 100；缺失审批决议为 no-op；
 - Controller 层：列表 / 详情 / 恢复响应结构、409 冲突、404 不存在映射。
+
