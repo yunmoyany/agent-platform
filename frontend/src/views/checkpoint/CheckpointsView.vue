@@ -95,7 +95,7 @@
           <el-descriptions-item label="会话 ID">{{ paramsRow.sessionId ?? '—' }}</el-descriptions-item>
         </el-descriptions>
         <h4>入参 JSON</h4>
-        <pre class="json-pre">{{ formatParamsDetail(paramsRow.paramsJson) || '{}' }}</pre>
+        <pre class="json-pre">{{ previewText(formatParamsDetail(paramsRow.paramsJson)) || '{}' }}</pre>
       </div>
     </el-dialog>
 
@@ -108,7 +108,7 @@
           <el-descriptions-item v-if="activeRow.decisionNote" label="审批备注">{{ activeRow.decisionNote }}</el-descriptions-item>
         </el-descriptions>
         <h4>{{ activeRow.state === 'RESUME_FAILED' ? '错误信息' : '执行结果' }}</h4>
-        <pre class="json-pre">{{ activeRow.state === 'RESUME_FAILED' ? (activeRow.lastError || '无错误信息') : (activeRow.resultText || '无结果') }}</pre>
+        <pre class="json-pre">{{ previewText(activeRow.state === 'RESUME_FAILED' ? (activeRow.lastError || '无错误信息') : (activeRow.resultText || '无结果')) }}</pre>
       </div>
     </el-dialog>
   </div>
@@ -130,6 +130,7 @@ import {
   formatCheckpointTime,
   checkpointDateMs,
 } from '../../utils/checkpointMeta'
+import { safePreview } from '../../utils/sbxViewGuard.mjs'
 
 const POLL_INTERVAL = 5000
 const LIST_LIMIT = 100
@@ -145,6 +146,15 @@ const paramsDialogVisible = ref(false)
 const paramsRow = ref(null)
 const resultDialogVisible = ref(false)
 const activeRow = ref(null)
+
+// 竞态守卫：请求序号 + 卸载标志；旧筛选 / 卸载后的慢响应不得覆盖当前列表
+let listSeq = 0
+let disposed = false
+
+/** 展示层安全预览：截断超长文本，避免切断 emoji 代理对。 */
+function previewText(v) {
+  return safePreview(v ?? '').text
+}
 
 function shortKey(key) {
   if (!key) return '—'
@@ -192,20 +202,24 @@ function startPolling() {
 }
 
 async function loadList() {
+  const seq = ++listSeq
+  const targetState = activeState.value
   loading.value = true
   try {
     const res = await request.get('/checkpoints', {
       params: {
-        state: activeState.value || undefined,
+        state: targetState || undefined,
         limit: LIST_LIMIT,
       },
     })
+    // 响应返回前若已切换筛选 / 卸载 / 被更新的加载取代，丢弃旧结果
+    if (disposed || seq !== listSeq || activeState.value !== targetState) return
     rows.value = Array.isArray(res) ? res : res?.data || []
   } catch {
     // 错误提示由 request.js 拦截器统一弹出，这里保留上一次列表
   } finally {
     loading.value = false
-    startPolling()
+    if (!disposed) startPolling()
   }
 }
 
@@ -229,6 +243,8 @@ function openResult(row) {
 }
 
 async function resumeRow(row) {
+  // 恢复请求飞行中拒绝重复触发，避免并发恢复与响应乱序
+  if (resumingKey.value) return
   try {
     await ElMessageBox.confirm(
       '该只读工具将立即执行，且通过数据库 CAS 认领保证同一工具最多执行一次，操作不可撤销。是否继续？',
@@ -241,7 +257,7 @@ async function resumeRow(row) {
   }
   resumingKey.value = row.checkpointKey
   try {
-    const res = await request.post(`/checkpoints/${row.checkpointKey}/resume`)
+    const res = await request.post(`/checkpoints/${encodeURIComponent(row.checkpointKey)}/resume`)
     ElMessage.success(res?.result || '恢复执行完成')
     await loadList()
   } catch {
@@ -269,6 +285,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
   stopPolling()
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
