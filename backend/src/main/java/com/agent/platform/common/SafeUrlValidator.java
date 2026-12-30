@@ -44,26 +44,26 @@ public final class SafeUrlValidator {
 
     public static void validateOutboundUrl(String rawUrl, boolean allowLocalOllama, boolean allowBuiltinMcp) {
         if (rawUrl == null || rawUrl.isBlank()) {
-            throw new IllegalArgumentException("目标 URL 不能为空");
+            throw new UnsafeUrlException("目标 URL 不能为空");
         }
         URI uri;
         try {
             uri = URI.create(rawUrl.trim());
         } catch (Exception e) {
-            throw new IllegalArgumentException("URL 格式非法: " + e.getMessage());
+            throw new UnsafeUrlException("URL 格式非法，请输入合法的 http 或 https 地址", e);
         }
 
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (!"http".equals(scheme) && !"https".equals(scheme)) {
-            throw new IllegalArgumentException("仅允许 http / https 协议，已拦截: " + scheme);
+            throw new UnsafeUrlException("仅允许 http / https 协议");
         }
         if (uri.getUserInfo() != null && !uri.getUserInfo().isBlank()) {
-            throw new IllegalArgumentException("禁止在 URL 中内嵌认证凭据");
+            throw new UnsafeUrlException("禁止在 URL 中内嵌认证凭据");
         }
 
         String host = uri.getHost();
         if (host == null || host.isBlank()) {
-            throw new IllegalArgumentException("URL 缺少合法主机名");
+            throw new UnsafeUrlException("URL 缺少合法主机名");
         }
         String lowerHost = host.toLowerCase(Locale.ROOT);
         if (lowerHost.startsWith("[") && lowerHost.endsWith("]")) {
@@ -71,7 +71,7 @@ public final class SafeUrlValidator {
         }
 
         if (BLOCKED_HOSTNAMES.contains(lowerHost) || lowerHost.endsWith(".internal") && !"host.docker.internal".equals(lowerHost)) {
-            throw new IllegalArgumentException("禁止访问内部基础设施或云元数据地址: " + host);
+            throw new UnsafeUrlException("目标地址属于受限或内部基础设施域名，禁止访问");
         }
 
         // Narrow exemption 1: Platform built-in loopback MCP server
@@ -89,11 +89,11 @@ public final class SafeUrlValidator {
             if (port == 11434 || port == -1) {
                 return;
             }
-            throw new IllegalArgumentException("本地 Ollama 仅允许访问默认端口 11434，已拦截端口: " + port);
+            throw new UnsafeUrlException("本地 Ollama 仅允许访问默认端口 11434");
         }
 
         if ("host.docker.internal".equals(lowerHost) || "localhost".equals(lowerHost)) {
-            throw new IllegalArgumentException("禁止访问本机或宿主机内网地址: " + host);
+            throw new UnsafeUrlException("禁止访问本机或宿主机内部地址");
         }
 
         // Resolve DNS and inspect all returned IP addresses to defend against private IP & cloud IMDS access.
@@ -102,15 +102,17 @@ public final class SafeUrlValidator {
             InetAddress[] addresses = resolveAndValidate(lowerHost);
             for (InetAddress addr : addresses) {
                 if (isForbiddenAddress(addr)) {
-                    throw new IllegalArgumentException("检测到内网 / 回环 / 元数据 IP 地址，已拦截 SSRF 请求: " + host);
+                    throw new UnsafeUrlException("检测到内网 / 回环 / 元数据 IP 地址，已拦截 SSRF 请求");
                 }
             }
-        } catch (IllegalArgumentException iae) {
+        } catch (UnsafeUrlException iae) {
             throw iae;
+        } catch (IllegalArgumentException iae) {
+            throw new UnsafeUrlException("目标地址属于受限网段，禁止访问", iae);
         } catch (UnknownHostException e) {
-            throw new IllegalArgumentException("目标主机名无法解析，已按安全策略拒绝: " + host);
+            throw new UnsafeUrlException("目标主机名无法解析，请检查域名是否正确", e);
         } catch (Exception e) {
-            throw new IllegalArgumentException("目标地址校验失败，已按安全策略拒绝: " + host);
+            throw new UnsafeUrlException("目标地址校验失败，已按安全策略拒绝", e);
         }
     }
 
@@ -119,7 +121,7 @@ public final class SafeUrlValidator {
      * Exposed so a caller that can pin the resolved IP at connection time can mitigate DNS rebinding.
      *
      * @throws UnknownHostException if the host cannot be resolved
-     * @throws IllegalArgumentException if the host is a forbidden IP literal
+     * @throws IllegalArgumentException if the host is a forbidden IP literal (message never echoes host)
      */
     public static InetAddress[] resolveAndValidate(String host) throws UnknownHostException {
         // 1. Recognize a numeric IP literal (dotted decimal, decimal integer, hex, octal) without DNS.
@@ -127,14 +129,14 @@ public final class SafeUrlValidator {
         if (literal != null) {
             InetAddress addr = InetAddress.getByAddress(literal);
             if (isForbiddenAddress(addr)) {
-                throw new IllegalArgumentException("检测到内网 / 回环 / 元数据 IP 地址，已拦截 SSRF 请求: " + host);
+                throw new UnsafeUrlException("检测到内网 / 回环 / 元数据 IP 地址，已拦截 SSRF 请求");
             }
             return new InetAddress[]{addr};
         }
         InetAddress[] addresses = InetAddress.getAllByName(host);
         for (InetAddress addr : addresses) {
             if (isForbiddenAddress(addr)) {
-                throw new IllegalArgumentException("检测到内网 / 回环 / 元数据 IP 地址，已拦截 SSRF 请求: " + host);
+                throw new UnsafeUrlException("检测到内网 / 回环 / 元数据 IP 地址，已拦截 SSRF 请求");
             }
         }
         return addresses;
