@@ -12,6 +12,8 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.*;
 
 /**
@@ -39,7 +41,7 @@ public class BuiltinMcpController {
     @PostMapping("/rpc")
     public Map<String, Object> handleRpc(@RequestBody Map<String, Object> req, HttpServletRequest httpRequest) {
         String remoteAddr = httpRequest == null ? "" : httpRequest.getRemoteAddr();
-        if (!"127.0.0.1".equals(remoteAddr) && !"0:0:0:0:0:0:0:1".equals(remoteAddr) && !"::1".equals(remoteAddr)) {
+        if (!isLoopback(remoteAddr)) {
             throw new BusinessException(ErrorCode.FORBIDDEN, "内置运维 MCP 仅允许本机回环调用");
         }
         Object id = req.get("id");
@@ -110,5 +112,24 @@ public class BuiltinMcpController {
                     r.get("id"), r.get("name"), r.get("doc_count"), r.get("total_chunks")));
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * Loopback check that covers IPv4 (`127.0.0.1`), IPv6 (`::1`), and IPv4-mapped IPv6
+     * (`::ffff:127.0.0.1`) instead of relying on brittle string equality.
+     */
+    private static boolean isLoopback(String addr) {
+        if (addr == null || addr.isBlank()) return false;
+        try {
+            InetAddress inet = InetAddress.getByName(addr);
+            if (inet.isLoopbackAddress()) return true;
+            byte[] b = inet.getAddress();
+            if (b.length == 16 && b[10] == (byte) 0xFF && b[11] == (byte) 0xFF) {
+                return b[12] == 127;
+            }
+            return false;
+        } catch (UnknownHostException e) {
+            return false;
+        }
     }
 }

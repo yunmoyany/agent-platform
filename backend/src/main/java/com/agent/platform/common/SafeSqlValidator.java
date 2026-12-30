@@ -161,7 +161,11 @@ public final class SafeSqlValidator {
             @Override
             public <S> Void visit(Function function, S context) {
                 if (function.getName() != null) {
-                    String fn = stripQuotes(function.getName()).toLowerCase(Locale.ROOT);
+                    String raw = stripQuotes(function.getName());
+                    // Strip schema/qualifier prefix (e.g. `mysql.sleep` -> `sleep`) so the blocklist
+                    // cannot be evaded by qualifying the function name.
+                    int dot = raw.lastIndexOf('.');
+                    String fn = (dot >= 0 ? raw.substring(dot + 1) : raw).toLowerCase(Locale.ROOT);
                     if (FORBIDDEN_FUNCTIONS.contains(fn)) {
                         throw new IllegalArgumentException("检测到禁止的高危函数: " + function.getName());
                     }
@@ -196,8 +200,12 @@ public final class SafeSqlValidator {
             injectTenantPredicate(ps, cteNames, tenantUserId, requireTenantForScopedTables);
         }
 
-        // 6. Enforce safe LIMIT (<= 50) and OFFSET (<= 1000) directly on the AST
+        // 6. Enforce safe LIMIT (<= 50) and OFFSET (<= 1000) directly on the AST, both on the
+        // top-level statement and on every nested PlainSelect (derived tables, JOIN/IN/EXISTS subqueries).
         enforceAstLimitAndOffset(select);
+        for (PlainSelect ps : visitedPlainSelects) {
+            enforceAstLimitAndOffset(ps);
+        }
         return select.toString();
     }
 
@@ -276,6 +284,39 @@ public final class SafeSqlValidator {
                 safeLimit.setOffset(ov);
             }
             select.setLimit(safeLimit);
+        }
+    }
+
+    /**
+     * Applies the same LIMIT/OFFSET caps to a nested PlainSelect (derived table, subquery).
+     * Unlike the top-level statement, a missing LIMIT is left as-is (the outer row cap already
+     * bounds the result set); an explicit oversized OFFSET is rejected and an oversized row count
+     * is clamped to {@link #MAX_ROWS}.
+     */
+    private static void enforceAstLimitAndOffset(PlainSelect ps) {
+        Offset offset = ps.getOffset();
+        if (offset != null && offset.getOffset() instanceof LongValue lv && lv.getValue() > MAX_OFFSET) {
+            throw new IllegalArgumentException("分页偏移量 OFFSET 不允许超过 " + MAX_OFFSET);
+        }
+
+        Limit limit = ps.getLimit();
+        if (limit == null) {
+            return;
+        }
+        if (limit.getOffset() instanceof LongValue ov && ov.getValue() > MAX_OFFSET) {
+            throw new IllegalArgumentException("分页偏移量 OFFSET 不允许超过 " + MAX_OFFSET);
+        }
+        Expression rowCount = limit.getRowCount();
+        if (rowCount instanceof LongValue lv) {
+            if (lv.getValue() > MAX_ROWS) {
+                limit.setRowCount(new LongValue(MAX_ROWS));
+            }
+        } else {
+            Limit safeLimit = new Limit().withRowCount(new LongValue(MAX_ROWS));
+            if (limit.getOffset() instanceof LongValue ov && ov.getValue() >= 0) {
+                safeLimit.setOffset(ov);
+            }
+            ps.setLimit(safeLimit);
         }
     }
 

@@ -6,6 +6,7 @@ import com.agent.platform.common.Result;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
@@ -31,6 +32,10 @@ public class SecurityConfig {
     private final JwtAuthFilter jwtAuthFilter;
     private final RateLimitFilter rateLimitFilter;
     private final ObjectMapper objectMapper;
+
+    /** Comma-separated allowed CORS origins (no wildcard; credentials are sent via Authorization header). */
+    @Value("${app.security.cors-allowed-origins:http://localhost:8080,http://localhost:5175,http://127.0.0.1:8080,http://127.0.0.1:5175}")
+    private String corsAllowedOrigins = "http://localhost:8080,http://localhost:5175,http://127.0.0.1:8080,http://127.0.0.1:5175";
 
     public SecurityConfig(JwtAuthFilter jwtAuthFilter,
                           RateLimitFilter rateLimitFilter,
@@ -73,8 +78,10 @@ public class SecurityConfig {
 
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
+        List<String> origins = List.of(corsAllowedOrigins.split(",")).stream()
+                .map(String::trim).filter(s -> !s.isEmpty()).toList();
         CorsConfiguration cfg = new CorsConfiguration();
-        cfg.setAllowedOriginPatterns(List.of("*"));
+        cfg.setAllowedOrigins(origins);
         cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
         cfg.setAllowedHeaders(List.of("*"));
         cfg.setExposedHeaders(List.of("X-Trace-Id"));

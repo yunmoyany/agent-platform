@@ -53,6 +53,14 @@ public class BootstrapDataInitializer implements ApplicationRunner {
     @Value("${app.bootstrap.dashscope-chat-api-key:}")
     private String dashscopeChatApiKey;
 
+    /** Master switch for seeding the demo admin account (set false in production). */
+    @Value("${app.bootstrap.demo-admin-enabled:true}")
+    private boolean demoAdminEnabled = true;
+
+    /** Initial admin password injected via config/env; empty means fall back to the default demo password. */
+    @Value("${app.bootstrap.admin-initial-password:}")
+    private String adminInitialPassword;
+
     public BootstrapDataInitializer(UserMapper userMapper,
                                     ModelProviderMapper providerMapper,
                                     AgentMapper agentMapper,
@@ -81,13 +89,23 @@ public class BootstrapDataInitializer implements ApplicationRunner {
     private SysUser ensureDemoAdmin() {
         SysUser admin = userMapper.selectOne(Wrappers.<SysUser>lambdaQuery().eq(SysUser::getUsername, "admin"));
         if (admin == null) {
+            if (!demoAdminEnabled) {
+                throw new IllegalStateException("演示管理员账号播种已禁用（app.bootstrap.demo-admin-enabled=false），但数据库中不存在 admin 用户");
+            }
+            String initialPassword = (adminInitialPassword == null || adminInitialPassword.isBlank())
+                    ? "admin123" : adminInitialPassword;
             admin = new SysUser();
             admin.setUsername("admin");
-            admin.setPasswordHash(passwordEncoder.encode("admin123"));
+            admin.setPasswordHash(passwordEncoder.encode(initialPassword));
             admin.setNickname("平台管理员");
             admin.setRole("ADMIN");
             userMapper.insert(admin);
-            log.info("Bootstrapped default demo user: admin / admin123");
+            if (initialPassword.equals("admin123")) {
+                log.warn("【安全告警】使用默认演示密码 admin123 播种管理员账号；生产环境请通过 ADMIN_INITIAL_PASSWORD / "
+                        + "app.bootstrap.admin-initial-password 注入强密码，并关闭 app.bootstrap.demo-admin-enabled");
+            } else {
+                log.info("Bootstrapped admin user with configured initial password");
+            }
         }
         return admin;
     }

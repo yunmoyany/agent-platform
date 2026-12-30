@@ -3,8 +3,10 @@ package com.agent.platform.common;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -12,6 +14,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
+import java.sql.SQLException;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -36,12 +39,38 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ConstraintViolationException.class)
     public ResponseEntity<Result<Void>> handleConstraint(ConstraintViolationException ex) {
-        return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, ex.getMessage()));
+        // Detailed violation message (field names, constraints) stays in the server log only.
+        log.warn("Constraint violation: {}", ex.getMessage());
+        return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, "请求参数校验未通过"));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Result<Void>> handleIllegalArg(IllegalArgumentException ex) {
-        return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, ex.getMessage()));
+        // Covers SafeSqlValidator / URL validator guards; the raw message may contain table names,
+        // allowed lists, or internal endpoints, so it is logged but not echoed to the client.
+        log.warn("Illegal argument rejected: {}", ex.getMessage());
+        return ResponseEntity.badRequest().body(Result.fail(ErrorCode.BAD_REQUEST, "请求参数不被允许或存在安全约束"));
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ResponseEntity<Result<Void>> handleDataIntegrity(DataIntegrityViolationException ex) {
+        log.warn("Data integrity violation: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(Result.fail(ErrorCode.CONFLICT, "数据操作失败或约束冲突，请检查后重试"));
+    }
+
+    @ExceptionHandler(BadSqlGrammarException.class)
+    public ResponseEntity<Result<Void>> handleBadSqlGrammar(BadSqlGrammarException ex) {
+        log.error("Bad SQL grammar: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(Result.fail(ErrorCode.INTERNAL_ERROR, "查询语句不被允许或执行失败"));
+    }
+
+    @ExceptionHandler(SQLException.class)
+    public ResponseEntity<Result<Void>> handleSqlException(SQLException ex) {
+        log.error("SQL exception: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(Result.fail(ErrorCode.INTERNAL_ERROR, "数据操作执行失败，请稍后重试"));
     }
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
