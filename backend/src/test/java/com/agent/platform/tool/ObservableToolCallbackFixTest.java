@@ -7,6 +7,9 @@ import com.agent.platform.mapper.ApprovalRequestMapper;
 import com.agent.platform.service.HitlApprovalService;
 import com.agent.platform.service.ToolLogService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.tool.ToolCallback;
@@ -34,6 +37,7 @@ class ObservableToolCallbackFixTest {
 
     @BeforeAll
     static void init() {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new Configuration(), ""), AiApprovalRequest.class);
     }
 
     private ToolExecutionContext newCtx() {

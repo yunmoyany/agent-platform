@@ -59,7 +59,7 @@
   3. 验证授权：`SHOW GRANTS FOR 'agent_readonly'@'%';` 应仅列出 8 张白名单表的 `SELECT`。
 - **语义检索缓存组件**（详见 [**docs/semantic-cache.md**](./docs/semantic-cache.md)）：独立 Spring Bean，已接入检索主链路——`KnowledgeBaseService.search()` 先 `lookup` 命中短路、真实检索完成后 `put` 回写；支持精确文本短路 + 向量余弦相似度匹配（默认阈值 `0.96`、TTL 600s）；按 `userId / kbIds / topK / scoreThreshold / mode` 分桶做租户硬隔离，Caffeine 有界容量 + TTL 过期，Embedding 异常一律降级为 miss 放行主流程；知识库删除、文档上传 / 删除 / 重试、异步入库收尾（含失败）与卡死恢复等变更点均已接入 `invalidateKb` 失效闭环；指标 `agent_semantic_cache_requests_total`（`result=hit/miss/bypass`），配置项前缀 `app.semantic-cache.*`（`enabled / ttl-seconds / similarity-threshold / max-entries / max-per-scope / cache-empty-results`）。
 - **OpenTelemetry 分布式追踪**（详见 [**docs/tracing.md**](./docs/tracing.md)）：基于 Micrometer `ObservationRegistry` + `micrometer-tracing-bridge-otel` + OTLP exporter，AOP 切面零侵入埋点 `agent.chat.turn` / `rag.search` / `llm.embedding` / `rag.rerank` / `llm.client.build` 等 Span；`TracingContextConfig` 为 `ragIngestionExecutor` / `ragRetrievalExecutor` 注入 TaskDecorator，跨线程池快照并还原 MDC 与父 `Observation`，避免 traceId 串号；`TraceIdFilter` 桥接活跃 spanId 且不破坏原 16 位 traceId header 契约。OTLP 导出器默认关闭（`OTLP_TRACING_ENABLED=false`），按需用 `docker compose -f docker-compose.yml -f docker-compose.tracing.yml up -d --build` 拉起 Collector + Jaeger（UI `http://localhost:16686`），日志 pattern 带 `[%X{traceId:-},%X{spanId:-}]`。
-- **长周期 Agent Checkpoint 状态机**（详见 [**docs/agent-checkpoint.md**](./docs/agent-checkpoint.md)）：7 态持久化状态机（`WAITING_APPROVAL / APPROVED_PENDING_RESUME / REJECTED / EXPIRED / RESUMING / RESUMED / RESUME_FAILED`）落库 `ai_agent_checkpoint`（Flyway V5 迁移）；`POST /api/checkpoints/{key}/resume` 一次性 CAS 认领防重复执行，仅放行 7 个白名单纯只读内置工具；前端 `/checkpoints`「Checkpoint 恢复中心」页面与菜单已合入。**HITL 主流程自动落 checkpoint 的钩子（创建审批 / 决议回调 / 超时清扫）正在合入最后接线**；当前审批通过后可在恢复中心手动触发恢复，下一步为长流自动断点续传（尚不支持跨进程流式恢复）。
+- **长周期 Agent Checkpoint 状态机**（详见 [**docs/agent-checkpoint.md**](./docs/agent-checkpoint.md)）：7 态持久化状态机（`WAITING_APPROVAL / APPROVED_PENDING_RESUME / REJECTED / EXPIRED / RESUMING / RESUMED / RESUME_FAILED`）落库 `ai_agent_checkpoint`（Flyway V5 迁移）；`POST /api/checkpoints/{key}/resume` 一次性 CAS 认领防重复执行，仅放行 7 个白名单纯只读内置工具；前端 `/checkpoints`「Checkpoint 恢复中心」页面与菜单已合入。**HITL 主流程自动落 checkpoint 的钩子（创建审批 / 决议回调 / 超时对账清扫）已全自动接入（非阻断 try/catch 兜底）**，超期 `RESUMING`（10 分钟）由清扫器 CAS 终结为 `RESUME_FAILED` 防止重复执行；当前也可在恢复中心手动触发恢复，下一步为长流自动断点续传（尚不支持跨进程流式恢复）。
 
 ---
 
@@ -173,7 +173,7 @@ agent-platform/
 │   │   │                                   # RagEvalService / McpClientService / HistoryService / ToolLogService (SQL 下推) / SemanticSearchCache /
 │   │   │                                   # AgentCheckpointService (7 态 CAS 认领) / observability/AgentTracingAspect (OTel 埋点切面)
 │   │   └── tool/                           # AgentTools (只读事务 SQL) / ObservableToolCallback / ToolContextHolder / ToolExecutionContext
-│   ├── src/main/resources/db/migration/    # Flyway V1–V5 增量迁移脚本（15 张表：V4 覆盖索引 + V5 Checkpoint 状态机表）
+│   ├── src/main/resources/db/migration/    # Flyway V1–V5 增量迁移脚本（16 张表：V4 覆盖索引 + V5 Checkpoint 状态机表）
 │   └── src/test/java/                      # 86 项 JUnit 5 + MockMvc 集成与回归测试（Single-Flight / 熔断 / AST 多租户 / 分级 Lua 限流 / 分布式 HITL /
 │                                            # 只读账号授权 / 语义缓存 / SSRF / Log Forging / repro 对抗复现 / repro2 边界 / 并发压测 / schema 守护）
 ├── frontend/                               # Vue 3.5 + Vite 6 前端工作台
@@ -240,7 +240,7 @@ cd frontend && npm ci && npm test && npm run test:unit && npm run build
 
 ## 演进路线（Next Horizon）
 
-- **长周期 Agent Checkpoint 状态机**（✅ 状态机 / REST / 前端恢复中心已落地，HITL 自动落库钩子收尾中）：7 态持久化状态机 + 一次性 CAS 认领恢复白名单只读工具，已落 `ai_agent_checkpoint` 表（V5 迁移）；`createWaitingApproval` / `onApprovalResolved` / `expireIfStale` 三处 HITL 主流程钩子正在合入最后接线，接入后审批通过即可自动落库并在恢复中心续传。下一步为长流自动断点续传（尚不支持跨进程流式恢复），见 [**docs/agent-checkpoint.md**](./docs/agent-checkpoint.md)。
+- **长周期 Agent Checkpoint 状态机**（✅ 状态机 / REST / 前端恢复中心已落地，HITL 自动落库钩子已接入）：7 态持久化状态机 + 一次性 CAS 认领恢复白名单只读工具，已落 `ai_agent_checkpoint` 表（V5 迁移）；`createWaitingApproval` / `onApprovalResolved` / `expireIfStale` 三处 HITL 主流程钩子已全部接入主干，审批通过/决议/超时自动同步 Checkpoint 状态机，可在恢复中心续传。下一步为长流自动断点续传（尚不支持跨进程流式恢复），见 [**docs/agent-checkpoint.md**](./docs/agent-checkpoint.md)。
 - **数据库账号级权限分离**（✅ 已完成）：在应用层 AST 只读校验与只读事务之外，为 Text-to-SQL 装配仅具 8 张白名单表 `SELECT` 权限的专属只读账号与独立连接池，见 [**docs/readonly-sql.md**](./docs/readonly-sql.md)。
 - **语义检索缓存**（✅ 已接入检索主链路与失效闭环）：本地内存语义缓存（分桶租户隔离 + 余弦相似度匹配，默认阈值 0.96 / TTL 600s）已在 `KnowledgeBaseService.search` 命中短路并在知识库 / 文档变更点失效，Embedding 异常降级 miss 放行，见 [**docs/semantic-cache.md**](./docs/semantic-cache.md)。
 - **OpenTelemetry 分布式追踪**（✅ 已完成，默认关闭按需开启）：Micrometer `ObservationRegistry` + OTel 桥接 + OTLP exporter，AOP 切面埋点对话 / 检索 / 向量化 / 精排 / 客户端构建 Span，线程池 MDC 与父 `Observation` 跨线程传播；叠加 `docker-compose.tracing.yml` 即可在 Jaeger 查看前端 → 后端 → 模型 / Qdrant 耗时瀑布图，见 [**docs/tracing.md**](./docs/tracing.md)。

@@ -150,7 +150,7 @@ flowchart LR
 
 ## 5. 数据库设计概览（Flyway V1–V5）
 
-全部表结构与覆盖索引由 Flyway 增量脚本管理（`backend/src/main/resources/db/migration/`），共 **15 张表 + V4 联合覆盖索引 + V5 Checkpoint 状态机表**：
+全部表结构与覆盖索引由 Flyway 增量脚本管理（`backend/src/main/resources/db/migration/`），共 **16 张表 + V4 联合覆盖索引 + V5 Checkpoint 状态机表**：
 
 - **认证与模型扩展**：`sys_user`、`ai_model_provider`、`ai_mcp_server`
 - **智能体与多轮对话**：`ai_agent`（含 `approval_tools_json`）、`ai_session`、`ai_message`（持久化 `tool_calls_json`、`citations_json`、Token 用量与耗时；V4 覆盖索引 `idx_msg_user_role_tokens` 支撑零 `LONGTEXT` 回表聚合）
@@ -196,4 +196,4 @@ stateDiagram-v2
 - **只读工具白名单**：`RESUMABLE_TOOLS` 仅含 `executeReadOnlySql`、`calculate`、`queryCityInfo`、`getWeather`、`webSearch`、`getCurrentTime`、`inspectAnalyticsTables`；写工具 / MCP 工具不进 checkpoint（`createWaitingApproval` 返回 `null`）。
 - **归属隔离与线程清理**：查询按 `user_id + checkpoint_key` 定位，他人 / 不存在记录抛 `NOT_FOUND`；恢复执行期间 `ToolContextHolder.bind(userId)` 绑定租户，`finally` 清理；定时清扫每 5 分钟批量将超期记录 CAS 为 `EXPIRED`。
 - **HTTP 接口**：`GET /api/checkpoints?state=&limit=` 列表、`GET /api/checkpoints/{key}` 详情、`POST /api/checkpoints/{key}/resume` 恢复（重复恢复返回 409）；前端 `/checkpoints`「Checkpoint 恢复中心」页面与菜单已合入。
-- **接线状态（如实说明）**：状态机、Service、REST 接口与前端恢复中心已落地；`HitlApprovalService` 内 `createWaitingApproval` / `onApprovalResolved` / `expireIfStale` 三处 HITL 主流程钩子正在合入最后接线，接入后审批通过即可自动落库并在恢复中心续传；当前可在恢复中心手动触发白名单只读工具恢复，下一步为长流自动断点续传（尚不支持跨进程流式恢复）。详见 [agent-checkpoint.md](./agent-checkpoint.md)。
+- **接线状态（如实说明）**：状态机、Service、REST 接口与前端恢复中心已落地；`HitlApprovalService` 内 `createWaitingApproval` / `onApprovalResolved` / `expireIfStale` 三处 HITL 主流程钩子已全部接入（含超时与 Pub/Sub/DB 对账终态同步，异常仅 warn 不阻断审批主流程），超期 `RESUMING`（10 分钟）CAS 清扫为 `RESUME_FAILED` 保证 at-most-once；当前也可在恢复中心手动触发白名单只读工具恢复，下一步为长流自动断点续传（尚不支持跨进程流式恢复）。详见 [agent-checkpoint.md](./agent-checkpoint.md)。
