@@ -78,8 +78,13 @@ public class SecurityConfig {
 
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
+        // Credentials are sent via the Authorization header, so a wildcard origin must never be
+        // reflected together with allowCredentials=true. Any "*" entry coming from misconfigured
+        // env is dropped defensively instead of being registered as a wildcard origin.
         List<String> origins = List.of(corsAllowedOrigins.split(",")).stream()
-                .map(String::trim).filter(s -> !s.isEmpty()).toList();
+                .map(String::trim)
+                .filter(s -> !s.isEmpty() && !"*".equals(s))
+                .toList();
         CorsConfiguration cfg = new CorsConfiguration();
         cfg.setAllowedOrigins(origins);
         cfg.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));

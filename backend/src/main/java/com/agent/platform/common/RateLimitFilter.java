@@ -267,9 +267,19 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     private static boolean isIpLiteral(String value) {
         if (value == null || value.isBlank()) return false;
-        if (value.contains(":")) return true; // JVM parses IPv6 literals without DNS
-        if (value.contains(".")) {
-            String[] parts = value.split("\\.");
+        String trimmed = value.trim();
+        if (trimmed.contains(":")) {
+            // Real IPv6 literal: the JVM parses numeric literals without DNS lookup; a malformed
+            // token (e.g. "evil:garbage") fails UnknownHostException and must NOT become a bucket key.
+            try {
+                InetAddress.getByName(trimmed);
+                return true;
+            } catch (UnknownHostException e) {
+                return false;
+            }
+        }
+        if (trimmed.contains(".")) {
+            String[] parts = trimmed.split("\\.");
             if (parts.length != 4) return false;
             for (String p : parts) {
                 try {
@@ -281,7 +291,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
             }
             return true;
         }
-        return SafeUrlValidator.parseNumericIpv4(value) != null;
+        return SafeUrlValidator.parseNumericIpv4(trimmed) != null;
     }
 
     /**
