@@ -1,19 +1,22 @@
 package com.agent.platform.service;
 
+import com.agent.platform.config.SemanticCacheProperties;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -40,6 +43,11 @@ import java.util.Optional;
  * cosine similarity against stored query vectors; the best match above
  * {@code similarity-threshold} wins.
  *
+ * <p><b>Per-KB overrides</b> (see {@link SemanticCacheProperties#getKbOverrides()}): a high
+ * real-time KB can be switched off, given a shorter TTL, or a stricter similarity threshold.
+ * For a multi-KB query the conservative rules apply: any KB with {@code enabled=false} bypasses the
+ * whole query; TTL takes the minimum across overrides; the threshold takes the maximum (strictest).
+ *
  * <p><b>Safety boundary</b>: cached {@link HybridSearchFusion.FusedHit} objects are stored as
  * defensive copies; original RRF / display scores are preserved untouched (the cache similarity
  * score is kept separate and never written back into the hits).
@@ -52,6 +60,8 @@ import java.util.Optional;
  *   <li>{@code app.semantic-cache.max-entries} — default {@code 2000} (total cached query vectors)</li>
  *   <li>{@code app.semantic-cache.max-per-scope} — default {@code 32} entries per isolation bucket</li>
  *   <li>{@code app.semantic-cache.cache-empty-results} — default {@code true}</li>
+ *   <li>{@code app.semantic-cache.kb-overrides.<kbId>} — per-KB {@code enabled} / {@code ttl-seconds}
+ *       / {@code similarity-threshold} overrides</li>
  * </ul>
  */
 @Slf4j
@@ -65,29 +75,80 @@ public class SemanticSearchCache {
     private final boolean cacheEmptyResults;
     private final int maxEntries;
     private final int maxPerScope;
+    private final long globalTtlSeconds;
+    private final Map<Long, SemanticCacheProperties.KbOverride> kbOverrides;
 
     private final Cache<ScopeKey, List<SemanticEntry>> cache;
 
+    /**
+     * Spring-injected constructor. Binds global settings and per-KB overrides from
+     * {@link SemanticCacheProperties}.
+     */
+    @Autowired
     public SemanticSearchCache(QwenEmbeddingService embeddingService,
                                @Autowired(required = false) MeterRegistry meterRegistry,
-                               @Value("${app.semantic-cache.enabled:true}") boolean enabled,
-                               @Value("${app.semantic-cache.ttl-seconds:600}") long ttlSeconds,
-                               @Value("${app.semantic-cache.similarity-threshold:0.96}") double similarityThreshold,
-                               @Value("${app.semantic-cache.max-entries:2000}") int maxEntries,
-                               @Value("${app.semantic-cache.max-per-scope:32}") int maxPerScope,
-                               @Value("${app.semantic-cache.cache-empty-results:true}") boolean cacheEmptyResults) {
+                               SemanticCacheProperties properties) {
         this.embeddingService = embeddingService;
         this.meterRegistry = meterRegistry != null ? meterRegistry : new SimpleMeterRegistry();
-        this.enabled = enabled;
-        this.similarityThreshold = similarityThreshold;
-        this.cacheEmptyResults = cacheEmptyResults;
-        this.maxEntries = Math.max(1, maxEntries);
-        this.maxPerScope = Math.max(1, maxPerScope);
-        long ttl = Math.max(1, ttlSeconds);
-        this.cache = Caffeine.newBuilder()
-                .maximumWeight(this.maxEntries)
+        this.enabled = properties.isEnabled();
+        this.similarityThreshold = properties.getSimilarityThreshold();
+        this.cacheEmptyResults = properties.isCacheEmptyResults();
+        this.maxEntries = Math.max(1, properties.getMaxEntries());
+        this.maxPerScope = Math.max(1, properties.getMaxPerScope());
+        this.globalTtlSeconds = Math.max(1, properties.getTtlSeconds());
+        this.kbOverrides = properties.getKbOverrides() == null ? Map.of() : properties.getKbOverrides();
+        this.cache = buildCache();
+    }
+
+    /**
+     * Legacy test / programmatic constructor: identical to the previous global-only behavior, with
+     * no per-KB overrides. Kept so existing unit and wiring tests construct the cache unchanged.
+     */
+    public SemanticSearchCache(QwenEmbeddingService embeddingService,
+                               @Autowired(required = false) MeterRegistry meterRegistry,
+                               boolean enabled, long ttlSeconds, double similarityThreshold,
+                               int maxEntries, int maxPerScope, boolean cacheEmptyResults) {
+        this(embeddingService, meterRegistry, legacyProperties(enabled, ttlSeconds, similarityThreshold,
+                maxEntries, maxPerScope, cacheEmptyResults));
+    }
+
+    private static SemanticCacheProperties legacyProperties(boolean enabled, long ttlSeconds,
+                                                            double similarityThreshold, int maxEntries,
+                                                            int maxPerScope, boolean cacheEmptyResults) {
+        SemanticCacheProperties p = new SemanticCacheProperties();
+        p.setEnabled(enabled);
+        p.setTtlSeconds(ttlSeconds);
+        p.setSimilarityThreshold(similarityThreshold);
+        p.setMaxEntries(maxEntries);
+        p.setMaxPerScope(maxPerScope);
+        p.setCacheEmptyResults(cacheEmptyResults);
+        p.setKbOverrides(new HashMap<>());
+        return p;
+    }
+
+    private Cache<ScopeKey, List<SemanticEntry>> buildCache() {
+        return Caffeine.newBuilder()
+                .maximumWeight(maxEntries)
                 .weigher((ScopeKey key, List<SemanticEntry> bucket) -> bucket.size())
-                .expireAfterWrite(Duration.ofSeconds(ttl))
+                .expireAfter(new Expiry<ScopeKey, List<SemanticEntry>>() {
+                    @Override
+                    public long expireAfterCreate(ScopeKey key, List<SemanticEntry> bucket, long currentTime) {
+                        return minRemainingNanos(bucket, currentTime);
+                    }
+
+                    @Override
+                    public long expireAfterUpdate(ScopeKey key, List<SemanticEntry> bucket, long currentTime,
+                                                  long currentDuration) {
+                        return minRemainingNanos(bucket, currentTime);
+                    }
+
+                    @Override
+                    public long expireAfterRead(ScopeKey key, List<SemanticEntry> bucket, long currentTime,
+                                                long currentDuration) {
+                        // Reads do not extend the write-after-write expiry (same as expireAfterWrite).
+                        return currentDuration;
+                    }
+                })
                 .build();
     }
 
@@ -107,7 +168,7 @@ public class SemanticSearchCache {
      */
     public Optional<CacheLookup> lookup(Long userId, List<Long> kbIds, String query,
                                          int topK, double scoreThreshold, String mode) {
-        if (!enabled) {
+        if (!enabled || kbBypassDisabled(kbIds)) {
             record("bypass");
             return Optional.empty();
         }
@@ -144,6 +205,7 @@ public class SemanticSearchCache {
             return Optional.empty();
         }
 
+        double effectiveThreshold = resolveThreshold(kbIds);
         SemanticEntry best = null;
         double bestSimilarity = -1.0;
         for (SemanticEntry entry : bucket) {
@@ -154,7 +216,7 @@ public class SemanticSearchCache {
             }
         }
 
-        if (best != null && bestSimilarity >= similarityThreshold) {
+        if (best != null && bestSimilarity >= effectiveThreshold) {
             touch(best);
             record("hit");
             return Optional.of(new CacheLookup(snapshot(best.hits), bestSimilarity, best.rawQuery));
@@ -174,6 +236,10 @@ public class SemanticSearchCache {
         if (!enabled || userId == null || query == null || query.isBlank()) {
             return;
         }
+        // Conservative multi-KB rule: any KB explicitly disabled for caching suppresses the write.
+        if (kbBypassDisabled(kbIds)) {
+            return;
+        }
         List<HybridSearchFusion.FusedHit> snapshot = snapshot(hits);
         if (!cacheEmptyResults && snapshot.isEmpty()) {
             return;
@@ -187,8 +253,10 @@ public class SemanticSearchCache {
         }
 
         ScopeKey key = ScopeKey.of(userId, kbIds, topK, scoreThreshold, mode);
+        long ttlSeconds = resolveTtlSeconds(kbIds);
+        long expireAtNanos = System.nanoTime() + Math.max(1, ttlSeconds) * Duration.ofSeconds(1).toNanos();
         SemanticEntry entry = new SemanticEntry(normalize(query), query.trim(), vector, snapshot,
-                System.nanoTime());
+                System.nanoTime(), expireAtNanos);
 
         try {
             cache.asMap().compute(key, (k, oldBucket) -> {
@@ -237,6 +305,77 @@ public class SemanticSearchCache {
     }
 
     // ==================== internals ====================
+
+    /**
+     * @return {@code true} when any KB in the request is explicitly disabled for caching; such a
+     *         query bypasses both reads and writes. The ALL (unfiltered) bucket has no KB ids and
+     *         is never affected by this rule.
+     */
+    private boolean kbBypassDisabled(List<Long> kbIds) {
+        if (kbIds == null || kbIds.isEmpty()) {
+            return false;
+        }
+        for (Long kbId : kbIds) {
+            if (kbId == null) {
+                continue;
+            }
+            SemanticCacheProperties.KbOverride override = kbOverrides.get(kbId);
+            if (override != null && Boolean.FALSE.equals(override.getEnabled())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Multi-KB TTL rule: the shortest configured TTL wins (most conservative, so a high-realtime
+     * KB's stale-result window cannot be exceeded by a shared bucket entry). Falls back to the
+     * global TTL when no KB in the request defines one.
+     */
+    private long resolveTtlSeconds(List<Long> kbIds) {
+        Long minimum = null;
+        if (kbIds != null) {
+            for (Long kbId : kbIds) {
+                if (kbId == null) {
+                    continue;
+                }
+                SemanticCacheProperties.KbOverride override = kbOverrides.get(kbId);
+                if (override != null && override.getTtlSeconds() != null) {
+                    minimum = (minimum == null) ? override.getTtlSeconds() : Math.min(minimum, override.getTtlSeconds());
+                }
+            }
+        }
+        return minimum != null ? minimum : globalTtlSeconds;
+    }
+
+    /**
+     * Multi-KB threshold rule: the strictest (highest) configured threshold wins. Falls back to
+     * the global threshold when no KB in the request defines one.
+     */
+    private double resolveThreshold(List<Long> kbIds) {
+        Double strictest = null;
+        if (kbIds != null) {
+            for (Long kbId : kbIds) {
+                if (kbId == null) {
+                    continue;
+                }
+                SemanticCacheProperties.KbOverride override = kbOverrides.get(kbId);
+                if (override != null && override.getSimilarityThreshold() != null) {
+                    strictest = (strictest == null) ? override.getSimilarityThreshold()
+                            : Math.max(strictest, override.getSimilarityThreshold());
+                }
+            }
+        }
+        return strictest != null ? strictest : similarityThreshold;
+    }
+
+    private static long minRemainingNanos(List<SemanticEntry> bucket, long now) {
+        long minimum = Long.MAX_VALUE;
+        for (SemanticEntry entry : bucket) {
+            minimum = Math.min(minimum, entry.expireAtNanos);
+        }
+        return minimum == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1L, minimum - now);
+    }
 
     private static String normalize(String query) {
         return query.trim().toLowerCase(Locale.ROOT);
@@ -322,15 +461,17 @@ public class SemanticSearchCache {
         final float[] vector;
         final List<HybridSearchFusion.FusedHit> hits;
         final long writtenAt;
+        final long expireAtNanos;
         volatile long lastAccessedAt;
 
         SemanticEntry(String normalizedQuery, String rawQuery, float[] vector,
-                      List<HybridSearchFusion.FusedHit> hits, long writtenAt) {
+                      List<HybridSearchFusion.FusedHit> hits, long writtenAt, long expireAtNanos) {
             this.normalizedQuery = normalizedQuery;
             this.rawQuery = rawQuery;
             this.vector = vector;
             this.hits = hits;
             this.writtenAt = writtenAt;
+            this.expireAtNanos = expireAtNanos;
             this.lastAccessedAt = writtenAt;
         }
     }

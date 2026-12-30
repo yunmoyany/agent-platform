@@ -83,14 +83,52 @@ public class SemanticSearchCache {
 | :--- | :--- | :--- | :--- |
 | 全局最大条目数 | 2000 | `app.semantic-cache.max-entries` | Caffeine `maximumWeight` + weigher，按桶内条目数计权，防止无界 OOM |
 | 单桶最大条目数 | 32 | `app.semantic-cache.max-per-scope` | 超出后按 LRU 淘汰最久未命中条目 |
-| 写入后过期 | 600 秒（10 分钟） | `app.semantic-cache.ttl-seconds` | Caffeine `expireAfterWrite` |
-| 相似度阈值 | 0.96 | `app.semantic-cache.similarity-threshold` | 余弦相似度命中下限 |
+| 写入后过期 | 600 秒（10 分钟） | `app.semantic-cache.ttl-seconds` | Caffeine 条目级过期；可按知识库覆盖缩短 TTL（见 5.1） |
+| 相似度阈值 | 0.96 | `app.semantic-cache.similarity-threshold` | 余弦相似度命中下限；可按知识库覆盖收紧（见 5.1） |
 | 是否缓存空结果 | 开启 | `app.semantic-cache.cache-empty-results` | 避免对无答案问题频繁打 LLM / 精排；关闭后空结果不入库 |
 | 总开关 | 开启 | `app.semantic-cache.enabled` | 关闭后所有 lookup 记 `bypass` 直接放行 |
+| 按 KB 覆盖 | 无 | `app.semantic-cache.kb-overrides.<kbId>.*` | 单知识库独立开关 / TTL / 阈值覆盖，见 5.1 |
 
 - 桶内 LRU 排序为**全序**：`lastAccessedAt → writtenAt → normalizedQuery` 三级 tie-break，避免同毫秒时间戳导致比较器违反全序契约。
 - 写路径通过 Caffeine `asMap().compute(...)` 原子更新桶内列表；读路径持有不可变列表快照遍历，高并发下不抛 `ConcurrentModificationException`、不丢更新。
 - 缓存的 `FusedHit` 列表写入时做**防御性拷贝**，返回时再拷贝一次；外部修改返回的 hits 不会污染缓存内部对象。
+
+### 5.1 按知识库粒度开关与 TTL / 阈值覆盖
+
+高实时性知识库（文档频繁更新、问答强时效）通常不希望命中旧缓存，而稳定知识库又希望尽量复用结果。`kb-overrides` 允许按 `kbId` 单独覆盖缓存行为，未列出的 KB 完全继承全局默认值；覆盖内字段留空即继承对应全局项。
+
+**配置键**（map key 为 KB ID，Spring Boot relaxed binding 绑定到 `Map<Long, KbOverride>`）：
+
+```yaml
+app:
+  semantic-cache:
+    kb-overrides:
+      101:
+        enabled: false              # 关闭该 KB 的缓存读写（高实时性知识库）
+      102:
+        ttl-seconds: 30             # 缩短该 KB 缓存过期时间（秒）
+      103:
+        similarity-threshold: 0.98  # 收紧该 KB 余弦相似度命中阈值
+```
+
+| 覆盖字段 | 含义 | 留空时 |
+| :--- | :--- | :--- |
+| `enabled` | `false` 时涉及该 KB 的查询 bypass 缓存（读不命中、写不入库） | 继承全局 `enabled` |
+| `ttl-seconds` | 该 KB 条目的写入后过期时间（秒） | 继承全局 `ttl-seconds` |
+| `similarity-threshold` | 该 KB 的余弦相似度命中下限 | 继承全局 `similarity-threshold` |
+
+**生效规则（保守优先，绝不拿过期 / 混合桶结果冒险）**：
+
+- **单 KB 查询**：直接套用该 KB 的覆盖项；未覆盖字段用全局默认值。
+- **多 KB 联合检索**（`kbIds` 含多个 ID）：
+  - 只要其中**任意一个** KB 配置 `enabled=false`，整次查询 bypass 缓存（不读、不写）；
+  - 自定义 `ttl-seconds` 取各覆盖中的**最小值**（最保守，不超出高实时性 KB 的预期过期窗口）；
+  - 自定义 `similarity-threshold` 取各覆盖中的**最大值**（最严格）；
+  - 未配置覆盖的字段回退全局默认值。
+- **ALL 桶（未过滤知识库）**：不含具体 KB ID，不应用任何按 KB 覆盖，行为与全局配置一致。
+- 条目级 TTL 由 Caffeine `Expiry` 按条目 `expireAtNanos` 计算；多 KB 桶内条目按最小 TTL 过期。`invalidateKb` / `invalidateUser` / `clearAll` 失效语义与未覆盖时完全一致。
+
+> 配置示例与默认值见 `application.yml` 的 `app.semantic-cache` 段；默认不配置任何 `kb-overrides` 时，行为与此前全局单测版本 100% 一致。
 
 ## 6. 失效策略
 
@@ -207,4 +245,5 @@ public List<HybridSearchFusion.FusedHit> search(Long userId, List<Long> kbIds, S
 - hit / miss / bypass Counter 正确累加；
 - 空结果缓存与 miss 可区分、可配置关闭；
 - 50 线程并发读写无异常、不丢更新；
-- 外部修改返回的 hits 不污染缓存内部快照。
+- 外部修改返回的 hits 不污染缓存内部快照；
+- **按 KB 覆盖**（`SemanticCachePerKbOverrideTest`）：默认无覆盖回归不变、单 KB `enabled=false` 读写双 bypass、按 KB 短 TTL 过期（全局 KB 仍热）、收紧阈值拦截近邻匹配、多 KB 任一禁用整查询 bypass、多 KB TTL 取最小值 / 阈值取最大值、Spring Boot Binder 从属性源绑定 `kb-overrides` Map。
