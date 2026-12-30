@@ -151,3 +151,16 @@ npm run build
 - **覆盖只读账号默认密码**：`SQL_READONLY_DB_PASSWORD` 必须在 `.env` 中设置为强密码，并与库内 `agent_readonly` 账号密码保持一致；切勿使用 init 脚本内的开发默认密码 `AgentReadOnly#2026!`。
 - **核对最小授权**：部署后执行 `SHOW GRANTS FOR 'agent_readonly'@'%';`，确认仅 8 张白名单表 `SELECT`，无全库通配授权、无 `sys_user` / `ai_model_provider` 访问权限、无写/DDL/DCL 权限。
 - **其余密钥生产覆盖**：`JWT_SECRET`（≥64 字符随机串）、`CRYPTO_SECRET`（32 字节 AES 密钥）、`MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD`、`REDIS_PASSWORD` 均不得保留 compose 内置开发默认值；模型 API Key 经 AES-256-GCM 加密落库，加密主密钥需独立保管。
+
+### 7.1 生产启动方式（prod override）
+
+生产环境不要直接 `docker compose up`，而是叠加 `docker-compose.prod.yml` override 文件启动；该文件会强制激活 `prod` profile、开启强密钥启动校验（`SecuritySecretStrengthChecker`），并要求下列凭据必须在 `.env` 中显式提供，未设置时 Compose 直接报错，不回退到内置开发弱默认值：
+
+```bash
+# 先在 .env 中填好 JWT_SECRET / CRYPTO_SECRET / MYSQL_ROOT_PASSWORD / MYSQL_PASSWORD /
+# REDIS_PASSWORD / SQL_READONLY_DB_PASSWORD（强随机值）
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+- `SPRING_PROFILES_ACTIVE=prod` 与 `ENFORCE_STRONG_SECRETS=true`：启动期校验 JWT/AES 密钥不得为源码内置默认值且长度达标，数据库主账号、Redis、只读账号密码不得为 `AgentDb#2026!` / `AgentRedis#2026!` / `AgentReadOnly#2026!` 等内置弱默认值，命中即拒绝启动。
+- override 同时默认关闭演示管理员账号（`DEMO_ADMIN_ENABLED=false`）；本地开发、CI 与开箱体验仍使用基础 `docker-compose.yml`，保持默认密钥可直接启动。
