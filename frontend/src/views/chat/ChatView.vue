@@ -224,6 +224,7 @@ import { ElMessage } from 'element-plus'
 import request, { getToken, clearAuth, loginRedirectUrl } from '../../api/request'
 import { renderMarkdown } from '../../utils/markdown'
 import { createSseParser } from '../../utils/sseParser'
+import { createStreamDecoder } from '../../utils/sseChunkDecode.mjs'
 import { filterSessionPending, matchApprovalCards } from '../../utils/approvalRestore'
 import { useChatStore } from '../../stores/chat'
 import { useAuthStore } from '../../stores/auth'
@@ -576,7 +577,7 @@ async function send() {
     }
 
     reader = resp.body.getReader()
-    const decoder = new TextDecoder()
+    const decoder = createStreamDecoder()
     const parser = createSseParser()
     const stale = () =>
       isUnmounted || gen !== streamGeneration || chatStore.currentSessionId !== selfStreamSessionId
@@ -584,13 +585,17 @@ async function send() {
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      const events = parser.push(decoder.decode(value, { stream: true }))
+      const events = parser.push(decoder.decode(value))
       for (const ev of events) {
         if (stale()) continue
         dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
       }
     }
-    // EOF 兜底：派发最后一个未带尾部空行的完整事件（不产生半截垃圾行）
+    // EOF 兜底：解码器收尾残留字节，再派发解析器中最后一个未带尾部空行的完整事件（不产生半截垃圾行）
+    for (const ev of parser.push(decoder.flush())) {
+      if (stale()) continue
+      dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
+    }
     for (const ev of parser.flush()) {
       if (stale()) continue
       dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
@@ -604,6 +609,12 @@ async function send() {
       ElMessage.error(e.message)
     }
   } finally {
+    if (reader) {
+      // 流结束 / 异常 / 取消后释放 reader 锁，避免流句柄泄漏；活跃或已关闭态静默忽略
+      try {
+        if (reader.locked) reader.releaseLock()
+      } catch {}
+    }
     if (!isUnmounted) {
       if (aiMsg) aiMsg.typing = false
       loading.value = false
