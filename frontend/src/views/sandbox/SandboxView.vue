@@ -73,21 +73,21 @@
         <span class="result-meta">退出码：{{ result.exitCode ?? '—' }}</span>
         <span class="result-meta">耗时：{{ result.durationMs ?? '—' }} ms</span>
       </div>
-      <div v-if="result.message" class="result-message">{{ result.message }}</div>
+      <div v-if="result.message" class="result-message">{{ previewText(result.message) }}</div>
 
       <div class="result-block">
         <div class="block-head">
           <span>标准输出 stdout</span>
           <el-tag v-if="result.stdoutTruncated" type="warning" size="small">输出已截断</el-tag>
         </div>
-        <pre class="output-pre">{{ result.stdout || '' }}</pre>
+        <pre class="output-pre">{{ previewText(result.stdout) }}</pre>
       </div>
       <div class="result-block">
         <div class="block-head">
           <span>标准错误 stderr</span>
           <el-tag v-if="result.stderrTruncated" type="warning" size="small">输出已截断</el-tag>
         </div>
-        <pre class="output-pre">{{ result.stderr || '' }}</pre>
+        <pre class="output-pre">{{ previewText(result.stderr) }}</pre>
       </div>
     </div>
   </div>
@@ -97,6 +97,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { fetchSandboxStatus, runSandboxCode } from '../../api/sandbox'
+import { safePreview } from '../../utils/sbxViewGuard.mjs'
 
 const DEFAULT_CODE = 'print(1+1)'
 
@@ -149,6 +150,11 @@ const overallLabel = computed(() => {
   if (!status.value.enabled) return 'DISABLED'
   return status.value.dockerAvailable ? '可用' : 'DOCKER_UNAVAILABLE'
 })
+
+/** 展示层安全预览：截断超长输出，避免切断 emoji 代理对。 */
+function previewText(v) {
+  return safePreview(v ?? '').text
+}
 
 /** 提交前客户端校验：返回空串表示合法，否则为提示文案。 */
 function validate() {
