@@ -2,32 +2,62 @@ package com.agent.platform.common;
 
 import com.agent.platform.service.HybridSearchFusion;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Reproducible micro-benchmark for core CPU-bound guardrails and ranking hot paths.
- * Outputs verified ops/sec & P50/P99 latencies on the current JVM (Java 21).
+ * Micro-benchmark for core CPU-bound guardrails and ranking hot paths.
+ *
+ * <p><b>Stability note (why the timing assertions are shaped this way):</b></p>
+ *
+ * <p>On a loaded / shared machine, wall-clock per-op latency is dominated by occasional GC and
+ * thread-scheduling preemptions, not by steady-state algorithmic cost. A single-batch P99 therefore
+ * swings widely between runs (observed on this baseline: SQL validator P99 ranged 3.7ms–37.8ms
+ * while its P50 stayed 1.6ms–2.7ms). Tight single-run P99 thresholds turn such preemptions into
+ * random CI reds. To keep the guardrail useful while removing jitter false-positives, this test:</p>
+ * <ul>
+ *   <li>runs a warmup phase first, so JIT compilation and first-time class loading (notably
+ *       JSqlParser) happen outside the measured window;</li>
+ *   <li>repeats the measurement in {@link #ROUNDS} independent rounds and aggregates the
+ *       <b>median</b> of the per-round P50 (steady state) and P90 (tail) — one noisy / preempted
+ *       round cannot dominate the result;</li>
+ *   <li>sets each threshold roughly one order of magnitude above the observed steady-state
+ *       baseline, so a 2–3× CPU-contention spike stays green, while a real order-of-magnitude
+ *       algorithmic regression (O(n²) string scan, regex backtracking, parser blow-up) still trips.
+ *       The per-round latencies are printed in the assertion message for diagnosis.</li>
+ * </ul>
  */
+@Timeout(60)
 class CoreEngineMicroBenchmarkTest {
+
+    /** Number of independent measurement rounds; per-round P50/P90 are aggregated by median. */
+    private static final int ROUNDS = 5;
 
     @Test
     void measureCoreGuardrailsAndFusionThroughput() {
         // 1. SafeSqlValidator (JSqlParser 5.2 AST parse + Multi-Tenant Row Rewrite + Limit)
+        // Steady baseline ~1.6–2.7ms/op (JSqlParser parse). Thresholds: 15ms steady / 30ms tail —
+        // ~6–9× baseline, still catches an order-of-magnitude parse/scan regression; absorbs 2–3×
+        // scheduling jitter on a contended CI machine.
         String sql = "SELECT s.title, COUNT(m.id) AS cnt FROM ai_session s JOIN ai_message m ON s.id = m.session_id " +
                 "WHERE s.id > 0 OR 1 = 1 GROUP BY s.title ORDER BY cnt DESC";
-        BenchResult sqlBench = runBench("SafeSqlValidator(AST+TenantRewrite)", 200, 1000,
+        BenchResult sqlBench = runBench("SafeSqlValidator(AST+TenantRewrite)", 300, 300,
+                15_000, 30_000,
                 () -> SafeSqlValidator.validateForTenant(sql, 7L));
 
-        // 2. SafeMathEvaluator (Hand-written recursive-descent parser)
-        BenchResult mathBench = runBench("SafeMathEvaluator(RecursiveDescent)", 500, 5000,
+        // 2. SafeMathEvaluator (hand-written recursive-descent parser). Baseline ~5µs/op;
+        // thresholds 1ms steady / 2ms tail give ~100× headroom over baseline.
+        BenchResult mathBench = runBench("SafeMathEvaluator(RecursiveDescent)", 500, 1000,
+                1_000, 2_000,
                 () -> SafeMathEvaluator.evaluate("(3.5 * 8 + 12.25) / 2.5 + 2 ^ 10 % 17"));
 
-        // 3. HybridSearchFusion (RRF fusion over 15 vector + 15 lexical hits)
+        // 3. HybridSearchFusion (RRF fusion over 15 vector + 15 lexical hits). Baseline ~15µs/op;
+        // thresholds 1ms steady / 2ms tail give ~50–100× headroom.
         HybridSearchFusion fusion = new HybridSearchFusion();
         List<HybridSearchFusion.RankedItem> vec = new ArrayList<>();
         List<HybridSearchFusion.RankedItem> lex = new ArrayList<>();
@@ -35,47 +65,77 @@ class CoreEngineMicroBenchmarkTest {
             vec.add(new HybridSearchFusion.RankedItem("1:" + i, 1L, 1L, "doc.md", i, "chunk " + i, 0.95 - i * 0.02));
             lex.add(new HybridSearchFusion.RankedItem("1:" + (14 - i), 1L, 1L, "doc.md", 14 - i, "chunk " + (14 - i), 0.90 - i * 0.03));
         }
-        BenchResult rrfBench = runBench("HybridSearchFusion(RRF-30->Top10)", 500, 5000,
+        BenchResult rrfBench = runBench("HybridSearchFusion(RRF-30->Top10)", 500, 1000,
+                1_000, 2_000,
                 () -> fusion.fuse(vec, lex, 10));
 
-        // 4. CryptoUtil (AES-256-GCM encrypt + decrypt round-trip)
+        // 4. CryptoUtil (AES-256-GCM encrypt + decrypt round-trip). Baseline ~35µs/op;
+        // thresholds 3ms steady / 5ms tail give ~90× headroom over baseline.
         CryptoUtil crypto = new CryptoUtil("BenchmarkSecretKeyForAes256Gcm2026");
-        BenchResult cryptoBench = runBench("CryptoUtil(AES-256-GCM RoundTrip)", 500, 2000, () -> {
-            String enc = crypto.encrypt("sk-live-benchmark-api-key-1234567890abcdef");
-            crypto.decrypt(enc);
-        });
+        BenchResult cryptoBench = runBench("CryptoUtil(AES-256-GCM RoundTrip)", 500, 1000,
+                3_000, 5_000,
+                () -> {
+                    String enc = crypto.encrypt("sk-live-benchmark-api-key-1234567890abcdef");
+                    crypto.decrypt(enc);
+                });
 
         System.out.printf("BENCHMARK_SUMMARY | %s | %s | %s | %s%n", sqlBench, mathBench, rrfBench, cryptoBench);
-
-        assertTrue(sqlBench.p99Us < 50_000, "AST SQL validation P99 should stay well under 50ms");
-        assertTrue(mathBench.p99Us < 5_000, "SafeMathEvaluator P99 should stay well under 5ms");
-        assertTrue(rrfBench.p99Us < 5_000, "RRF fusion P99 should stay well under 5ms");
-        assertTrue(cryptoBench.p99Us < 10_000, "AES-256-GCM round-trip P99 should stay well under 10ms");
     }
 
-    private BenchResult runBench(String name, int warmup, int iters, Runnable task) {
+    /**
+     * Warms up, then runs {@link #ROUNDS} rounds of {@code iters} measurements; aggregates the
+     * median of per-round P50 (steady state) and P90 (tail) and asserts both stay under the given
+     * thresholds (microseconds).
+     */
+    private BenchResult runBench(String name, int warmup, int iters,
+                                 long steadyThresholdUs, long tailThresholdUs, Runnable task) {
         for (int i = 0; i < warmup; i++) {
             task.run();
         }
-        long[] samplesNs = new long[iters];
-        long totalStart = System.nanoTime();
-        for (int i = 0; i < iters; i++) {
-            long s = System.nanoTime();
-            task.run();
-            samplesNs[i] = System.nanoTime() - s;
+
+        List<Double> roundP50 = new ArrayList<>();
+        List<Double> roundP90 = new ArrayList<>();
+        long totalNs = 0;
+        for (int r = 0; r < ROUNDS; r++) {
+            long[] samplesNs = new long[iters];
+            long roundStart = System.nanoTime();
+            for (int i = 0; i < iters; i++) {
+                long s = System.nanoTime();
+                task.run();
+                samplesNs[i] = System.nanoTime() - s;
+            }
+            totalNs += System.nanoTime() - roundStart;
+            Arrays.sort(samplesNs);
+            roundP50.add(samplesNs[(int) (iters * 0.50)] / 1000.0);
+            roundP90.add(samplesNs[(int) (iters * 0.90)] / 1000.0);
         }
-        long totalNs = System.nanoTime() - totalStart;
-        Arrays.sort(samplesNs);
-        double p50Us = samplesNs[(int) (iters * 0.50)] / 1000.0;
-        double p99Us = samplesNs[(int) (iters * 0.99)] / 1000.0;
-        long opsPerSec = Math.round(iters / (totalNs / 1_000_000_000.0));
-        return new BenchResult(name, opsPerSec, p50Us, p99Us);
+
+        double steadyMedianUs = median(roundP50);
+        double tailMedianUs = median(roundP90);
+        long opsPerSec = Math.round(ROUNDS * iters / (totalNs / 1_000_000_000.0));
+
+        String detail = "per-round P50(us)=" + roundP50 + ", per-round P90(us)=" + roundP90;
+        assertTrue(steadyMedianUs < steadyThresholdUs,
+                name + " steady-state median P50=" + steadyMedianUs + "us exceeds threshold "
+                        + steadyThresholdUs + "us [" + detail + "]");
+        assertTrue(tailMedianUs < tailThresholdUs,
+                name + " median P90=" + tailMedianUs + "us exceeds threshold "
+                        + tailThresholdUs + "us [" + detail + "]");
+
+        return new BenchResult(name, opsPerSec, steadyMedianUs, tailMedianUs);
     }
 
-    private record BenchResult(String name, long opsPerSec, double p50Us, double p99Us) {
+    private static double median(List<Double> values) {
+        List<Double> sorted = new ArrayList<>(values);
+        sorted.sort(Double::compare);
+        return sorted.get(sorted.size() / 2);
+    }
+
+    private record BenchResult(String name, long opsPerSec, double p50MedianUs, double p90MedianUs) {
         @Override
         public String toString() {
-            return String.format("%s: %,d ops/s (P50=%.1f us, P99=%.1f us)", name, opsPerSec, p50Us, p99Us);
+            return String.format("%s: %,d ops/s (median P50=%.1f us, median P90=%.1f us)",
+                    name, opsPerSec, p50MedianUs, p90MedianUs);
         }
     }
 }
