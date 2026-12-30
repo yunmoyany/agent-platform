@@ -75,7 +75,9 @@
               <el-button size="small" link type="primary" :disabled="row.status !== 'COMPLETED'" @click="previewChunks(row)">
                 切片预览
               </el-button>
-              <el-button v-if="row.status === 'FAILED'" size="small" link type="warning" @click="retryDoc(row)">
+              <el-button v-if="row.status === 'FAILED'" size="small" link type="warning"
+                :disabled="retryingDocId === row.id" :loading="retryingDocId === row.id"
+                @click="retryDoc(row)">
                 重试
               </el-button>
               <el-button size="small" link type="danger" @click="removeDoc(row)">删除</el-button>
@@ -165,10 +167,15 @@ import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
 
+// 与后端 DocumentParserService.SUPPORTED 及 application.yml max-file-size 对齐
+const ALLOWED_EXTENSIONS = ['txt', 'md', 'pdf', 'docx']
+const MAX_FILE_SIZE = 20 * 1024 * 1024 // 单文件 20MB
+
 const kbs = ref([])
 const activeKbId = ref(null)
 const docs = ref([])
 const uploading = ref(false)
+const retryingDocId = ref(null)
 const kbDialogVisible = ref(false)
 const chunkDrawerVisible = ref(false)
 const previewDocName = ref('')
@@ -183,6 +190,7 @@ const searched = ref(false)
 const hits = ref([])
 
 let pollTimer = null
+let pollingInFlight = false
 // 竞态守卫（B-02）：请求序号 + 卸载标志，旧响应 / 卸载后不再回写状态
 let kbSeq = 0
 let disposed = false
@@ -219,6 +227,8 @@ async function selectKb(id) {
   activeKbId.value = id
   hits.value = []
   searched.value = false
+  // 切换知识库：先停掉旧 KB 的轮询，再由新 KB 的文档状态决定是否重启，避免定时器叠加
+  stopPolling()
   await loadDocs()
 }
 
@@ -238,8 +248,15 @@ async function loadDocs() {
 function startPolling() {
   if (pollTimer) return
   pollTimer = setInterval(async () => {
-    await loadDocs()
-    await loadKbs()
+    // 上一轮轮询尚未返回时跳过本周期，避免请求叠加
+    if (pollingInFlight) return
+    pollingInFlight = true
+    try {
+      await loadDocs()
+      await loadKbs()
+    } finally {
+      pollingInFlight = false
+    }
   }, 2500)
 }
 
@@ -276,12 +293,22 @@ async function removeKb(kb) {
   if (activeKbId.value === kb.id) {
     activeKbId.value = kbs.value[0]?.id || null
     docs.value = []
+    stopPolling()
     if (activeKbId.value) await loadDocs()
   }
 }
 
 async function handleUpload({ file }) {
   if (!activeKbId.value) return
+  const ext = (file.name.split('.').pop() || '').toLowerCase()
+  if (!ALLOWED_EXTENSIONS.includes(ext)) {
+    ElMessage.warning(`不支持的文件格式 .${ext || '未知'}，仅支持 TXT / MD / PDF / DOCX`)
+    return
+  }
+  if (file.size > MAX_FILE_SIZE) {
+    ElMessage.warning('文件超过大小限制（单文件最大 20MB），请压缩或拆分后再上传')
+    return
+  }
   uploading.value = true
   try {
     const fd = new FormData()
@@ -304,9 +331,15 @@ async function previewChunks(doc) {
 }
 
 async function retryDoc(doc) {
-  await request.post(`/kb/documents/${doc.id}/retry`)
-  ElMessage.success('已重新提交异步解析与向量化任务')
-  await loadDocs()
+  if (retryingDocId.value === doc.id) return
+  retryingDocId.value = doc.id
+  try {
+    await request.post(`/kb/documents/${doc.id}/retry`)
+    ElMessage.success('已重新提交异步解析与向量化任务')
+    await loadDocs()
+  } finally {
+    retryingDocId.value = null
+  }
 }
 
 async function removeDoc(doc) {
