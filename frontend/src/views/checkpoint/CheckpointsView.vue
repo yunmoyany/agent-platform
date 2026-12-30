@@ -1,0 +1,377 @@
+<template>
+  <div class="checkpoint-page">
+    <div class="page-header">
+      <div>
+        <h2>Checkpoint 恢复中心</h2>
+        <p>长周期审批放行后的持久化恢复：已批准的只读工具可在此认领并执行，结果与失败原因留档可查</p>
+      </div>
+      <div class="header-actions">
+        <el-switch v-model="autoRefresh" inline-prompt active-text="自动刷新" inactive-text="自动刷新" @change="startPolling" />
+        <el-button :loading="loading" @click="loadList">
+          <el-icon><Refresh /></el-icon> 刷新数据
+        </el-button>
+      </div>
+    </div>
+
+    <div class="card intro-card">
+      <el-icon class="intro-icon"><WarningFilled /></el-icon>
+      <div class="intro-text">
+        Checkpoint 用于长周期审批放行后的持久化恢复：会话 / SSE 链路中断后，已批准的工具调用会落库挂起，待审批通过后可在此页面一键恢复。
+        恢复认领采用数据库 CAS（Compare-And-Swap）保证同一被批准工具最多执行一次，仅白名单内只读工具可恢复；工具异常将记录为恢复失败，不自动重试。
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="filter-bar">
+        <el-select v-model="activeState" placeholder="状态筛选" style="width: 200px" @change="loadList">
+          <el-option v-for="opt in STATE_FILTER_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
+        </el-select>
+        <el-tag v-if="activeState" type="info" size="small">当前筛选：{{ stateLabel(activeState) }}</el-tag>
+      </div>
+
+      <el-table :data="rows" stripe v-loading="loading" empty-text="暂无 Checkpoint 记录">
+        <el-table-column label="Checkpoint Key" min-width="200">
+          <template #default="{ row }">
+            <span class="key-cell">
+              <code>{{ shortKey(row.checkpointKey) }}</code>
+              <el-button link type="primary" size="small" @click="copyKey(row)">复制</el-button>
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="工具名" width="180">
+          <template #default="{ row }">
+            <el-tag size="small" type="info">{{ row.toolName || '—' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="130">
+          <template #default="{ row }">
+            <el-tag size="small" :type="stateTagType(row.state)">{{ stateLabel(row.state) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="所属会话" width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.sessionId ?? '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="参数摘要" min-width="200">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="openParams(row)">
+              {{ paramsPreview(row) || '查看参数' }}
+            </el-button>
+          </template>
+        </el-table-column>
+        <el-table-column label="创建时间 / 过期" width="190">
+          <template #default="{ row }">
+            <div class="time-cell">
+              <div>{{ formatTime(row.createdAt) }}</div>
+              <div v-if="row.expireAt" class="time-sub">过期：{{ formatTime(row.expireAt) }}{{ remainText(row) }}</div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="170" fixed="right">
+          <template #default="{ row }">
+            <el-button
+              v-if="isResumable(row)"
+              type="primary"
+              size="small"
+              :loading="resumingKey === row.checkpointKey"
+              @click="resumeRow(row)"
+            >执行恢复</el-button>
+            <el-button v-if="canViewResult(row)" link type="primary" size="small" @click="openResult(row)">
+              {{ row.state === 'RESUME_FAILED' ? '查看失败原因' : '查看结果' }}
+            </el-button>
+            <span v-if="!isResumable(row) && !canViewResult(row)" class="op-placeholder">—</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 参数详情弹窗 -->
+    <el-dialog v-model="paramsDialogVisible" title="工具入参快照" width="520px">
+      <div v-if="paramsRow" class="detail-box">
+        <el-descriptions :column="1" border size="small">
+          <el-descriptions-item label="工具名">{{ paramsRow.toolName || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="状态">{{ stateLabel(paramsRow.state) }}</el-descriptions-item>
+          <el-descriptions-item label="会话 ID">{{ paramsRow.sessionId ?? '—' }}</el-descriptions-item>
+        </el-descriptions>
+        <h4>入参 JSON</h4>
+        <pre class="json-pre">{{ formatParamsDetail(paramsRow.paramsJson) || '{}' }}</pre>
+      </div>
+    </el-dialog>
+
+    <!-- 结果 / 失败原因弹窗 -->
+    <el-dialog v-model="resultDialogVisible" :title="activeRow?.state === 'RESUME_FAILED' ? '恢复失败原因' : '恢复执行结果'" width="520px">
+      <div v-if="activeRow" class="detail-box">
+        <el-descriptions :column="1" border size="small">
+          <el-descriptions-item label="工具名">{{ activeRow.toolName || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="状态">{{ stateLabel(activeRow.state) }}</el-descriptions-item>
+          <el-descriptions-item v-if="activeRow.decisionNote" label="审批备注">{{ activeRow.decisionNote }}</el-descriptions-item>
+        </el-descriptions>
+        <h4>{{ activeRow.state === 'RESUME_FAILED' ? '错误信息' : '执行结果' }}</h4>
+        <pre class="json-pre">{{ activeRow.state === 'RESUME_FAILED' ? (activeRow.lastError || '无错误信息') : (activeRow.resultText || '无结果') }}</pre>
+      </div>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import request from '../../api/request'
+import {
+  STATE_FILTER_OPTIONS,
+  stateLabel,
+  stateTagType,
+  isResumable,
+  canViewResult,
+  isActiveState,
+  parseParamsPreview,
+  formatParamsDetail,
+} from '../../utils/checkpointMeta'
+
+const POLL_INTERVAL = 5000
+const LIST_LIMIT = 100
+
+const rows = ref([])
+const loading = ref(false)
+const activeState = ref('')
+const autoRefresh = ref(true)
+const resumingKey = ref(null)
+const timer = ref(null)
+
+const paramsDialogVisible = ref(false)
+const paramsRow = ref(null)
+const resultDialogVisible = ref(false)
+const activeRow = ref(null)
+
+function shortKey(key) {
+  if (!key) return '—'
+  return key.length > 24 ? `${key.slice(0, 12)}…${key.slice(-6)}` : key
+}
+
+function paramsPreview(row) {
+  return parseParamsPreview(row?.paramsJson, 40)
+}
+
+function formatTime(value) {
+  if (!value) return '—'
+  return String(value).replace('T', ' ')
+}
+
+function remainText(row) {
+  if (!row.expireAt || isActiveState(row.state) === false) return ''
+  const remain = new Date(row.expireAt).getTime() - Date.now()
+  if (Number.isNaN(remain)) return ''
+  if (remain <= 0) return '（已过期）'
+  const min = Math.floor(remain / 60000)
+  if (min < 1) return '（剩余不足 1 分钟）'
+  if (min < 60) return `（剩余 ${min} 分钟）`
+  return `（剩余 ${Math.floor(min / 60)} 小时）`
+}
+
+function hasActiveRows() {
+  return rows.value.some((r) => isActiveState(r.state))
+}
+
+function stopPolling() {
+  if (timer.value) {
+    clearInterval(timer.value)
+    timer.value = null
+  }
+}
+
+function startPolling() {
+  stopPolling()
+  if (!autoRefresh.value) return
+  if (!hasActiveRows()) return
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+  timer.value = setInterval(() => {
+    loadList()
+  }, POLL_INTERVAL)
+}
+
+async function loadList() {
+  loading.value = true
+  try {
+    const res = await request.get('/checkpoints', {
+      params: {
+        state: activeState.value || undefined,
+        limit: LIST_LIMIT,
+      },
+    })
+    rows.value = Array.isArray(res) ? res : res?.data || []
+  } catch {
+    // 错误提示由 request.js 拦截器统一弹出，这里保留上一次列表
+  } finally {
+    loading.value = false
+    startPolling()
+  }
+}
+
+async function copyKey(row) {
+  try {
+    await navigator.clipboard.writeText(row.checkpointKey)
+    ElMessage.success('Checkpoint Key 已复制')
+  } catch {
+    ElMessage.warning('复制失败，请手动选择复制')
+  }
+}
+
+function openParams(row) {
+  paramsRow.value = row
+  paramsDialogVisible.value = true
+}
+
+function openResult(row) {
+  activeRow.value = row
+  resultDialogVisible.value = true
+}
+
+async function resumeRow(row) {
+  try {
+    await ElMessageBox.confirm(
+      '该只读工具将立即执行，且通过数据库 CAS 认领保证同一工具最多执行一次，操作不可撤销。是否继续？',
+      '确认恢复执行',
+      { type: 'warning', confirmButtonText: '执行恢复', cancelButtonText: '取消' }
+    )
+  } catch {
+    // 用户取消，静默返回
+    return
+  }
+  resumingKey.value = row.checkpointKey
+  try {
+    const res = await request.post(`/checkpoints/${row.checkpointKey}/resume`)
+    ElMessage.success(res?.result || '恢复执行完成')
+    await loadList()
+  } catch {
+    // 错误提示由拦截器统一弹出
+  } finally {
+    resumingKey.value = null
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    loadList()
+    startPolling()
+  } else {
+    stopPolling()
+  }
+}
+
+watch(activeState, () => loadList())
+watch(autoRefresh, () => startPolling())
+
+onMounted(() => {
+  loadList()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+})
+
+onUnmounted(() => {
+  stopPolling()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
+</script>
+
+<style scoped>
+.checkpoint-page {
+  height: 100%;
+  padding: 22px 26px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg-canvas);
+}
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.page-header h2 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-main);
+}
+.page-header p {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  margin-top: 3px;
+}
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+.intro-card {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.intro-icon {
+  color: var(--amber);
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.intro-text {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text-sub);
+}
+.filter-bar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.key-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.key-cell code {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 12px;
+  color: var(--text-main);
+}
+.time-cell {
+  font-size: 12px;
+  color: var(--text-main);
+}
+.time-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.op-placeholder {
+  color: var(--text-muted);
+}
+.detail-box h4 {
+  margin: 14px 0 6px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+.json-pre {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  padding: 12px;
+  border-radius: 7px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  max-height: 280px;
+  overflow-y: auto;
+}
+</style>

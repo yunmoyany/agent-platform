@@ -19,6 +19,7 @@ const routes = [
       { path: '/kb', redirect: '/knowledge' },
       { path: '/eval', name: 'eval', component: () => import('../views/eval/EvalView.vue'), meta: { title: 'RAG 评测台' } },
       { path: '/logs', name: 'logs', component: () => import('../views/logs/LogView.vue'), meta: { title: '可观测审计' } },
+      { path: '/checkpoints', name: 'checkpoints', component: () => import('../views/checkpoint/CheckpointsView.vue'), meta: { title: 'Checkpoint 恢复中心' } },
       { path: '/settings', name: 'settings', component: () => import('../views/settings/SettingsView.vue'), meta: { title: '模型与 MCP' } },
     ],
   },
