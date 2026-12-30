@@ -372,7 +372,11 @@ public class SandboxExecutionService {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR, "沙箱资源配置不合法，请联系管理员检查 app.sandbox 配置");
         }
         String exe = properties.getDockerExecutable();
-        if (exe == null || exe.isBlank() || exe.chars().anyMatch(Character::isISOControl)) {
+        boolean exeUnsafe = exe == null || exe.isBlank()
+                || exe.chars().anyMatch(Character::isISOControl)
+                || exe.contains(" ") || exe.contains("\t")
+                || exe.startsWith("-");
+        if (exeUnsafe) {
             throw new BusinessException(ErrorCode.INTERNAL_ERROR, "Docker 可执行文件配置不合法");
         }
     }
