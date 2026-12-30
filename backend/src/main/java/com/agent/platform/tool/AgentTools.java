@@ -51,6 +51,11 @@ public class AgentTools {
     private static final Pattern BING_LINK = Pattern.compile("<h2[^>]*><a[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>");
     private static final Pattern BING_SNIPPET = Pattern.compile("<p[^>]*>([\\s\\S]*?)</p>");
 
+    /** Defensive input ceilings for LLM-generated tool arguments (mirror the evaluator's own 256 char cap). */
+    private static final int MAX_CITY_NAME_LENGTH = 64;
+    private static final int MAX_SEARCH_QUERY_LENGTH = 200;
+    private static final int MAX_CALC_EXPRESSION_LENGTH = 256;
+
     private final CityMapper cityMapper;
     private final JdbcTemplate sqlToolJdbcTemplate;
     private final TransactionTemplate readOnlyTxTemplate;
@@ -118,12 +123,24 @@ public class AgentTools {
 
     @Tool(description = "计算数学表达式，支持 + - * / % ^ 和括号，例如: (3.5*8+12)/2")
     public String calculate(@ToolParam(description = "数学表达式，如 (3.5*8+12)/2") String expression) {
+        if (expression == null || expression.isBlank()) {
+            return "表达式无法计算: 表达式不能为空";
+        }
+        String expr = expression.trim();
+        if (expr.length() > MAX_CALC_EXPRESSION_LENGTH) {
+            return "表达式无法计算: 表达式长度超过限制(" + MAX_CALC_EXPRESSION_LENGTH + ")";
+        }
         try {
-            BigDecimal value = SafeMathEvaluator.evaluate(expression);
-            log.info("Safe calculator: {} = {}", expression, value.toPlainString());
+            BigDecimal value = SafeMathEvaluator.evaluate(expr);
+            log.info("Safe calculator: {} = {}", expr, value.toPlainString());
             return "计算结果: " + value.toPlainString();
-        } catch (Exception e) {
-            return "表达式无法计算: " + e.getMessage();
+        } catch (IllegalArgumentException iae) {
+            // Evaluator messages are whitelisted-language, safe to surface to the caller.
+            return "表达式无法计算: " + iae.getMessage();
+        } catch (Throwable t) {
+            // Defensive: never let a StackOverflowError/OOM from a malformed expression escape the SSE turn.
+            log.warn("Calculator rejected expression: {}", t.getClass().getSimpleName());
+            return "表达式无法计算: 表达式格式不合法，请使用四则运算、取模、幂运算与括号";
         }
     }
 
@@ -132,8 +149,14 @@ public class AgentTools {
         if (query == null || query.isBlank()) {
             return "搜索关键词不能为空";
         }
+        String trimmed = query.trim();
+        if (trimmed.length() > MAX_SEARCH_QUERY_LENGTH) {
+            trimmed = trimmed.substring(0, MAX_SEARCH_QUERY_LENGTH);
+        }
         try {
-            String encoded = URLEncoder.encode(query.trim(), StandardCharsets.UTF_8);
+            // URLEncoder percent-encodes &, #, %, space and CR/LF so the query value cannot break
+            // the query-string structure or smuggle header-injection characters.
+            String encoded = encodeUrlParam(trimmed);
             String html = restClient.get()
                     .uri("https://cn.bing.com/search?q=" + encoded + "&mkt=zh-CN")
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36")
@@ -162,12 +185,13 @@ public class AgentTools {
                 }
             }
             if (items.isEmpty()) {
-                return "联网搜索未解析到有效结果（关键词: " + query + "）";
+                return "联网搜索未解析到有效结果（关键词: " + trimmed + "）";
             }
             return "联网搜索结果（Bing CN Top-" + items.size() + "）:\n" + String.join("\n", items);
         } catch (Exception e) {
-            log.warn("Web search failed: {}", e.getMessage());
-            return "联网搜索暂时不可用: " + e.getMessage();
+            // Never echo upstream URL/host/body back into the LLM context or tool logs.
+            log.warn("Web search failed: {}", e.getClass().getSimpleName());
+            return "联网搜索暂时不可用（内部原因已记录服务端日志）";
         }
     }
 
@@ -284,10 +308,16 @@ public class AgentTools {
         if (cityName == null || cityName.isBlank()) {
             return "请提供城市名称";
         }
+        String name = cityName.trim();
+        if (name.length() > MAX_CITY_NAME_LENGTH) {
+            return "城市名称过长，请输入有效的城市名";
+        }
+        // MP lambdaQuery renders an indexed #{?} parameter binding; the name is never concatenated
+        // into the SQL text, so no LIKE/string-interpolation injection is possible.
         City city = cityMapper.selectOne(
-                Wrappers.<City>lambdaQuery().eq(City::getName, cityName.trim()));
+                Wrappers.<City>lambdaQuery().eq(City::getName, name));
         if (city == null) {
-            return "未找到城市: " + cityName + "（示例库包含北京、上海、广州、深圳、武汉、成都、杭州、西安、重庆、长沙）";
+            return "未找到城市: " + name + "（示例库包含北京、上海、广州、深圳、武汉、成都、杭州、西安、重庆、长沙）";
         }
         return String.format("城市: %s | 省份: %s | 常住人口: %d万 | 简介: %s",
                 city.getName(), city.getProvince(), city.getPopulation(), city.getDescription());
@@ -295,17 +325,26 @@ public class AgentTools {
 
     @Tool(description = "直接查询任意城市的实时天气，返回温度、天气状况和风速。")
     public String getWeather(@ToolParam(description = "城市名称，如: 北京、上海、武汉") String cityName) {
+        if (cityName == null || cityName.isBlank()) {
+            return "请提供城市名称";
+        }
+        String name = cityName.trim();
+        if (name.length() > MAX_CITY_NAME_LENGTH) {
+            return "城市名称过长，请输入有效的城市名";
+        }
         try {
+            // Template variable {city} is percent-encoded by the HTTP builder, so '&', '#' and
+            // CR/LF in the city name cannot alter the query string or smuggle header injection.
             String geoJson = restClient.get()
-                    .uri("https://geocoding-api.open-meteo.com/v1/search?name={city}&count=1&language=zh&format=json", cityName)
+                    .uri("https://geocoding-api.open-meteo.com/v1/search?name={city}&count=1&language=zh&format=json", name)
                     .retrieve().body(String.class);
             JsonNode geo = objectMapper.readTree(geoJson);
             if (geo.path("results").isEmpty()) {
-                return "未找到城市: " + cityName;
+                return "未找到城市: " + name;
             }
             double lat = geo.path("results").get(0).path("latitude").asDouble();
             double lon = geo.path("results").get(0).path("longitude").asDouble();
-            String foundName = geo.path("results").get(0).path("name").asText(cityName);
+            String foundName = geo.path("results").get(0).path("name").asText(name);
 
             String weatherJson = restClient.get()
                     .uri("https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
@@ -320,9 +359,15 @@ public class AgentTools {
             return String.format("%s当前天气: %.1f°C，%s，风速 %.1f km/h",
                     foundName, temp, weatherCodeToZh(code), wind);
         } catch (Exception e) {
-            log.error("Weather lookup failed: {}", e.getMessage());
-            return "天气查询失败: " + e.getMessage();
+            // Never echo upstream URL/host/body back into the LLM context or tool logs.
+            log.warn("Weather lookup failed: {}", e.getClass().getSimpleName());
+            return "天气查询暂时不可用（内部原因已记录服务端日志）";
         }
+    }
+
+    /** Percent-encodes a single query-string value; exposed for the encoding-contract unit test. */
+    public static String encodeUrlParam(String raw) {
+        return URLEncoder.encode(raw, StandardCharsets.UTF_8);
     }
 
     private String stripHtml(String s) {
