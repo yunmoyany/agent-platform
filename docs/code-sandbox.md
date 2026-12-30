@@ -132,3 +132,13 @@ APP_SANDBOX_RATELIMITPERMINUTE=20
 
 - **Agent 工具接入**：后端只读 SQL 与 MCP 之外，可新增内置工具 `executeSandboxPython`，通过 `ToolContextHolder.currentUserId()` 调 `SandboxExecutionService.runCode(...)`；默认标记为高风险工具（接入 HITL 审批策略），并写入 `tool_source=SANDBOX` 工具日志。
 - **观测**：指标 `agent.sandbox.executions{status=...}` 与 `agent.sandbox.duration{status=...}` 已内置，可直接接入 Grafana。
+
+## 6. 作为 Agent 内置工具调用（executeSandboxPython）
+
+后端已提供可选内置工具 `executeSandboxPython(code, timeoutSeconds?)`（`com.agent.platform.tool.SandboxAgentTools`）：
+
+- **工具级 opt-in**：仅当 Agent 的 `enabledTools`（内置工具复选框“沙箱 Python 执行”）显式勾选 `executeSandboxPython` 时才会暴露给模型；新建 Agent 默认不启用。
+- **HITL 人工审批**：在 Agent 编辑页「人工审批 HITL」勾选 `沙箱代码执行前需审批 (executeSandboxPython)`（`approvalTools` 加入 `executeSandboxPython`），每次沙箱运行都会先经 `ObservableToolCallback` 走人工审批流程，并记录工具审计与 SSE 事件。
+- **租户归属安全**：执行时使用的 `userId` 仅从 `ToolContextHolder`（当前回合已认证用户）或 `SecurityContextHolder` 解析，**不接受模型传入的 `userId` 参数**，防止跨用户滥用配额与限流。
+- **故障安全返回**：沙箱关闭（`DISABLED`）、Docker 不可用（`DOCKER_UNAVAILABLE`）、超时（`TIMEOUT`）、执行失败（`FAILED`）和限流（HTTP 429）都会以清晰说明文本返回给模型，不会导致整个对话 SSE 中断，也不会向模型泄露 JDBC URL / 内网 IP / 堆栈细节。
+- **Checkpoint 恢复**：沙箱代码属于非幂等副作用执行，刻意不加入 `AgentCheckpointService.RESUMABLE_TOOLS` 跨进程延迟重放白名单，避免同一脚本被意外重复执行。
