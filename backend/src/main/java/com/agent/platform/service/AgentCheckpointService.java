@@ -55,6 +55,20 @@ public class AgentCheckpointService {
     private static final Set<String> SWEEPABLE_STATES = Set.of(STATE_WAITING_APPROVAL, STATE_APPROVED_PENDING_RESUME);
 
     /**
+     * Upper bound on how long a {@code RESUMING} claim may remain active before the holding
+     * process is assumed dead. Comfortably above the worst-case single read-only tool call
+     * (web/search/weather read timeouts are ~12s; SQL query timeout is 7s).
+     *
+     * <p>Stuck rows are CAS-failed to {@link #STATE_RESUME_FAILED} — they are <b>never</b>
+     * reverted to {@code APPROVED_PENDING_RESUME}: the tool may have partially executed, and a
+     * silent retry would break the at-most-once resume guarantee.</p>
+     */
+    private static final Duration RESUMING_STUCK_TIMEOUT = Duration.ofMinutes(10);
+
+    /** Terminal message stamped on a stuck RESUMING claim when the sweep fails it. */
+    private static final String RESUMING_STUCK_ERROR = "进程中断，恢复未完成；为防止重复执行，不自动重试";
+
+    /**
      * Built-in read-only tools that may be checkpointed and safely resumed.
      * No DB writes, no state mutation, no secondary HITL loop.
      */
@@ -246,6 +260,35 @@ public class AgentCheckpointService {
             }
             if (!stale.isEmpty()) {
                 log.info("Checkpoint sweep expired {} checkpoint(s)", stale.size());
+            }
+
+            // Stuck RESUMING claim: the holding process crashed between the one-shot resume claim
+            // and the RESUMED / RESUME_FAILED transition. CAS-fail to RESUME_FAILED only; do not
+            // roll back to APPROVED_PENDING_RESUME (at-most-once).
+            LocalDateTime stuckThreshold = now.minus(RESUMING_STUCK_TIMEOUT);
+            List<AiAgentCheckpoint> stuckResuming = checkpointMapper.selectList(
+                    Wrappers.<AiAgentCheckpoint>lambdaQuery()
+                            .eq(AiAgentCheckpoint::getState, STATE_RESUMING)
+                            .lt(AiAgentCheckpoint::getUpdatedAt, stuckThreshold)
+                            .last("LIMIT " + sweepBatchSize));
+            int stuckFailed = 0;
+            for (AiAgentCheckpoint row : stuckResuming) {
+                if (!STATE_RESUMING.equals(row.getState())) {
+                    continue; // defensive: DB query already filters, keep this guard for stale mocks/rows
+                }
+                int updated = checkpointMapper.update(null,
+                        Wrappers.<AiAgentCheckpoint>lambdaUpdate()
+                                .eq(AiAgentCheckpoint::getId, row.getId())
+                                .eq(AiAgentCheckpoint::getState, STATE_RESUMING)
+                                .set(AiAgentCheckpoint::getState, STATE_RESUME_FAILED)
+                                .set(AiAgentCheckpoint::getLastError, RESUMING_STUCK_ERROR)
+                                .set(AiAgentCheckpoint::getUpdatedAt, now));
+                if (updated > 0) {
+                    stuckFailed++;
+                }
+            }
+            if (stuckFailed > 0) {
+                log.info("Checkpoint sweep marked {} stuck RESUMING checkpoint(s) as RESUME_FAILED", stuckFailed);
             }
         } catch (Exception e) {
             log.warn("Checkpoint sweep failed: {}", e.getMessage());
