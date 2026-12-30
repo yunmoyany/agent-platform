@@ -52,6 +52,17 @@ class SafeUrlSecurityFixTest {
     }
 
     @Test
+    void rejectsReservedInvalidAndLocalhostSuffixesRegardlessOfDns() {
+        // RFC 2606 / RFC 6761 reserved suffixes must be rejected by name, not via DNS: local fake-IP / wildcard
+        // resolvers (e.g. Clash fake-ip pool in 198.18.0.0/16) answer A records even for .invalid names, and
+        // blocking 198.18.0.0/15 by IP would break real public domains on those proxy setups.
+        assertThrows(IllegalArgumentException.class,
+                () -> SafeUrlValidator.validateMcpEndpoint("http://anything-at-all.invalid:8080/sse"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SafeUrlValidator.validateMcpEndpoint("http://api.localhost:8080/sse"));
+    }
+
+    @Test
     void preservesNarrowExemptions() {
         // Local Ollama on loopback / default port stays allowed for the OLLAMA provider type.
         assertDoesNotThrow(() -> SafeUrlValidator.validateModelBaseUrl("http://127.0.0.1:11434", "OLLAMA"));

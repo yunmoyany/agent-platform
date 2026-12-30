@@ -92,8 +92,12 @@ public final class SafeUrlValidator {
             throw new UnsafeUrlException("本地 Ollama 仅允许访问默认端口 11434");
         }
 
-        if ("host.docker.internal".equals(lowerHost) || "localhost".equals(lowerHost)) {
-            throw new UnsafeUrlException("禁止访问本机或宿主机内部地址");
+        if ("host.docker.internal".equals(lowerHost) || "localhost".equals(lowerHost)
+                || lowerHost.equals("invalid") || lowerHost.endsWith(".invalid")
+                || lowerHost.endsWith(".localhost")) {
+            // RFC 2606 / RFC 6761 reserved names never identify a public model/MCP service; reject
+            // explicitly so a wildcard/fake-IP local resolver cannot map them onto a non-blocked IP.
+            throw new UnsafeUrlException("目标主机名为保留域名，禁止访问");
         }
 
         // Resolve DNS and inspect all returned IP addresses to defend against private IP & cloud IMDS access.
