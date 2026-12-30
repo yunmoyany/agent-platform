@@ -99,6 +99,7 @@
         <el-form-item label="人工审批 HITL">
           <el-checkbox-group v-model="form.approvalTools">
             <el-checkbox value="executeReadOnlySql">Text-to-SQL 查询前需审批 (executeReadOnlySql)</el-checkbox>
+            <el-checkbox value="executeSandboxPython">沙箱代码执行前需审批 (executeSandboxPython)</el-checkbox>
             <el-checkbox value="webSearch">联网搜索前需审批 (webSearch)</el-checkbox>
             <el-checkbox value="__MCP__">所有外部 MCP 工具调用前需审批 (__MCP__)</el-checkbox>
           </el-checkbox-group>

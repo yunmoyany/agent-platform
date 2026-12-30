@@ -9,12 +9,14 @@ import com.agent.platform.entity.AiModelProvider;
 import com.agent.platform.entity.AiSession;
 import com.agent.platform.tool.AgentTools;
 import com.agent.platform.tool.ObservableToolCallback;
+import com.agent.platform.tool.SandboxAgentTools;
 import com.agent.platform.tool.ToolExecutionContext;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -57,6 +59,14 @@ public class ChatService {
     private final AgentTools agentTools;
     private final ObjectMapper objectMapper;
     private final SessionTurnLockRegistry turnLockRegistry;
+
+    /** Optional sandbox tool bean; wired via setter so existing 11-arg constructor callers stay source-compatible. */
+    private SandboxAgentTools sandboxAgentTools;
+
+    @Autowired(required = false)
+    public void setSandboxAgentTools(SandboxAgentTools sandboxAgentTools) {
+        this.sandboxAgentTools = sandboxAgentTools;
+    }
 
     /** Maximum wait for any model response chunk before the stream is terminated as a timeout. */
     private static final Duration MODEL_RESPONSE_TIMEOUT = Duration.ofSeconds(180);
@@ -314,6 +324,15 @@ public class ChatService {
                 if (enabledBuiltins.contains(name)) {
                     boolean needApproval = approvalTools.contains(name);
                     result.add(new ObservableToolCallback(cb, "BUILTIN", needApproval, ctx, toolLogService, hitlApprovalService));
+                }
+            }
+            if (sandboxAgentTools != null) {
+                for (ToolCallback cb : ToolCallbacks.from(sandboxAgentTools)) {
+                    String name = cb.getToolDefinition().name();
+                    if (enabledBuiltins.contains(name)) {
+                        boolean needApproval = approvalTools.contains(name);
+                        result.add(new ObservableToolCallback(cb, "BUILTIN", needApproval, ctx, toolLogService, hitlApprovalService));
+                    }
                 }
             }
         }
