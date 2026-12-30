@@ -118,11 +118,13 @@ docker cp "$CNF_HOST" "${CONTAINER}:${CONTAINER_CNF}" >/dev/null
 
 FAIL=0
 
-# 执行 SQL；输出存入 SQL_OUT，退出码存入 SQL_RC（非阻塞命令替换不丢 rc）
+# 执行 SQL；输出存入 SQL_OUT，退出码存入 SQL_RC。
+# 注意：命令替换失败在 `set -e` 下会直接中断脚本，因此用 `|| SQL_RC=$?`
+# 兜底捕获退出码，让"预期被拒绝"的断言能走到 PASS/FAIL 分支而不是提前退出。
 exec_sql() {
     local sql="$1"
-    SQL_OUT="$(docker exec -i "$CONTAINER" mysql --defaults-extra-file="$CONTAINER_CNF" -N -B "$DB_NAME" -e "$sql" 2>&1)"
-    SQL_RC=$?
+    SQL_RC=0
+    SQL_OUT="$(docker exec -i "$CONTAINER" mysql --defaults-extra-file="$CONTAINER_CNF" -N -B "$DB_NAME" -e "$sql" 2>&1)" || SQL_RC=$?
 }
 
 echo "================================================================"
