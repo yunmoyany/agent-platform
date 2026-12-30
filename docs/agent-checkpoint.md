@@ -145,6 +145,15 @@ agentCheckpointService.expireIfStale(approvalId);
 - `RESUMED` 展示 `resultText`；`RESUME_FAILED` 展示 `lastError` 友好提示；`REJECTED / EXPIRED` 置灰不可恢复；
 - 也可在 `approval_resolved` SSE 事件后刷新一次列表，无需长轮询。
 
+### 恢复结果回写会话历史（闭环）
+
+恢复成功后，工具结果不能只停留在恢复中心弹窗：`resumeApproved` 在一次性 CAS 把状态推进到 `RESUMED`（影响行数 `==1`）之后，会把结果摘要作为一条 `assistant` 消息回写来源会话，使后续对话上下文与消息列表都能看到本次恢复产出。
+
+- **写入路径**：复用 `HistoryService.appendAssistantMessage(userId, sessionId, content, …)`，归属校验（NOT_FOUND / FORBIDDEN）、消息计数与历史缓存失效（`evictCache`）均由该方法完成，不另开写库通道。
+- **消息格式**：`[恢复执行 <toolName> (checkpoint: <checkpointKey> cp-<24hex>)]` + 工具结果摘要（摘要截断 4000 字符），文本明确标识来源与 checkpoint 键，便于追溯与幂等识别。
+- **幂等**：写库前按 `session_id + user_id + role='assistant'` + 消息内容中的 `cp-<24hex>` 标记做存在性预检；已存在则跳过。配合 `APPROVED_PENDING_RESUME → RESUMING` 的一次性 CAS 认领，重复恢复 / 并发重放不会写入第二条相同结果；预检读取失败时 fail-open（不屏蔽结果），工具本身仍受 CAS 至多执行一次约束。
+- **非阻断**：回写会话消息的任何异常只记 `warn`，不回滚已 `RESUMED` 的恢复，也不向调用方抛 500；工具执行失败落 `RESUME_FAILED` 时不写会话消息。
+
 ## 7. 配置项（均带默认值，无需改 `application.yml`）
 
 | 键 | 默认 | 说明 |
@@ -168,4 +177,5 @@ agentCheckpointService.expireIfStale(approvalId);
 - 工具异常落 `RESUME_FAILED`，错误信息截断持久化；
 - 非白名单工具不跟踪；批量清扫两条超期记录；列表 limit 钳制到 100；缺失审批决议为 no-op；
 - Controller 层：列表 / 详情 / 恢复响应结构、409 冲突、404 不存在映射。
+- 会话闭环：成功恢复回写一条带来源标记的会话消息；已存在标记不重复写；跨用户恢复在写入前拒绝；回写异常不影响 `RESUMED` 返回；工具失败不落会话消息；旧构造器（无消息 Mapper）不抛 NPE。
 
