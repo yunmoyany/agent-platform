@@ -50,13 +50,20 @@ node scripts/validate-env-compose.mjs --strict
 | **B** | 核对 compose `backend` 服务 `environment:` 注入的变量与 `application.yml` 引用变量是否对齐；应用引用但 compose 未注入且无默认值兜底 → **ERROR**；有默认开发值 → WARN / INFO | ERROR / WARN / INFO |
 | **C** | 核对 `.env.example` 是否覆盖应用与 compose 引用的关键变量；未列出且应用侧、compose 侧均无默认值兜底 → **ERROR**；有默认开发值 → WARN / INFO；compose 经源变量（如 `DB_PASSWORD <- MYSQL_PASSWORD`）注入且源变量已在示例中 → OK | ERROR / WARN / INFO / OK |
 | **D** | 凭证一致性核对（密码脱敏，仅报一致 / 不一致）：<br>D1 只读账号：compose `SQL_READONLY_DB_PASSWORD` 默认值 ↔ init SQL `CREATE USER` 密码 / 用户名；<br>D2 主库账号：`MYSQL_USER` / `MYSQL_PASSWORD` ↔ 后端 `DB_USERNAME` / `DB_PASSWORD` 默认值；<br>D3 Redis：redis 服务 `REDIS_PASSWORD` ↔ 后端 `REDIS_PASSWORD` 默认值 | 不一致 → ERROR |
-| **E** | 扫描 compose 与 `application.yml` 中残留的公开硬编码弱密钥 / 弱密码默认值（明显弱口令如 `123456`，以及随仓库公开的开发默认密钥串），给出生产强校验建议 | WARN |
+| **E** | 扫描 compose 与 `application.yml` 中残留的公开硬编码弱密钥 / 弱密码默认值（明显弱口令如 `123456`，以及随仓库公开的开发默认密钥串），给出生产强校验建议。**非密钥开关 / 数值参数双重排除**：名称为 `ENFORCE_*`、`*_ENABLED`、`*_FAIL_OPEN`、`*_TIMEOUT_SECONDS`、`*_EXPIRATION_SECONDS`、`*_PER_MINUTE` 等开关/数值后缀的变量，以及默认值为布尔字面量 `true`/`false` 或纯整数的条目，不纳入密钥扫描；含 `PASSWORD`/`SECRET`/`API_KEY`/`CRYPTO`/`TOKEN`/`CREDENTIAL` 的真正密钥变量（含各 `*_API_KEY`）仍保留检查 | WARN |
 
 ---
 
 ## 4. 本次仓库审计结论（2026-12-30）
 
-本次在 `chore/env-config-guard` 工作树运行 `node scripts/validate-env-compose.mjs` 与 `--strict`：**ERROR = 0**，strict 模式退出码为 0；WARN 均为开发默认密钥提示，不阻断启动。
+本次在 `fix/env-guard-false-positive` 工作树运行 `node scripts/validate-env-compose.mjs` 与 `--strict`，实跑结果：**ERROR=0，WARN=11，INFO=79，OK=64**，strict 模式退出码为 0。
+
+WARN 构成（共 11 条，均不阻断启动）：
+
+- **E 节开发默认密钥提示 10 条**：`application.yml` 4 条（`DB_PASSWORD`、`REDIS_PASSWORD`、`JWT_SECRET`、`CRYPTO_SECRET`），`docker-compose.yml` 6 条（`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`REDIS_PASSWORD`、`SQL_READONLY_DB_PASSWORD`、`JWT_SECRET`、`CRYPTO_SECRET`）；
+- **B 节映射提示 1 条**：`RERANK_API_KEY` 未由 compose 单独注入，回退应用侧嵌套默认值（复用 `EMBEDDING_API_KEY`）。
+
+> 布尔开关 / 数值参数（如 `ENFORCE_STRONG_SECRETS`、`SQL_TOOL_ENABLED`、`JWT_BLACKLIST_FAIL_OPEN`、各 `*_PER_MINUTE` / `*_SECONDS`）已按名称后缀 + 值类型双重排除，不再误报为密钥。
 
 ### 4.1 阻断性问题（ERROR）
 
@@ -70,7 +77,7 @@ node scripts/validate-env-compose.mjs --strict
 | D1 只读账号用户名 | `docker-compose.yml:92` `SQL_READONLY_DB_USERNAME` 默认值 | `ops/mysql/init/01-readonly-user.sql:18` 用户名 `agent_readonly` | **一致** |
 | D2 主库用户名 | `docker-compose.yml:9` `MYSQL_USER`、`:89` `DB_USERNAME` | `application.yml:13` `DB_USERNAME` 默认值 | **一致** |
 | D2 主库密码 | `docker-compose.yml:10` `MYSQL_PASSWORD`、`:90` `DB_PASSWORD` | `application.yml:14` `DB_PASSWORD` 默认值 | **一致** |
-| D3 Redis 密码 | `docker-compose.yml:39` / `:47` redis 服务 `REDIS_PASSWORD`、`:96` 后端 `REDIS_PASSWORD` | `application.yml:28` `REDIS_PASSWORD` 默认值 | **一致** |
+| D3 Redis 密码 | `docker-compose.yml:39` / `:47` redis 服务 `REDIS_PASSWORD`、`:96` 后端 `REDIS_PASSWORD` | `application.yml:31` `REDIS_PASSWORD` 默认值 | **一致** |
 
 ### 4.3 已确认风险：仓库内残留的开发默认密钥（WARN，生产必须覆盖）
 
@@ -79,9 +86,9 @@ node scripts/validate-env-compose.mjs --strict
 | 文件 | 行号 | 变量 |
 | :--- | :---: | :--- |
 | `backend/src/main/resources/application.yml` | 14 | `DB_PASSWORD` |
-| `backend/src/main/resources/application.yml` | 28 | `REDIS_PASSWORD` |
-| `backend/src/main/resources/application.yml` | 52 | `JWT_SECRET` |
-| `backend/src/main/resources/application.yml` | 54 | `CRYPTO_SECRET` |
+| `backend/src/main/resources/application.yml` | 31 | `REDIS_PASSWORD` |
+| `backend/src/main/resources/application.yml` | 55 | `JWT_SECRET` |
+| `backend/src/main/resources/application.yml` | 57 | `CRYPTO_SECRET` |
 | `docker-compose.yml` | 7 | `MYSQL_ROOT_PASSWORD` |
 | `docker-compose.yml` | 10 | `MYSQL_PASSWORD` |
 | `docker-compose.yml` | 39 | `REDIS_PASSWORD` |
@@ -98,8 +105,8 @@ node scripts/validate-env-compose.mjs --strict
 
 ### 4.4 观察项（非阻断，供后续优化参考）
 
-- `application.yml:66` `RERANK_API_KEY` 嵌套回退到 `EMBEDDING_API_KEY`；compose 未单独注入 `RERANK_API_KEY`。若百炼 API Key 缺失，Rerank 能力将随 Embedding Key 一并不可用，属设计内回退。
-- 下列内部配置变量有应用侧默认值，但 compose 未注入，依赖默认值运行：`SERVER_PORT`、`REDIS_DB`、`JWT_EXPIRATION_SECONDS`、`RATE_LIMIT_CHAT_PER_MINUTE`、`RATE_LIMIT_AUTH_PER_MINUTE`、`RATE_LIMIT_EVAL_PER_MINUTE`、`RERANK_ENDPOINT`、`RERANK_MODEL`、`RERANK_ENABLED`、`QDRANT_COLLECTION`、`KB_UPLOAD_DIR`、`SQL_TOOL_ENABLED`、`SQL_TOOL_QUERY_TIMEOUT_SECONDS`。如生产需要覆盖，可在 `.env.example` 补充说明。
+- `application.yml:78` `RERANK_API_KEY` 嵌套回退到 `EMBEDDING_API_KEY`；`.env.example:51` 已列出该键（留空回退），但 compose 未单独注入。若百炼 API Key 缺失，Rerank 能力将随 Embedding Key 一并不可用，属设计内回退。
+- 下列内部配置变量有应用侧默认值，但 compose 未注入，依赖默认值运行：`SERVER_PORT`、`REDIS_DB`、`JWT_EXPIRATION_SECONDS`、`RATE_LIMIT_CHAT_PER_MINUTE`、`RATE_LIMIT_AUTH_PER_MINUTE`、`RATE_LIMIT_EVAL_PER_MINUTE`、`RERANK_ENDPOINT`、`QDRANT_COLLECTION`、`KB_UPLOAD_DIR`。其中 `RERANK_MODEL`、`RERANK_ENABLED`、`SQL_TOOL_ENABLED`、`SQL_TOOL_QUERY_TIMEOUT_SECONDS` 已列入 `.env.example`；其余如生产需要覆盖，可再补充示例。
 - （超出本脚本范围）Java 源码 `@Value` 注解中同样携带了与 `application.yml` 一致的开发默认密钥（`JwtUtil.java`、`CryptoUtil.java`）；另有部分 `@Value` 属性（语义缓存、分块参数等）未在 `application.yml` 中显式列出，仅以注解默认值兜底。后续可扩展本脚本一并扫描。
 
 ---
