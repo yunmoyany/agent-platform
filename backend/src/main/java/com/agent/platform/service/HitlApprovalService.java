@@ -2,6 +2,7 @@ package com.agent.platform.service;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.ToolParamMasker;
 import com.agent.platform.entity.AiApprovalRequest;
 import com.agent.platform.mapper.ApprovalRequestMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -75,7 +76,9 @@ public class HitlApprovalService {
         row.setTraceId(traceId);
         row.setToolName(toolName);
         row.setToolSource(toolSource);
-        row.setToolParams(toolParams != null && toolParams.length() > 2000 ? toolParams.substring(0, 2000) : toolParams);
+        // Approval rows are echo-only (listRecent / detail responses): persist a masked, code-point-safe
+        // truncated copy so secrets never land in the audit table or leak through the approval UI.
+        row.setToolParams(ToolParamMasker.maskAndTruncate(toolParams, 2000));
         row.setStatus("PENDING");
         // Register CompletableFuture BEFORE DB insert to establish happens-before ordering
         // and eliminate lost-wakeup races if decide() arrives immediately after the row is visible.
@@ -86,7 +89,10 @@ public class HitlApprovalService {
             pending.remove(id);
             throw ex;
         }
-        safeCreateWaitingApproval(userId, sessionId, id, toolName, row.getToolParams());
+        // The checkpoint retains the ORIGINAL params: resumeApproved() replays the resumable tool by
+        // parsing this JSON, so masking it here would break replay. Resumable tools are read-only
+        // built-ins whose params carry no credentials (see AgentCheckpointService.RESUMABLE_TOOLS).
+        safeCreateWaitingApproval(userId, sessionId, id, toolName, toolParams);
         log.info("HITL approval created: id={}, user={}, tool={}", id, userId, toolName);
         return id;
     }
