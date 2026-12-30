@@ -168,12 +168,12 @@ public class HitlApprovalService {
             JsonNode n = objectMapper.readTree(payload);
             String approvalId = n.path("approvalId").asText("");
             if (approvalId.isBlank()) return;
-            ApprovalDecision decision = new ApprovalDecision(
-                    n.path("approved").asBoolean(false),
-                    n.path("status").asText("REJECTED"),
-                    n.path("note").asText("")
-            );
-            completeLocal(approvalId, decision);
+            ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
+            if (dbDecision != null) {
+                completeLocal(approvalId, dbDecision);
+            } else {
+                log.debug("HITL Pub/Sub hint for {} ignored without terminal DB state; awaiting DB reconcile", approvalId);
+            }
         } catch (Exception e) {
             log.warn("Failed to process HITL Pub/Sub message: {}", e.getMessage());
         }

@@ -93,17 +93,20 @@ public final class SafeSqlValidator {
             throw new IllegalArgumentException("SQL 语句不能为空");
         }
         String sql = rawSql.trim();
-        if (sql.endsWith(";")) {
+        String masked = maskQuotedSections(sql);
+        // Allow at most one trailing terminator semicolon outside quoted literals/identifiers.
+        if (sql.endsWith(";") && masked.charAt(masked.length() - 1) == ';') {
             sql = sql.substring(0, sql.length() - 1).trim();
+            masked = maskQuotedSections(sql);
         }
-        if (sql.contains(";")) {
+        if (masked.contains(";")) {
             throw new IllegalArgumentException("禁止执行多条 SQL 语句（检测到多余分号）");
         }
-        if (sql.contains("--") || sql.contains("/*") || sql.contains("*/") || sql.contains("#")) {
+        if (masked.contains("--") || masked.contains("/*") || masked.contains("*/") || masked.contains("#")) {
             throw new IllegalArgumentException("禁止在 SQL 中使用注释符号");
         }
-        String upper = sql.toUpperCase(Locale.ROOT);
-        if (upper.contains("INTO OUTFILE") || upper.contains("INTO DUMPFILE")) {
+        String upperMasked = masked.toUpperCase(Locale.ROOT);
+        if (upperMasked.contains("INTO OUTFILE") || upperMasked.contains("INTO DUMPFILE")) {
             throw new IllegalArgumentException("禁止使用 INTO OUTFILE / DUMPFILE 导出文件");
         }
 
@@ -318,6 +321,43 @@ public final class SafeSqlValidator {
             }
             ps.setLimit(safeLimit);
         }
+    }
+
+    /**
+     * Replaces quoted string literals / quoted identifiers with spaces of identical length so lexical
+     * checks for comments, statement separators and file-export keywords never misfire on literal data
+     * such as {@code 'A--B;C'} while still inspecting every character outside quotes.
+     */
+    private static String maskQuotedSections(String sql) {
+        StringBuilder out = new StringBuilder(sql.length());
+        char quote = 0;
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < sql.length()) {
+                    out.append("  ");
+                    i++;
+                    continue;
+                }
+                if (c == quote) {
+                    if (i + 1 < sql.length() && sql.charAt(i + 1) == quote) {
+                        out.append("  ");
+                        i++;
+                        continue;
+                    }
+                    quote = 0;
+                }
+                out.append(' ');
+            } else {
+                if (c == '\'' || c == '"' || c == '`') {
+                    quote = c;
+                    out.append(' ');
+                } else {
+                    out.append(c);
+                }
+            }
+        }
+        return out.toString();
     }
 
     private static String stripQuotes(String identifier) {
