@@ -1,0 +1,112 @@
+package com.agent.platform.config;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import javax.sql.DataSource;
+
+/**
+ * Dedicated read-only datasource wiring for the built-in Text-to-SQL tool.
+ *
+ * <p>Two guardrails are kept explicitly compatible with the rest of the application:</p>
+ * <ul>
+ *   <li>The primary {@link JdbcTemplate} is re-declared here as {@code @Primary}, because Spring
+ *       Boot's {@code JdbcTemplateAutoConfiguration} is conditional on a missing {@code JdbcTemplate}
+ *       bean — registering the dedicated read-only template would otherwise suppress the primary one
+ *       and break every business injector by-type.</li>
+ *   <li>The SQL tool's {@link TransactionTemplate} wraps a locally instantiated
+ *       {@link DataSourceTransactionManager} that is NOT exposed as a {@code PlatformTransactionManager}
+ *       bean. Otherwise Spring Boot's transaction auto-configuration would back off and the primary
+ *       datasource's AOP {@code @Transactional} proxies would lose their transaction manager.</li>
+ * </ul>
+ */
+@Slf4j
+@Configuration
+@EnableConfigurationProperties(SqlToolProperties.class)
+public class SqlToolDataSourceConfig {
+
+    /**
+     * Primary JdbcTemplate bound to the primary datasource, preserving the original by-type injection
+     * semantics for {@code HealthController}, {@code BuiltinMcpController} and other business consumers.
+     */
+    @Primary
+    @Bean(name = "jdbcTemplate")
+    public JdbcTemplate primaryJdbcTemplate(DataSource dataSource) {
+        return new JdbcTemplate(dataSource);
+    }
+
+    /**
+     * Dedicated read-only datasource. When the feature is disabled or the dedicated username is
+     * blank, the primary datasource is returned unchanged (the SQL tool then runs inside its own
+     * read-only transaction on the primary pool) instead of failing startup.
+     */
+    @Bean(name = "sqlToolDataSource")
+    public DataSource sqlToolDataSource(SqlToolProperties properties, DataSource primaryDataSource) {
+        SqlToolProperties.Datasource ds = properties.getDatasource();
+        boolean dedicated = properties.isEnabled()
+                && ds.getUsername() != null && !ds.getUsername().isBlank();
+
+        if (!dedicated) {
+            log.info("SQL tool dedicated read-only datasource disabled or username not configured; "
+                    + "falling back to primary datasource (read-only transaction mode only).");
+            return primaryDataSource;
+        }
+
+        HikariConfig pool = new HikariConfig();
+        if (ds.getUrl() != null && !ds.getUrl().isBlank()) {
+            pool.setJdbcUrl(ds.getUrl());
+        } else if (primaryDataSource instanceof HikariDataSource primaryHikari) {
+            pool.setJdbcUrl(primaryHikari.getJdbcUrl());
+        }
+        pool.setUsername(ds.getUsername());
+        pool.setPassword(ds.getPassword());
+        pool.setDriverClassName(ds.getDriverClassName());
+        pool.setMaximumPoolSize(ds.getMaximumPoolSize());
+        pool.setMinimumIdle(ds.getMinimumIdle());
+        pool.setConnectionTimeout(ds.getConnectionTimeout());
+        pool.setMaxLifetime(ds.getMaxLifetime());
+        pool.setReadOnly(ds.isReadOnly());
+        pool.setPoolName("sql-tool-readonly-pool");
+        // Do not force a physical connection at startup: the pool connects lazily on first query so
+        // environments without a reachable MySQL (e.g. unit-test slices) still start cleanly.
+        pool.setInitializationFailTimeout(-1);
+        log.info("SQL tool dedicated read-only pool provisioned for user '{}' (maxPoolSize={}).",
+                ds.getUsername(), ds.getMaximumPoolSize());
+        return new HikariDataSource(pool);
+    }
+
+    /** Read-only JdbcTemplate for the SQL tool, with the configured query timeout enforced per statement. */
+    @Bean(name = "sqlToolJdbcTemplate")
+    public JdbcTemplate sqlToolJdbcTemplate(@Qualifier("sqlToolDataSource") DataSource dataSource,
+                                           SqlToolProperties properties) {
+        JdbcTemplate template = new JdbcTemplate(dataSource);
+        template.setQueryTimeout(properties.getQueryTimeoutSeconds());
+        return template;
+    }
+
+    /**
+     * Read-only transaction template used only by the SQL tool: {@code PROPAGATION_REQUIRES_NEW},
+     * read-only, bounded by the configured query timeout. The local transaction manager is never
+     * registered as a top-level {@code PlatformTransactionManager} bean.
+     */
+    @Bean(name = "sqlToolTxTemplate")
+    public TransactionTemplate sqlToolTxTemplate(@Qualifier("sqlToolDataSource") DataSource dataSource,
+                                                SqlToolProperties properties) {
+        DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setReadOnly(true);
+        template.setTimeout(properties.getQueryTimeoutSeconds());
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template;
+    }
+}

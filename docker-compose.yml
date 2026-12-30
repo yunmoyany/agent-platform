@@ -19,6 +19,7 @@ services:
       - "127.0.0.1:3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
+      - ./ops/mysql/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 10s
@@ -87,6 +88,9 @@ services:
       DB_URL: "jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-agent_platform}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true"
       DB_USERNAME: ${MYSQL_USER:-agent}
       DB_PASSWORD: ${MYSQL_PASSWORD:-AgentDb#2026!}
+      # Text-to-SQL 专属只读账号（最小 SELECT 权限；生产请通过 .env 覆盖默认密码）
+      SQL_READONLY_DB_USERNAME: ${SQL_READONLY_DB_USERNAME:-agent_readonly}
+      SQL_READONLY_DB_PASSWORD: ${SQL_READONLY_DB_PASSWORD:-AgentReadOnly#2026!}
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-AgentRedis#2026!}
