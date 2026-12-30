@@ -19,7 +19,7 @@ class SqlToolPropertiesTest {
         assertEquals(SqlToolProperties.DEFAULT_ALLOWED_TABLES, props.getAllowedTables());
         assertEquals(8, props.getAllowedTables().size());
         assertEquals(SqlToolProperties.DEFAULT_MASKED_COLUMNS, props.getMaskedColumns());
-        assertEquals(8, props.getMaskedColumns().size());
+        assertEquals(12, props.getMaskedColumns().size());
         assertEquals(2000L, props.getSlowQueryMs());
     }
 
