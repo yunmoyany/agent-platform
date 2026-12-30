@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
@@ -147,7 +148,7 @@ class SqlWave3RedTeamFixTest {
     @Test
     void executeReadOnlySqlNeverLeaksJdbcUrlsIpsOrCredentialsOnDatabaseFailure() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        when(jdbc.queryForList(anyString())).thenThrow(new RuntimeException(
+        when(jdbc.query(anyString(), any(ResultSetExtractor.class))).thenThrow(new RuntimeException(
                 "BadSqlGrammarException: Table 'secret_db.x' doesn't exist at jdbc:mysql://10.9.8.7:3306/secret_db?password=topSecretPwd"));
         AgentTools tools = buildAgentToolsWithMockJdbc(jdbc);
         ToolContextHolder.bind(42L);
@@ -163,7 +164,7 @@ class SqlWave3RedTeamFixTest {
     @Test
     void executeReadOnlySqlEndToEndMasksSensitiveColumnsAndBlocksAliasBypass() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        when(jdbc.queryForList(anyString())).thenReturn(List.of(Map.of(
+        when(jdbc.query(anyString(), any(ResultSetExtractor.class))).thenReturn(List.of(Map.of(
                 "phone", "13800001234", "tool_params", "{\"apiKey\":\"sk-live-123\"}", "city", "北京")));
         AgentTools tools = buildAgentToolsWithMockJdbc(jdbc);
         ToolContextHolder.bind(42L);
@@ -177,6 +178,7 @@ class SqlWave3RedTeamFixTest {
         clearInvocations(jdbc);
         String aliasOut = tools.executeReadOnlySql("SELECT phone AS p FROM ai_session");
         assertTrue(aliasOut.contains("失败"), aliasOut);
-        verify(jdbc, never()).queryForList(anyString());
+        verify(jdbc, never()).query(anyString(), any(ResultSetExtractor.class));
     }
 }
+
