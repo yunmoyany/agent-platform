@@ -41,15 +41,28 @@ public class HitlApprovalService {
     private final ApprovalRequestMapper approvalMapper;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final AgentCheckpointService checkpointService;
     private final ConcurrentHashMap<String, PendingHolder> pending = new ConcurrentHashMap<>();
 
     @Autowired
     public HitlApprovalService(ApprovalRequestMapper approvalMapper,
                                @Autowired(required = false) StringRedisTemplate redisTemplate,
-                               ObjectMapper objectMapper) {
+                               ObjectMapper objectMapper,
+                               AgentCheckpointService checkpointService) {
         this.approvalMapper = approvalMapper;
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
+        this.checkpointService = checkpointService;
+    }
+
+    /**
+     * Legacy 3-arg seam for isolated unit tests; checkpoint integration is disabled
+     * ({@code checkpointService} is null and every hook becomes a no-op).
+     */
+    public HitlApprovalService(ApprovalRequestMapper approvalMapper,
+                               StringRedisTemplate redisTemplate,
+                               ObjectMapper objectMapper) {
+        this(approvalMapper, redisTemplate, objectMapper, null);
     }
 
     public String createPending(Long userId, Long sessionId, String traceId,
@@ -73,6 +86,7 @@ public class HitlApprovalService {
             pending.remove(id);
             throw ex;
         }
+        safeCreateWaitingApproval(userId, sessionId, id, toolName, row.getToolParams());
         log.info("HITL approval created: id={}, user={}, tool={}", id, userId, toolName);
         return id;
     }
@@ -96,6 +110,7 @@ public class HitlApprovalService {
                     ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
                     if (dbDecision != null) {
                         holder.future.complete(dbDecision);
+                        syncCheckpointToDbDecision(approvalId, dbDecision);
                         return dbDecision;
                     }
                     if (System.currentTimeMillis() >= deadlineMs) {
@@ -154,6 +169,8 @@ public class HitlApprovalService {
         completeLocal(approvalId, decision);
         // 2. Cross-instance Redis Pub/Sub broadcast for multi-replica deployments
         publishDecision(approvalId, decision);
+        // 3. Persist the approval terminal state in the Agent checkpoint (non-blocking).
+        safeOnApprovalResolved(approvalId, approved, cleanNote);
 
         log.info("HITL approval decided (CAS + PubSub): id={}, status={}", approvalId, finalStatus);
         return row;
@@ -171,6 +188,7 @@ public class HitlApprovalService {
             ApprovalDecision dbDecision = readDecisionFromDb(approvalId);
             if (dbDecision != null) {
                 completeLocal(approvalId, dbDecision);
+                syncCheckpointToDbDecision(approvalId, dbDecision);
             } else {
                 log.debug("HITL Pub/Sub hint for {} ignored without terminal DB state; awaiting DB reconcile", approvalId);
             }
@@ -247,6 +265,50 @@ public class HitlApprovalService {
                             .set(AiApprovalRequest::getDecisionNote, "等待人工审批超时")
                             .set(AiApprovalRequest::getDecidedTime, LocalDateTime.now()));
         } catch (Exception ignored) {
+        }
+        safeExpireIfStale(approvalId);
+    }
+
+    // ==================== Checkpoint hooks (non-blocking) ====================
+
+    private void safeCreateWaitingApproval(Long userId, Long sessionId, String approvalId,
+                                           String toolName, String toolParams) {
+        if (checkpointService == null) return;
+        try {
+            checkpointService.createWaitingApproval(userId, sessionId, approvalId, toolName, toolParams, null);
+        } catch (Exception e) {
+            log.warn("Checkpoint sync failed (non-blocking): {}", e.getMessage());
+        }
+    }
+
+    private void safeOnApprovalResolved(String approvalId, boolean approved, String note) {
+        if (checkpointService == null) return;
+        try {
+            checkpointService.onApprovalResolved(approvalId, approved, note);
+        } catch (Exception e) {
+            log.warn("Checkpoint sync failed (non-blocking): {}", e.getMessage());
+        }
+    }
+
+    private void safeExpireIfStale(String approvalId) {
+        if (checkpointService == null) return;
+        try {
+            checkpointService.expireIfStale(approvalId);
+        } catch (Exception e) {
+            log.warn("Checkpoint sync failed (non-blocking): {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Aligns the persisted checkpoint with the terminal DB decision after a reconcile / Pub/Sub
+     * wakeup. TIMEOUT rows are expired; APPROVED / REJECTED rows are pushed to their terminal state.
+     */
+    private void syncCheckpointToDbDecision(String approvalId, ApprovalDecision decision) {
+        if (decision == null) return;
+        if ("TIMEOUT".equals(decision.getStatus())) {
+            safeExpireIfStale(approvalId);
+        } else {
+            safeOnApprovalResolved(approvalId, decision.isApproved(), decision.getNote());
         }
     }
 
