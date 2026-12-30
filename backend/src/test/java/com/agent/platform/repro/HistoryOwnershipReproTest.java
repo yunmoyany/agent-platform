@@ -31,7 +31,7 @@ import static org.mockito.Mockito.*;
 class HistoryOwnershipReproTest {
 
     private HistoryService newService(SessionMapper sessionMapper, MessageMapper messageMapper) {
-        return new HistoryService(sessionMapper, messageMapper,
+        return new HistoryService(sessionMapper, messageMapper, mock(com.agent.platform.mapper.AgentMapper.class),
                 mock(StringRedisTemplate.class), new ObjectMapper());
     }
 
