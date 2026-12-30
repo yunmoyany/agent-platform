@@ -2,6 +2,7 @@ package com.agent.platform.tool;
 
 import com.agent.platform.common.BusinessException;
 import com.agent.platform.common.ErrorCode;
+import com.agent.platform.common.ErrorTextSanitizer;
 import com.agent.platform.service.HitlApprovalService;
 import com.agent.platform.service.ToolLogService;
 import lombok.extern.slf4j.Slf4j;
@@ -146,11 +147,21 @@ public class ObservableToolCallback implements ToolCallback {
             return result;
         } catch (Exception e) {
             long costMs = System.currentTimeMillis() - start;
-            String errMsg = truncate(e.getMessage(), 400);
-            // Full stack stays in the audit log; the model-facing string only carries a classified category + trimmed message.
-            log.warn("Tool execution failed [{}]: {}", toolName, errMsg, e);
-
             String prefix = classifyErrorPrefix(e);
+            String errMsg;
+            if (e instanceof BusinessException) {
+                errMsg = ErrorTextSanitizer.scrubSensitive(e.getMessage(), "业务处理异常，请稍后重试");
+            } else if (e instanceof InterruptedException || e instanceof java.util.concurrent.TimeoutException
+                    || e.getClass().getSimpleName().contains("Timeout")) {
+                errMsg = "执行超时或被中断（详情已记录服务端日志）";
+            } else {
+                // Generic exception messages often carry JDBC URLs, SQL snippets, internal IPs/ports or local paths.
+                errMsg = "内部执行异常（详情已记录服务端日志），请稍后重试或换一种方式提问";
+            }
+            errMsg = truncate(errMsg, 400);
+            // Full stack trace stays in server logs only; SSE, tool logs, chat snapshots and LLM see only the sanitized summary.
+            log.warn("Tool execution failed [{}] type={}: {}", toolName, e.getClass().getSimpleName(), e);
+
             Map<String, Object> endEvent = new LinkedHashMap<>();
             endEvent.put("callId", callId);
             endEvent.put("toolName", toolName);
