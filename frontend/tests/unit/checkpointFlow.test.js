@@ -154,8 +154,9 @@ describe('CheckpointsView 恢复失败的 loading 复位', () => {
 
     expect(request.post).toHaveBeenCalledTimes(1)
     expect(resumeBtn.classes('is-loading')).toBe(false)
-    // 失败后不触发列表刷新
-    expect(request.get.mock.calls.length).toBe(1)
+    // 失败后不触发 HITL 列表刷新（挂载时另有 1 次 /checkpoints/streams 请求）
+    const hitlCalls = request.get.mock.calls.filter(([u]) => u === '/checkpoints')
+    expect(hitlCalls).toHaveLength(1)
 
     wrapper.unmount()
   })

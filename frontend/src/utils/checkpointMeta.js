@@ -61,6 +61,47 @@ export function isActiveState(state) {
   return !isTerminalState(state)
 }
 
+// ---------------------------------------------------------------------------
+// 长流断点续传（AiCheckpointStream）状态展示
+// 状态与后端流式 checkpoint 状态机保持一致：
+// STREAMING -> SUSPENDED / RESUMING -> RESUMED / RESUME_FAILED，STOPPED / AUTO_EXPIRED 为终止态。
+// ---------------------------------------------------------------------------
+
+const STREAM_STATE_META = {
+  STREAMING: { label: '生成中', tagType: 'primary' },
+  SUSPENDED: { label: '已中断可续传', tagType: 'warning' },
+  RESUMING: { label: '续传中', tagType: 'primary' },
+  RESUMED: { label: '已完成', tagType: 'success' },
+  RESUME_FAILED: { label: '续写失败', tagType: 'danger' },
+  STOPPED: { label: '已手动停止', tagType: 'info' },
+  AUTO_EXPIRED: { label: '已过期', tagType: 'info' },
+}
+
+/** 流式状态 -> 中文文案映射（只读使用，勿外部改写）。 */
+export const STREAM_STATE_LABELS = Object.freeze(
+  Object.fromEntries(Object.entries(STREAM_STATE_META).map(([k, v]) => [k, v.label]))
+)
+
+/** 流式状态中文文案；未知状态原样返回。 */
+export function streamStateLabel(state) {
+  return STREAM_STATE_LABELS[state] || state || '未知'
+}
+
+/** 流式状态对应的 Element Plus tag 类型。 */
+export function streamStateType(state) {
+  return STREAM_STATE_META[state]?.tagType || 'info'
+}
+
+/** 仅「已中断可续传」状态允许触发原地续写。 */
+export function canResumeStream(row) {
+  return !!row && row.state === 'SUSPENDED'
+}
+
+/** 正在生成 / 续传中的行不展示操作按钮，其余状态可查看已持久化片段。 */
+export function canViewStreamFragment(row) {
+  return !!row && row.state !== 'STREAMING' && row.state !== 'RESUMING'
+}
+
 function truncate(s, maxLen) {
   if (s == null) return ''
   const text = String(s)

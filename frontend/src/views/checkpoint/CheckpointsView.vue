@@ -7,7 +7,7 @@
       </div>
       <div class="header-actions">
         <el-switch v-model="autoRefresh" inline-prompt active-text="自动刷新" inactive-text="自动刷新" @change="startPolling" />
-        <el-button :loading="loading" @click="loadList">
+        <el-button :loading="loading || streamLoading" @click="refreshAll">
           <el-icon><Refresh /></el-icon> 刷新数据
         </el-button>
       </div>
@@ -86,6 +86,122 @@
       </el-table>
     </div>
 
+    <!-- 长流断点续传列表 -->
+    <div class="card">
+      <div class="stream-card-header">
+        <div>
+          <h3>流式续传</h3>
+          <p>长流生成中断后可原地续写（PREFIX_CONTINUE）或回放已持久化片段，续传事件按序号去重</p>
+        </div>
+        <el-button size="small" :loading="streamLoading" @click="loadStreamList">
+          <el-icon><Refresh /></el-icon> 刷新流式记录
+        </el-button>
+      </div>
+
+      <el-table :data="streamRows" stripe v-loading="streamLoading" empty-text="暂无流式续传记录">
+        <el-table-column label="Checkpoint Key" min-width="190">
+          <template #default="{ row }">
+            <code class="stream-key-code">{{ shortKey(row.checkpointKey) }}</code>
+          </template>
+        </el-table-column>
+        <el-table-column label="会话 ID" width="130" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.sessionId ?? '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="135">
+          <template #default="{ row }">
+            <el-tag size="small" :type="streamStateType(row.state)">{{ streamStateLabel(row.state) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="lastSeq" width="90" prop="lastSeq" />
+        <el-table-column label="续传模式" width="155" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.resumeMode || '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="创建时间" width="170">
+          <template #default="{ row }">
+            {{ formatTime(row.createdAt) }}
+          </template>
+        </el-table-column>
+        <el-table-column label="最近错误" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.lastError" class="stream-error-text">{{ previewStreamError(row.lastError) }}</span>
+            <span v-else class="op-placeholder">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="180" fixed="right">
+          <template #default="{ row }">
+            <template v-if="canViewStreamFragment(row)">
+              <el-button link type="primary" size="small" :disabled="streamResuming" @click="openStreamFragment(row)">
+                查看片段
+              </el-button>
+              <el-button
+                v-if="canResumeStream(row)"
+                link
+                type="success"
+                size="small"
+                :loading="isRowResuming(row)"
+                :disabled="streamResuming"
+                @click="startStreamResume(row)"
+              >继续生成</el-button>
+            </template>
+            <span v-else class="op-placeholder">—</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 流式片段 / 原地续传弹窗 -->
+    <el-dialog
+      v-model="streamDialogVisible"
+      :title="streamDialogTitle"
+      width="720px"
+      @close="handleStreamDialogClose"
+    >
+      <div class="detail-box">
+        <el-descriptions :column="2" border size="small">
+          <el-descriptions-item label="Checkpoint Key" :span="2">
+            <code>{{ activeStreamRow?.checkpointKey || '—' }}</code>
+          </el-descriptions-item>
+          <el-descriptions-item label="会话 ID">{{ activeStreamRow?.sessionId ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="起始 lastSeq">{{ activeStreamRow?.lastSeq ?? 0 }}</el-descriptions-item>
+        </el-descriptions>
+
+        <el-alert
+          v-if="streamDialogError"
+          class="stream-alert"
+          type="error"
+          :title="streamDialogError"
+          :closable="false"
+          show-icon
+        />
+        <div v-else-if="streamResuming" class="stream-status">正在拉流续传，请稍候…</div>
+        <div v-else-if="streamDone" class="stream-status stream-status-done">续传已完成</div>
+
+        <h4>生成片段（只读）</h4>
+        <pre class="json-pre stream-text-pre" v-loading="streamDialogLoading">{{ streamFragmentText || '（暂无文本片段）' }}</pre>
+
+        <template v-if="streamFragmentNotes.length">
+          <h4>工具 / 引用 / 审批事件</h4>
+          <ul class="stream-note-list">
+            <li v-for="(note, idx) in streamFragmentNotes" :key="idx">{{ note }}</li>
+          </ul>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="streamDialogVisible = false">关闭</el-button>
+        <el-button
+          v-if="activeStreamRow && canResumeStream(activeStreamRow) && !streamDone"
+          type="primary"
+          :loading="streamResuming"
+          :disabled="streamResuming"
+          @click="startStreamResume(activeStreamRow)"
+        >继续生成</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 参数详情弹窗 -->
     <el-dialog v-model="paramsDialogVisible" title="工具入参快照" width="520px">
       <div v-if="paramsRow" class="detail-box">
@@ -115,9 +231,9 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import request from '../../api/request'
+import request, { getToken } from '../../api/request'
 import {
   STATE_FILTER_OPTIONS,
   stateLabel,
@@ -129,7 +245,13 @@ import {
   formatParamsDetail,
   formatCheckpointTime,
   checkpointDateMs,
+  streamStateLabel,
+  streamStateType,
+  canResumeStream,
+  canViewStreamFragment,
 } from '../../utils/checkpointMeta'
+import { createSseParser } from '../../utils/sseParser'
+import { createStreamDecoder } from '../../utils/sseChunkDecode.mjs'
 import { safePreview } from '../../utils/sbxViewGuard.mjs'
 
 const POLL_INTERVAL = 5000
@@ -269,10 +391,257 @@ async function resumeRow(row) {
 
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
-    loadList()
+    refreshAll()
     startPolling()
   } else {
     stopPolling()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 流式续传：列表、片段回放与原地 PREFIX_CONTINUE 续写
+// ---------------------------------------------------------------------------
+
+const STREAM_LIST_LIMIT = 50
+const STREAM_EVENT_LIMIT = 500
+
+const streamRows = ref([])
+const streamLoading = ref(false)
+const streamDialogVisible = ref(false)
+const streamDialogLoading = ref(false)
+const streamDialogError = ref('')
+const streamDialogMode = ref('fragment')
+const streamFragmentText = ref('')
+const streamFragmentNotes = ref([])
+const activeStreamRow = ref(null)
+const streamDone = ref(false)
+const streamResuming = ref(false)
+const streamResumingKey = ref(null)
+
+let streamAbortController = null
+// 代次守卫：关闭弹窗 / 切换记录后，旧的流回调与慢响应不再写入当前弹窗
+let streamGen = 0
+let maxTokenSeq = 0
+
+const streamDialogTitle = computed(() => {
+  const label = streamDialogMode.value === 'resume' ? '继续生成' : '查看片段'
+  return `流式续传 · ${label}`
+})
+
+function refreshAll() {
+  loadList()
+  loadStreamList()
+}
+
+async function loadStreamList() {
+  streamLoading.value = true
+  try {
+    const res = await request.get('/checkpoints/streams', { params: { limit: STREAM_LIST_LIMIT } })
+    if (disposed) return
+    streamRows.value = Array.isArray(res) ? res : res?.data || []
+  } catch {
+    // 错误提示由 request.js 拦截器统一弹出
+  } finally {
+    if (!disposed) streamLoading.value = false
+  }
+}
+
+function previewStreamError(err) {
+  const text = String(err || '')
+  return text.length > 60 ? `${text.slice(0, 60)}…` : text
+}
+
+function isRowResuming(row) {
+  return streamResuming.value && streamResumingKey.value === row?.checkpointKey
+}
+
+function abortStreamFetch() {
+  streamGen += 1
+  if (streamAbortController) {
+    streamAbortController.abort()
+    streamAbortController = null
+  }
+  streamResuming.value = false
+  streamResumingKey.value = null
+}
+
+function handleStreamDialogClose() {
+  abortStreamFetch()
+  streamDialogLoading.value = false
+}
+
+function tokenContentOf(data) {
+  if (typeof data === 'string') return data
+  return typeof data?.content === 'string' ? data.content : ''
+}
+
+/** 非 token 事件渲染为简要行；无需单独成行的类型返回空串。 */
+function briefStreamNote(event, data) {
+  const obj = data && typeof data === 'object' ? data : {}
+  const toolName = obj.toolName || obj.name || ''
+  switch (event) {
+    case 'tool_start':
+      return `[工具开始] ${toolName || '工具调用'}`
+    case 'tool_end':
+      return `[工具结束] ${toolName || ''}${obj.success === false ? '（失败）' : ''}`.replace(/\s+$/, '')
+    case 'citation':
+      return `[引用] ${obj.title || obj.docName || obj.source || obj.fileName || '引用来源'}`
+    case 'approval_required':
+      return `[审批请求] ${toolName || obj.message || '等待审批'}`
+    case 'approval_resolved':
+      return `[审批结果] ${obj.approved === false ? '已拒绝' : obj.approved === true ? '已通过' : (obj.decision || obj.message || '已处理')}`
+    default:
+      return ''
+  }
+}
+
+function pushStreamNote(event, data) {
+  const line = briefStreamNote(event, data)
+  if (line) streamFragmentNotes.value.push(line)
+}
+
+/** 拉取已持久化事件并拼接文本片段；失败返回 false。 */
+async function loadFragmentEvents(row, gen) {
+  streamDialogLoading.value = true
+  try {
+    const list = await request.get(`/checkpoints/${encodeURIComponent(row.checkpointKey)}/events`, {
+      params: { afterSeq: 0, limit: STREAM_EVENT_LIMIT },
+    })
+    if (disposed || gen !== streamGen || !streamDialogVisible.value) return false
+    const events = (Array.isArray(list) ? list : []).slice().sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+    maxTokenSeq = 0
+    for (const item of events) {
+      const seq = Number(item?.seq)
+      if (item?.event === 'token') {
+        if (Number.isFinite(seq) && seq <= maxTokenSeq) continue
+        if (Number.isFinite(seq)) maxTokenSeq = Math.max(maxTokenSeq, seq)
+        streamFragmentText.value += tokenContentOf(item.data)
+      } else {
+        pushStreamNote(item?.event, item?.data)
+      }
+    }
+    return true
+  } catch (e) {
+    if (disposed || gen !== streamGen) return false
+    const msg = e?.message || ''
+    const status = e?.response?.status
+    streamDialogError.value =
+      status === 404 || /404|不存在|无权/.test(msg) ? '记录不存在或无权访问' : msg || '加载片段失败'
+    return false
+  } finally {
+    if (gen === streamGen) streamDialogLoading.value = false
+  }
+}
+
+async function openStreamFragment(row) {
+  abortStreamFetch()
+  const gen = streamGen
+  activeStreamRow.value = row
+  streamDialogMode.value = 'fragment'
+  streamFragmentText.value = ''
+  streamFragmentNotes.value = []
+  streamDialogError.value = ''
+  streamDone.value = false
+  streamDialogVisible.value = true
+  await loadFragmentEvents(row, gen)
+}
+
+function formatStreamSseError(data) {
+  if (data?.code === 4092) return '其他实例正在处理，请稍后重试'
+  const msg = typeof data === 'string' ? data : data?.message
+  return msg || '续传失败'
+}
+
+async function startStreamResume(row) {
+  if (streamResuming.value || !row?.checkpointKey) return
+  abortStreamFetch()
+  const gen = streamGen
+  activeStreamRow.value = row
+  streamDialogMode.value = 'resume'
+  streamFragmentText.value = ''
+  streamFragmentNotes.value = []
+  streamDialogError.value = ''
+  streamDone.value = false
+  streamDialogVisible.value = true
+
+  // 先回放已持久化事件补齐上下文，再用 lastSeq 水位去重服务端回放/尾随事件
+  const loaded = await loadFragmentEvents(row, gen)
+  if (!loaded || gen !== streamGen || !streamDialogVisible.value) return
+  maxTokenSeq = Math.max(maxTokenSeq, Number(row.lastSeq) || 0)
+
+  streamResuming.value = true
+  streamResumingKey.value = row.checkpointKey
+  const controller = new AbortController()
+  streamAbortController = controller
+  let gotDone = false
+  let gotError = false
+  let replayOnly = false
+
+  const handleEvent = (ev) => {
+    if (ev.event === 'token') {
+      const seq = ev.id != null && ev.id !== '' ? Number(ev.id) : NaN
+      if (Number.isFinite(seq)) {
+        if (seq <= maxTokenSeq) return
+        maxTokenSeq = Math.max(maxTokenSeq, seq)
+      }
+      streamFragmentText.value += tokenContentOf(ev.data)
+    } else if (ev.event === 'done') {
+      gotDone = true
+      streamDone.value = true
+    } else if (ev.event === 'error') {
+      gotError = true
+      streamDialogError.value = formatStreamSseError(ev.data)
+    } else if (ev.event === 'meta' && ev.data?.replayOnly) {
+      replayOnly = true
+    } else {
+      pushStreamNote(ev.event, ev.data)
+    }
+  }
+
+  try {
+    const url = `/api/chat/stream?resumeCheckpointKey=${encodeURIComponent(row.checkpointKey)}&lastSeq=${encodeURIComponent(String(row.lastSeq ?? 0))}`
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${getToken()}` },
+      signal: controller.signal,
+    })
+    if (!resp.ok || !resp.body) {
+      let errText = `HTTP ${resp.status}`
+      try {
+        const errJson = await resp.json()
+        errText = errJson.message || errText
+      } catch {
+        // 非 JSON 错误体保留 HTTP 状态码
+      }
+      throw new Error(errText)
+    }
+
+    const reader = resp.body.getReader()
+    const decoder = createStreamDecoder()
+    const parser = createSseParser()
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (controller.signal.aborted || gen !== streamGen) return
+      for (const ev of parser.push(decoder.decode(value))) handleEvent(ev)
+    }
+    for (const ev of parser.push(decoder.flush())) handleEvent(ev)
+    for (const ev of parser.flush()) handleEvent(ev)
+
+    if (!gotDone && !gotError && !replayOnly && !controller.signal.aborted && gen === streamGen) {
+      streamDialogError.value = '连接中断，可再次点击继续生成'
+    }
+  } catch (e) {
+    if (e?.name === 'AbortError' || controller.signal.aborted || gen !== streamGen) return
+    streamDialogError.value = e?.message || '续传连接失败'
+  } finally {
+    if (gen === streamGen) {
+      streamResuming.value = false
+      streamResumingKey.value = null
+      if (streamAbortController === controller) streamAbortController = null
+      // done 后刷新列表；异常终止也同步一次最新状态
+      loadStreamList()
+    }
   }
 }
 
@@ -280,12 +649,13 @@ watch(activeState, () => loadList())
 watch(autoRefresh, () => startPolling())
 
 onMounted(() => {
-  loadList()
+  refreshAll()
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onUnmounted(() => {
   disposed = true
+  abortStreamFetch()
   stopPolling()
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
@@ -373,6 +743,56 @@ onUnmounted(() => {
 }
 .op-placeholder {
   color: var(--text-muted);
+}
+.stream-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+  gap: 12px;
+}
+.stream-card-header h3 {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+.stream-card-header p {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin-top: 3px;
+}
+.stream-key-code {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 12px;
+  color: var(--text-main);
+}
+.stream-error-text {
+  color: var(--el-color-danger, #f56c6c);
+  font-size: 12px;
+}
+.stream-alert {
+  margin-top: 12px;
+}
+.stream-status {
+  margin-top: 12px;
+  font-size: 12.5px;
+  color: var(--el-color-primary, #409eff);
+}
+.stream-status-done {
+  color: var(--el-color-success, #67c23a);
+}
+.stream-text-pre {
+  max-height: 360px;
+  min-height: 120px;
+}
+.stream-note-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--text-sub);
+  max-height: 140px;
+  overflow-y: auto;
 }
 .detail-box h4 {
   margin: 14px 0 6px;

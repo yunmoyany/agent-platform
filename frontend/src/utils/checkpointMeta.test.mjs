@@ -12,6 +12,11 @@ import {
   formatCheckpointTime,
   checkpointDateMs,
   STATE_FILTER_OPTIONS,
+  STREAM_STATE_LABELS,
+  streamStateLabel,
+  streamStateType,
+  canResumeStream,
+  canViewStreamFragment,
 } from './checkpointMeta.js'
 
 test('stateLabel 映射全部已知状态为中文文案，未知状态原样返回', () => {
@@ -114,4 +119,51 @@ test('formatParamsDetail 美化 JSON，解析失败回退原始文本', () => {
 test('STATE_FILTER_OPTIONS 首项为全部，其后覆盖七种状态', () => {
   assert.equal(STATE_FILTER_OPTIONS[0].value, '')
   assert.equal(STATE_FILTER_OPTIONS.length, 8)
+})
+
+test('STREAM_STATE_LABELS 与 streamStateLabel 覆盖全部流式状态及未知兜底', () => {
+  assert.deepEqual(STREAM_STATE_LABELS, {
+    STREAMING: '生成中',
+    SUSPENDED: '已中断可续传',
+    RESUMING: '续传中',
+    RESUMED: '已完成',
+    RESUME_FAILED: '续写失败',
+    STOPPED: '已手动停止',
+    AUTO_EXPIRED: '已过期',
+  })
+  for (const [state, label] of Object.entries(STREAM_STATE_LABELS)) {
+    assert.equal(streamStateLabel(state), label)
+  }
+  assert.equal(streamStateLabel('UNKNOWN_STREAM'), 'UNKNOWN_STREAM')
+  assert.equal(streamStateLabel(undefined), '未知')
+})
+
+test('streamStateType 返回正确的 Element Plus tag 类型', () => {
+  assert.equal(streamStateType('STREAMING'), 'primary')
+  assert.equal(streamStateType('SUSPENDED'), 'warning')
+  assert.equal(streamStateType('RESUMING'), 'primary')
+  assert.equal(streamStateType('RESUMED'), 'success')
+  assert.equal(streamStateType('RESUME_FAILED'), 'danger')
+  assert.equal(streamStateType('STOPPED'), 'info')
+  assert.equal(streamStateType('AUTO_EXPIRED'), 'info')
+  assert.equal(streamStateType('OTHER'), 'info')
+  assert.equal(streamStateType(undefined), 'info')
+})
+
+test('canResumeStream 仅 SUSPENDED 状态允许继续生成', () => {
+  assert.equal(canResumeStream({ state: 'SUSPENDED' }), true)
+  for (const s of ['STREAMING', 'RESUMING', 'RESUMED', 'RESUME_FAILED', 'STOPPED', 'AUTO_EXPIRED']) {
+    assert.equal(canResumeStream({ state: s }), false)
+  }
+  assert.equal(canResumeStream(null), false)
+  assert.equal(canResumeStream(undefined), false)
+})
+
+test('canViewStreamFragment 对 STREAMING / RESUMING 隐藏操作按钮', () => {
+  assert.equal(canViewStreamFragment({ state: 'STREAMING' }), false)
+  assert.equal(canViewStreamFragment({ state: 'RESUMING' }), false)
+  for (const s of ['SUSPENDED', 'RESUMED', 'RESUME_FAILED', 'STOPPED', 'AUTO_EXPIRED']) {
+    assert.equal(canViewStreamFragment({ state: s }), true)
+  }
+  assert.equal(canViewStreamFragment(null), false)
 })

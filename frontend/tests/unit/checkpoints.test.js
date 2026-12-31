@@ -92,8 +92,10 @@ describe('CheckpointsView 列表加载', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(request.get).toHaveBeenCalledTimes(1)
-    const [url, config] = request.get.mock.calls[0]
+    // 页面挂载还会拉取流式续传列表（/checkpoints/streams），这里仅统计 HITL 列表请求
+    const hitlCalls = request.get.mock.calls.filter(([u]) => u === '/checkpoints')
+    expect(hitlCalls).toHaveLength(1)
+    const [url, config] = hitlCalls[0]
     expect(url).toBe('/checkpoints')
     expect(config.params.state).toBeUndefined()
     expect(config.params.limit).toBe(100)
