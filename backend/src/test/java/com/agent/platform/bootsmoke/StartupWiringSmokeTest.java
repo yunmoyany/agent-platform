@@ -101,6 +101,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.cors.CorsConfigurationSource;
 
@@ -277,21 +278,41 @@ class StartupWiringSmokeTest {
                 .as("@Transactional proxies must use the primary datasource's transaction manager")
                 .isSameAs(primary);
 
-        // NOTE: Boot's TransactionAutoConfiguration#transactionTemplate is @ConditionalOnMissingBean
-        // (TransactionOperations), so the presence of sqlToolTxTemplate makes it back off. No business
-        // bean injects TransactionTemplate/TransactionOperations by type; AgentTools pins the SQL-tool
-        // template explicitly via @Qualifier("sqlToolTxTemplate").
+        // Boot's TransactionAutoConfiguration#transactionTemplate backs off via
+        // @ConditionalOnMissingBean(TransactionOperations) because sqlToolTxTemplate exists.
+        // SqlToolDataSourceConfig explicitly re-declares the @Primary business transactionTemplate
+        // so by-type injection never silently picks up the read-only REQUIRES_NEW SQL-tool template.
+        TransactionTemplate primaryTxTemplate = context.getBean(TransactionTemplate.class);
+        assertThat(primaryTxTemplate)
+                .as("by-type TransactionTemplate injection must resolve to the primary business template")
+                .isSameAs(context.getBean("transactionTemplate", TransactionTemplate.class))
+                .isSameAs(context.getBean(TransactionOperations.class))
+                .isNotSameAs(context.getBean("sqlToolTxTemplate", TransactionTemplate.class));
+        assertThat(beanFactory.getBeanDefinition("transactionTemplate").isPrimary()).isTrue();
+        assertThat(beanFactory.getBeanDefinition("sqlToolTxTemplate").isPrimary()).isFalse();
+        assertThat(primaryTxTemplate.isReadOnly()).isFalse();
+        assertThat(primaryTxTemplate.getPropagationBehavior())
+                .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRED);
+        Object primaryTxManager = ReflectionTestUtils.getField(primaryTxTemplate, "transactionManager");
+        assertThat(primaryTxManager)
+                .as("primary transactionTemplate must bind to the container's transactionManager")
+                .isSameAs(txManager);
+        assertThat(((DataSourceTransactionManager) primaryTxManager).getDataSource()).isSameAs(primary);
+        assertThat(beanFactory.getBeanNamesForType(TransactionTemplate.class))
+                .containsExactlyInAnyOrder("transactionTemplate", "sqlToolTxTemplate");
+
         JdbcTemplate sqlToolJdbcTemplate = context.getBean("sqlToolJdbcTemplate", JdbcTemplate.class);
         assertThat(sqlToolJdbcTemplate.getDataSource()).isSameAs(readonly);
 
         TransactionTemplate sqlToolTxTemplate = context.getBean("sqlToolTxTemplate", TransactionTemplate.class);
         Object sqlToolTxManager = ReflectionTestUtils.getField(sqlToolTxTemplate, "transactionManager");
-        assertThat(sqlToolTxManager).isInstanceOf(DataSourceTransactionManager.class);
+        assertThat(sqlToolTxManager).isInstanceOf(DataSourceTransactionManager.class)
+                .isNotSameAs(txManager);
         assertThat(((DataSourceTransactionManager) sqlToolTxManager).getDataSource()).isSameAs(readonly);
         assertThat(sqlToolTxTemplate.isReadOnly()).isTrue();
         assertThat(sqlToolTxTemplate.getPropagationBehavior()).isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         // The @Qualifier on AgentTools' constructor must have selected the SQL-tool template (not the
-        // auto-configured business one, and not failed with NoUniqueBeanDefinitionException).
+        // @Primary business one, and not failed with NoUniqueBeanDefinitionException).
         assertThat(ReflectionTestUtils.getField(context.getBean(AgentTools.class), "readOnlyTxTemplate"))
                 .isSameAs(sqlToolTxTemplate);
         // The SQL tool's local tx manager must not leak as a top-level PlatformTransactionManager bean.

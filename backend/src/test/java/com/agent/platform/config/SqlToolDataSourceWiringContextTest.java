@@ -13,7 +13,11 @@ import org.springframework.boot.autoconfigure.transaction.TransactionAutoConfigu
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 
@@ -90,6 +94,22 @@ class SqlToolDataSourceWiringContextTest {
                     assertThat(txManager).isInstanceOf(org.springframework.jdbc.datasource.DataSourceTransactionManager.class);
                     assertThat(((org.springframework.jdbc.datasource.DataSourceTransactionManager) txManager).getDataSource())
                             .isSameAs(primary);
+
+                    // TransactionAutoConfiguration#transactionTemplate backs off on TransactionOperations;
+                    // the explicit @Primary business template must restore Boot's default by-type semantics.
+                    TransactionTemplate primaryTxTemplate = context.getBean(TransactionTemplate.class);
+                    assertThat(primaryTxTemplate)
+                            .isSameAs(context.getBean("transactionTemplate", TransactionTemplate.class))
+                            .isSameAs(context.getBean(TransactionOperations.class))
+                            .isNotSameAs(context.getBean("sqlToolTxTemplate", TransactionTemplate.class));
+                    assertThat(context.getBeanFactory().getBeanDefinition("transactionTemplate").isPrimary()).isTrue();
+                    assertThat(context.getBeanFactory().getBeanNamesForType(TransactionTemplate.class))
+                            .containsExactlyInAnyOrder("transactionTemplate", "sqlToolTxTemplate");
+                    assertThat(primaryTxTemplate.isReadOnly()).isFalse();
+                    assertThat(primaryTxTemplate.getPropagationBehavior())
+                            .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRED);
+                    assertThat(ReflectionTestUtils.getField(primaryTxTemplate, "transactionManager"))
+                            .isSameAs(txManager);
                 });
     }
 

@@ -13,6 +13,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -31,6 +32,13 @@ import javax.sql.DataSource;
  *       {@link DataSourceTransactionManager} that is NOT exposed as a {@code PlatformTransactionManager}
  *       bean. Otherwise Spring Boot's transaction auto-configuration would back off and the primary
  *       datasource's AOP {@code @Transactional} proxies would lose their transaction manager.</li>
+ *   <li>Because {@code sqlToolTxTemplate} is itself a {@code TransactionOperations} bean, Spring
+ *       Boot's {@code TransactionAutoConfiguration#transactionTemplate} backs off via
+ *       {@code @ConditionalOnMissingBean(TransactionOperations.class)}. We therefore re-declare the
+ *       {@code @Primary transactionTemplate} explicitly against the primary {@code transactionManager},
+ *       so future by-type {@code TransactionTemplate}/{@code TransactionOperations} injections get
+ *       Boot's default read-write {@code PROPAGATION_REQUIRED} semantics instead of silently
+ *       receiving the SQL tool's read-only {@code REQUIRES_NEW} template.</li>
  * </ul>
  */
 @Slf4j
@@ -117,6 +125,22 @@ public class SqlToolDataSourceConfig {
         template.setQueryTimeout(properties.safeQueryTimeoutSeconds());
         template.setMaxRows(SafeSqlValidator.MAX_ROWS);
         return template;
+    }
+
+    /**
+     * Primary general-purpose {@link TransactionTemplate} with the exact semantics of Spring Boot's
+     * {@code TransactionAutoConfiguration#transactionTemplate}: read-write, {@code PROPAGATION_REQUIRED},
+     * bound to the primary business {@code transactionManager} (never the SQL tool's local manager).
+     *
+     * <p>Declared explicitly because {@code sqlToolTxTemplate} is a {@code TransactionOperations} bean
+     * and would otherwise suppress Boot's auto-configured template, leaving the read-only
+     * {@code REQUIRES_NEW} template as the sole by-type candidate.</p>
+     */
+    @Primary
+    @Bean(name = "transactionTemplate")
+    public TransactionTemplate transactionTemplate(
+            @Qualifier("transactionManager") PlatformTransactionManager transactionManager) {
+        return new TransactionTemplate(transactionManager);
     }
 
     /**

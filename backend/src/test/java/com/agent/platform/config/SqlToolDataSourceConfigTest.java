@@ -4,8 +4,11 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionOperations;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
@@ -96,6 +99,9 @@ class SqlToolDataSourceConfigTest {
         try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
             ctx.getEnvironment().getPropertySources().addFirst(props);
             ctx.register(SqlToolDataSourceConfig.class);
+            // 模拟 Spring Boot DataSourceTransactionManagerAutoConfiguration 提供的唯一主事务管理器
+            ctx.registerBean("transactionManager", DataSourceTransactionManager.class,
+                    () -> new DataSourceTransactionManager(ctx.getBean("dataSource", DataSource.class)));
             ctx.refresh();
 
             // Primary business DataSource exists, is named "dataSource", and wins by-type injection.
@@ -111,10 +117,32 @@ class SqlToolDataSourceConfigTest {
             assertSame(primary, ctx.getBean("jdbcTemplate", JdbcTemplate.class));
             assertSame(primaryDs, primary.getDataSource());
             assertNotNull(ctx.getBean("sqlToolJdbcTemplate", JdbcTemplate.class));
-            assertNotNull(ctx.getBean("sqlToolTxTemplate", TransactionTemplate.class));
 
             // 不得暴露第二个 PlatformTransactionManager，避免顶替 Spring Boot 主事务管理器
-            assertTrue(ctx.getBeansOfType(PlatformTransactionManager.class).isEmpty());
+            assertSame(primaryDs, ((DataSourceTransactionManager) ctx.getBean(PlatformTransactionManager.class)).getDataSource());
+            assertEquals(java.util.Set.of("transactionManager"), ctx.getBeansOfType(PlatformTransactionManager.class).keySet());
+            assertArrayEquals(new String[]{"transactionManager"},
+                    ctx.getBeanNamesForType(DataSourceTransactionManager.class));
+
+            // @Primary transactionTemplate 恢复 Boot 默认按类型注入语义（读写 / REQUIRED / 主库）
+            TransactionTemplate primaryTxTemplate = ctx.getBean(TransactionTemplate.class);
+            assertSame(primaryTxTemplate, ctx.getBean("transactionTemplate", TransactionTemplate.class));
+            assertSame(primaryTxTemplate, ctx.getBean(TransactionOperations.class));
+            assertTrue(ctx.getBeanFactory().getBeanDefinition("transactionTemplate").isPrimary());
+            assertFalse(primaryTxTemplate.isReadOnly());
+            assertEquals(TransactionDefinition.PROPAGATION_REQUIRED, primaryTxTemplate.getPropagationBehavior());
+            assertSame(ctx.getBean(PlatformTransactionManager.class),
+                    ReflectionTestUtils.getField(primaryTxTemplate, "transactionManager"));
+
+            TransactionTemplate sqlToolTxTemplate = ctx.getBean("sqlToolTxTemplate", TransactionTemplate.class);
+            assertFalse(ctx.getBeanFactory().getBeanDefinition("sqlToolTxTemplate").isPrimary());
+            assertNotSame(primaryTxTemplate, sqlToolTxTemplate);
+            assertTrue(sqlToolTxTemplate.isReadOnly());
+            assertEquals(TransactionDefinition.PROPAGATION_REQUIRES_NEW,
+                    sqlToolTxTemplate.getPropagationBehavior());
+            Object sqlToolTxManager = ReflectionTestUtils.getField(sqlToolTxTemplate, "transactionManager");
+            assertInstanceOf(DataSourceTransactionManager.class, sqlToolTxManager);
+            assertNotSame(ctx.getBean(PlatformTransactionManager.class), sqlToolTxManager);
         }
     }
 }
