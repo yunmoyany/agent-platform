@@ -22,18 +22,18 @@
 | :--- | :---: | :--- | :--- |
 | `WEB_PORT` | 否 | `8080` | 前端 Nginx 对外暴露端口 |
 | `MYSQL_DATABASE` / `MYSQL_USER` / `MYSQL_PASSWORD` | 否 | `agent_platform` / `agent` | MySQL 8.0 业务库连接凭证 |
-| `MYSQL_ROOT_PASSWORD` | 生产必填 | 内置开发值 | MySQL root 密码；prod override 强制非空 |
+| `MYSQL_ROOT_PASSWORD` | 生产必填 | 内置开发值 | MySQL root 密码；prod override 强制非空，且不得为内置弱默认值 |
 | `SQL_READONLY_DB_USERNAME` | 否 | `agent_readonly` | Text-to-SQL 专属只读账号；留空则 SQL 工具安全回退主数据源只读模式 |
 | `SQL_READONLY_DB_PASSWORD` | 生产必填 | compose 内置开发默认值 | 专属只读账号密码；**生产必须覆盖**，勿使用脚本内开发默认密码 |
 | `SQL_TOOL_ENABLED` | 否 | `true` | Text-to-SQL 工具开关；关闭后不建专用只读池 |
 | `SQL_TOOL_QUERY_TIMEOUT_SECONDS` | 否 | `5` | 只读查询超时（秒）；其余 `SQL_TOOL_ALLOWED_TABLES` / `SQL_TOOL_MASKED_COLUMNS` / `SQL_TOOL_SLOW_QUERY_MS` 见 `.env.example` |
-| `REDIS_PASSWORD` | 否 | 见 compose | Redis 7 认证密码 |
-| `JWT_SECRET` | 生产必填 | 内置开发值 | HS256 JWT 签名密钥（建议 ≥ 64 字符） |
-| `CRYPTO_SECRET` | 生产必填 | 内置开发值 | 模型 API Key 静态加密主密钥（AES-256-GCM） |
+| `REDIS_PASSWORD` | 生产必填 | 见 compose | Redis 7 认证密码；prod override 强制非空，且不得为内置弱默认值 |
+| `JWT_SECRET` | 生产必填 | 内置开发值 | HS256 JWT 签名密钥（建议 ≥ 64 字符；启动强校验要求 ≥ 32 字节）；轮换后既有登录态失效 |
+| `CRYPTO_SECRET` | 生产必填 | 内置开发值 | 模型 API Key 与 MCP 请求头静态加密主密钥（AES-256-GCM）；启动强校验要求 ≥ 32 字节；**轮换前必须先重加密存量 `enc::` 密文，见 [ops-runbook §4.1](./ops-runbook.md#41-生产加固状态与密钥轮换)** |
 | `JWT_BLACKLIST_FAIL_OPEN` | 否 | `true` | Redis 故障时 JWT 黑名单是否放行（true=fail-open，false=fail-closed） |
-| `ENFORCE_STRONG_SECRETS` | 否 | `false` | 启动期强密钥校验；prod override 强制为 `true` |
+| `ENFORCE_STRONG_SECRETS` | 否 | `false` | 启动期强密钥校验；prod override 强制为 `true`（`prod` profile 下即便未显式设置也会自动开启） |
 | `DEMO_ADMIN_ENABLED` | 否 | `true` | 是否播种演示管理员账号；prod override 默认 `false` |
-| `ADMIN_INITIAL_PASSWORD` | 否 | 空 | 初始管理员密码；留空回退演示密码 `admin123`（仅开发环境） |
+| `ADMIN_INITIAL_PASSWORD` | 生产首次建库时必填 | 空 | 初始管理员密码；留空回退演示密码 `admin123`（仅 dev/test）；prod profile 下需 ≥ 12 位且非常见弱口令，否则 fail-fast |
 | `CORS_ALLOWED_ORIGINS` | 否 | 本机回环 + `5175` | 逗号分隔 CORS 允许来源，禁止 `*` 通配 |
 | `TRUSTED_PROXIES` | 否 | 本机回环 + 私网段 | 逗号分隔可信代理 IP/CIDR；仅在其后才采信 `X-Forwarded-For` |
 | `EMBEDDING_BASE_URL` | 否 | 百炼兼容端点 | 向量模型 OpenAI 兼容端点 |
@@ -84,6 +84,24 @@ docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml up -d --buil
 
 > 叠加多个 override 时依次追加 `-f`，例如生产 + 追踪：`docker compose -f docker-compose.yml -f docker-compose.tracing.yml -f docker-compose.prod.yml up -d --build`。
 
+**腾讯云 2C4G 生产实例（2026-12-31 加固后）实际使用 4 文件叠加**：`docker-compose.yml` + `docker-compose.prebuilt.yml` + `docker-compose.sandbox.yml` + `docker-compose.prod.yml`（部署目录 `/home/ubuntu/agent-platform`）。因后续重建必须继续带上 `docker-compose.prod.yml`，否则会退回开发弱默认配置：
+
+```bash
+# 生产启动 / 重建（容器镜像已就绪时不重新构建）
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml \
+    -f docker-compose.sandbox.yml -f docker-compose.prod.yml up -d --no-build
+
+# 前端更新 dist 后：Dockerfile.prebuilt 在构建时 COPY dist 进镜像（非目录挂载），必须重建前端镜像
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml \
+    -f docker-compose.sandbox.yml -f docker-compose.prod.yml up -d --build --no-deps frontend
+
+# 后端更新 jar 后同理重建 backend 镜像
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml \
+    -f docker-compose.sandbox.yml -f docker-compose.prod.yml up -d --build --no-deps backend
+```
+
+> 后续如叠加其它 override（如 `docker-compose.tracing.yml`），在上述 4 个 `-f` 基础上继续追加即可；`docker-compose.prod.yml` 不可省略。
+
 ### 3.2 Text-to-SQL 只读账号授权
 
 Text-to-SQL 工具装配独立只读连接池与专属 MySQL 账号 `agent_readonly`，仅对白名单 8 张分析/演示表授予 `SELECT`，完整方案见 [**readonly-sql.md**](./readonly-sql.md)。
@@ -128,12 +146,17 @@ docker compose up -d mysql redis qdrant
 ```bash
 cd backend
 
-# 运行全部 JUnit 5 单测 + MockMvc 集成/回归测试（当前 main 共 86 个 @Test 用例）
-mvn test
+# 运行全部 JUnit 5 单测 + MockMvc 集成/回归测试（当前 main 全量 804 个 @Test，本地离线全量基线）
+mvn -o -B test
+
+# 仅跑启动装配冒烟回归（无需 MySQL / Redis / Qdrant）
+mvn -o -B test -Dtest=StartupWiringSmokeTest
 
 # 启动 Spring Boot（默认监听 :8083）
 mvn spring-boot:run
 ```
+
+**启动装配回归防范**：`backend/src/test/java/com/agent/platform/bootsmoke/StartupWiringSmokeTest.java` 用真实 `@SpringBootTest` 启动 `AgentPlatformApplication`：主库为内嵌 H2（`MODE=MySQL`，关闭 Flyway 并以 `bootsmoke/schema-h2.sql` 建启动相关表），只读库为独立 H2 连接池，Redis 仅用 `@MockitoBean RedisMessageListenerContainer` 屏蔽同步连网监听。用于拦截 Bean 循环依赖、自定义 `sqlToolDataSource` 导致 Boot 主 `DataSourceAutoConfiguration` 退让、`@Qualifier` 缺失及 `@Value`/`@ConfigurationProperties` 绑定失败等「启动即崩溃」缺陷（对应线上曾发生的 `BeanCurrentlyInCreationException`）。`backend/pom.xml` 为此新增 test scope 依赖 `com.h2database:h2:2.2.224`。
 
 ### 4.3 前端运行与测试（Vue 3 + Vite）
 
@@ -147,9 +170,11 @@ npm test
 # 启动开发服务器（http://localhost:5175，自动代理 /api -> :8083）
 npm run dev
 
-# 生产构建
+# 生产构建（Vite 手动分包，Element Plus 按依赖层拆分，无 >500KB 告警）
 npm run build
 ```
+
+`frontend/src/utils/manualChunks.js` 按 Element Plus 组件依赖 DAG 分层，将组件拆为 `element-plus-components-0..6`、共享基础模块归入 `element-plus-core`、图标归入 `element-plus-icons`（另有 `element-plus-extra` 兜底与 `element-plus-deps` 叶子依赖），避免单个超大 chunk 与 chunk 间循环依赖；当前本地基线 `npm test` 96/96、`npm run test:unit` 129/129、`npm run build` exit 0。
 
 ---
 
@@ -157,7 +182,8 @@ npm run build
 
 | 入口 | 地址 | 说明 |
 | :--- | :--- | :--- |
-| **Web 工作台** | `http://localhost:8080` | 默认演示账号：`admin` / `admin123` |
+| **Web 工作台** | `http://localhost:8080` | 开发环境默认演示账号：`admin` / `admin123`；生产环境 `admin123` 已失效，凭据见服务器 `~/agent-platform/ADMIN_CREDENTIALS.txt`（chmod 600） |
+| **公网 Web 工作台（tx2c4g 加固后）** | `http://124.220.175.242:8080` | 生产 4 文件叠加启动，仅用服务器私有管理员凭据登录；后端健康端点仅服务器本机 `127.0.0.1:8083/api/health` 可达 |
 | **聚合健康检查** | `http://localhost:8083/api/health` | 返回 MySQL / Redis / Qdrant / Embedding / Rerank 实时状态 |
 | **Swagger UI (OpenAPI 3)** | `http://localhost:8083/swagger-ui/index.html` | 支持 Bearer JWT 认证调试全部 REST 接口 |
 | **Prometheus 指标** | `http://localhost:8083/actuator/prometheus` | 暴露 JVM 指标及自定义业务指标（RAG 检索耗时、工具调用计数） |
@@ -178,10 +204,10 @@ npm run build
 
 ## 7. 生产环境安全建议
 
-- **修改初始管理员密码**：内置演示账号 `admin` / `admin123` 仅供开箱体验，首次登录后应立即修改为强密码；如对外暴露，建议另行关闭演示账号。
+- **修改初始管理员密码**：内置演示账号 `admin` / `admin123` 仅供开箱体验，首次登录后应立即修改为强密码；生产环境应关闭演示账号播种（`DEMO_ADMIN_ENABLED=false`）。若 `prod` profile 下数据库尚无 `admin` 用户，则必须通过 `ADMIN_INITIAL_PASSWORD` 提供 ≥12 位且非常见弱口令的强密码，否则 `BootstrapDataInitializer` fail-fast 拒绝播种；切勿把生产管理员密码写入仓库、日志或文档。
 - **覆盖只读账号默认密码**：`SQL_READONLY_DB_PASSWORD` 必须在 `.env` 中设置为强密码，并与库内 `agent_readonly` 账号密码保持一致；切勿使用 init 脚本内的开发默认密码 `AgentReadOnly#2026!`。
 - **核对最小授权**：部署后执行 `SHOW GRANTS FOR 'agent_readonly'@'%';`，确认仅 8 张白名单表 `SELECT`，无全库通配授权、无 `sys_user` / `ai_model_provider` 访问权限、无写/DDL/DCL 权限。
-- **其余密钥生产覆盖**：`JWT_SECRET`（≥64 字符随机串）、`CRYPTO_SECRET`（32 字节 AES 密钥）、`MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD`、`REDIS_PASSWORD` 均不得保留 compose 内置开发默认值；模型 API Key 经 AES-256-GCM 加密落库，加密主密钥需独立保管。
+- **其余密钥生产覆盖**：`JWT_SECRET`（建议 ≥64 字符随机串）、`CRYPTO_SECRET`（≥32 字节随机串）、`MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD`、`REDIS_PASSWORD` 均不得保留 compose 内置开发默认值；模型 API Key 与 MCP 请求头经 AES-256-GCM 加密落库，加密主密钥需独立保管，**轮换前必须先重加密存量密文**（详见 [ops-runbook §4.1](./ops-runbook.md#41-生产加固状态与密钥轮换)）。
 
 ### 7.1 生产启动方式（prod override）
 
@@ -193,8 +219,9 @@ npm run build
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-- `SPRING_PROFILES_ACTIVE=prod` 与 `ENFORCE_STRONG_SECRETS=true`：启动期校验 JWT/AES 密钥不得为源码内置默认值且长度达标，数据库主账号、Redis、只读账号密码不得为 `AgentDb#2026!` / `AgentRedis#2026!` / `AgentReadOnly#2026!` 等内置弱默认值，命中即拒绝启动。
+- `SPRING_PROFILES_ACTIVE=prod` 与 `ENFORCE_STRONG_SECRETS=true`：启动期 `SecuritySecretStrengthChecker` 校验 JWT / AES（CRYPTO）密钥不得为源码内置公开默认值、不得为常见字典弱口令且长度 ≥32 字节；数据库主账号、Redis、只读账号密码不得为仓库内置默认或常见弱口令（只读账号留空属合法回退主数据源状态），命中即拒绝启动。启动成功日志含 `Secret strength check passed`。
 - override 同时默认关闭演示管理员账号（`DEMO_ADMIN_ENABLED=false`）；本地开发、CI 与开箱体验仍使用基础 `docker-compose.yml`，保持默认密钥可直接启动。
+- **腾讯云 `tx2c4g`（`124.220.175.242`）已于 2026-12-31 完成公网加固**：按 §3.1 的 4 文件叠加（`yml` + `prebuilt` + `sandbox` + `prod`）启动，全部密钥已换强随机值，默认 `admin123` 已失效，新管理员密码仅存于服务器 `~/agent-platform/ADMIN_CREDENTIALS.txt`（0600）。加固前全库与 `.env` 备份见 [ops-runbook §2.3](./ops-runbook.md#23-定时备份cron-示例)；密钥轮换与密文重加密步骤见 [ops-runbook §4.1](./ops-runbook.md#41-生产加固状态与密钥轮换)。
 
 ---
 

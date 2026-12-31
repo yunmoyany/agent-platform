@@ -14,8 +14,15 @@
 | 后端 | `agent-backend` | `127.0.0.1:8083` | `kb_uploads` | Spring Boot，健康检查 `GET /api/health` |
 | 前端 | `agent-frontend` | `${WEB_PORT:-8080}:80` | — | Nginx 静态资源 |
 
-- 备份产物默认输出到运行目录下的 `./backups/`，命名 `agent_platform_YYYYmmdd_HHMMSS.sql.gz`。
-- 健康聚合端点：`http://<host>:8083/api/health`，返回 mysql / redis / qdrant / embedding / rerank 实时状态。
+- 备份产物默认输出到运行目录下的 `./backups/`，命名 `agent_platform_YYYYmmdd_HHMMSS.sql.gz`；腾讯云生产实例 `tx2c4g` 部署在 `/home/ubuntu/agent-platform`，备份目录为 `~/agent-platform/backups/`（权限 700）。
+- 健康聚合端点：`http://<host>:8083/api/health`，返回 mysql / redis / qdrant / embedding / rerank 实时状态；生产叠加 `docker-compose.prod.yml` 时后端端口仅绑定 `127.0.0.1:8083`。
+- **生产启动组合（2026-12-31 加固后）**：`tx2c4g` 固定使用 4 文件叠加，后续 `ps` / `logs` / `restart` / `up` 均需带上全部 `-f`，不可漏掉 `docker-compose.prod.yml`：
+
+  ```bash
+  cd /home/ubuntu/agent-platform
+  docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml \
+      -f docker-compose.sandbox.yml -f docker-compose.prod.yml up -d --no-build
+  ```
 
 ## 2. 脚本清单
 
@@ -63,29 +70,35 @@
 - 缺少 `--file` 或 `--confirm` 任一参数时，**只打印计划并以退出码 2 退出**，不执行恢复；
 - 恢复前脚本会提示先跑一次 `backup-mysql.sh` 留存现状快照；正式执行前请确认备份来源、库名与目标环境一致；
 - 恢复流为 `gunzip -c <file>.sql.gz | docker exec -i mysql`，不在宿主机解压落盘 SQL；密码同样走临时 `cnf` 传递；
-- 恢复完成后：重启后端刷新连接池（`docker compose restart backend`），核对 Flyway 迁移版本与业务表数据，并访问 `/api/health` 确认各组件 UP。
+- 恢复完成后：重启后端刷新连接池（生产按 §1 的 4 文件叠加执行 `docker compose ... restart backend`），核对 Flyway 迁移版本与业务表数据，并访问 `/api/health` 确认各组件 UP。
+- 若恢复的是加固前（或另一套密钥）备份，库内 `ai_model_provider.api_key_enc` / `ai_mcp_server.headers_json` 的 `enc::` 密文与当前 `CRYPTO_SECRET` 不一致，必须先按 §4.1 用对应旧密钥重加密，再启动后端；切勿直接改 `.env` 中的 `CRYPTO_SECRET` 去迁就旧数据。
 
 ### 2.3 定时备份（cron 示例）
 
-每天凌晨 3:00 执行备份，日志追加到 `backups/backup.log`：
+腾讯云生产实例 `tx2c4g` 的部署目录为 `/home/ubuntu/agent-platform`，定期备份产物落在 `~/agent-platform/backups/`（目录权限 `700`）。每天凌晨 3:00 执行备份、日志追加到 `backups/backup.log` 的 cron 示例：
 
 ```cron
 # 分 时 日 月 周  命令
-0 3 * * *  cd /opt/agent-platform && /usr/bin/bash ops/scripts/backup-mysql.sh --env-file .env >> backups/backup.log 2>&1
+0 3 * * *  cd /home/ubuntu/agent-platform && /usr/bin/bash ops/scripts/backup-mysql.sh --env-file .env >> backups/backup.log 2>&1
 ```
+
+2026-12-31 公网加固前的留存备份：
+
+- `~/agent-platform/backups/preharden-20261231-155325.sql`：加固前全库逻辑备份；
+- `~/agent-platform/.env.bak-preharden-20261231-155325`（权限 `0600`）：加固前 `.env` 备份。
 
 注意事项：
 
-- 运行账号需有 docker 执行权限与 `./backups` 目录写权限；
+- 运行账号需有 docker 执行权限与 `./backups` 目录写权限；`--env-file .env` 读取当前 `MYSQL_ROOT_PASSWORD`，密钥轮换后 cron 无需改命令，只要 `.env` 已同步新密码；
 - 保留期由 `--retention-days`（默认 14）控制，磁盘容量不足时优先缩短保留期，不要手工删除未按命名规则生成的文件；
-- 建议定期把 `./backups/` 异地副本一份；备份文件含业务数据，目录权限应限制为仅运维账号可读。
+- 建议定期把 `~/agent-platform/backups/` 异地副本一份；备份文件含业务数据与密文，目录权限保持 `700`，加固前备份不要外传或写入仓库。
 
 ### 2.4 备份恢复演练（建议每季度一次）
 
 1. 在预发/隔离环境执行一次 `backup-mysql.sh`，记录产物路径与大小；
 2. 核对备份文件可通过 `gzip -t` 校验，且 `SHOW TABLES` 数量与生产一致；
 3. 在隔离库执行 `restore-mysql.sh --file <备份> --confirm`，观察恢复过程无报错；
-4. 重启后端，检查 Flyway 版本、登录链路、知识库列表与消息记录是否符合预期；
+4. 重启后端，检查 Flyway 版本、登录链路、知识库列表与消息记录是否符合预期；同时验证 `POST /api/providers/<id>/test` 与带请求头的 MCP 条目能正常解密（备份对应的 `CRYPTO_SECRET` 必须与当前运行环境一致，参见 §4.1）；
 5. 演练记录：备份时间、文件大小、恢复耗时、核对结果、发现的问题。
 
 ### 2.5 只读账号权限验证（verify-readonly-user.sh）
@@ -152,16 +165,20 @@ powershell -ExecutionPolicy Bypass -File ops/scripts/preflight-check.ps1 -Projec
 ### 3.4 常见自检命令
 
 ```bash
-# 容器与健康状态
-docker compose ps
+# 容器与健康状态（生产 4 文件叠加，见 §1）
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml \
+    -f docker-compose.sandbox.yml -f docker-compose.prod.yml ps
 curl http://127.0.0.1:8083/api/health
 
-# 实时查看后端日志
-docker compose logs -f backend
+# 实时查看后端日志（生产启动成功应含 "Secret strength check passed"，且无启动 ERROR）
+docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml \
+    -f docker-compose.sandbox.yml -f docker-compose.prod.yml logs -f backend
 
 # 只读账号授权复核
 ./ops/scripts/verify-readonly-user.sh --env-file .env
 ```
+
+> 本地开发仅用基础 `docker-compose.yml` 时，上述命令可省略 `-f` 覆盖参数。
 
 ## 4. 安全注意事项
 
@@ -169,6 +186,32 @@ docker compose logs -f backend
 - `.env` 已被 `.gitignore` 忽略，严禁提交；生产环境必须替换 `docker-compose.yml` 中全部内置默认密码与 `JWT_SECRET` / `CRYPTO_SECRET`，并设置 `ENFORCE_STRONG_SECRETS=true` 启动期强校验。
 - 恢复操作属高危变更：先备份现状、确认备份来源与目标环境，再带 `--confirm` 执行。
 - 备份目录含业务数据，访问权限按最小可读原则收敛，并定期异地副本。
+
+### 4.1 生产加固状态与密钥轮换（tx2c4g，2026-12-31）
+
+**加固状态**：腾讯云 2C4G（`tx2c4g` / `124.220.175.242`，`/home/ubuntu/agent-platform`）已按 §1 的 4 文件叠加启用 `prod`：`SPRING_PROFILES_ACTIVE=prod`、`ENFORCE_STRONG_SECRETS=true`、`DEMO_ADMIN_ENABLED=false`，`.env` 中 `MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD` / `REDIS_PASSWORD` / `SQL_READONLY_DB_PASSWORD` / `JWT_SECRET` / `CRYPTO_SECRET` 均为非默认强随机值。`SecuritySecretStrengthChecker` 在启动期（`@PostConstruct`）校验：JWT / AES 密钥不得为源码内置公开默认值、不得为常见字典弱口令且长度 ≥32 字节；数据库主账号、Redis、只读账号密码不得为仓库内置默认或常见弱口令（只读账号留空属合法回退状态），命中即拒绝启动。
+
+**管理员凭据**：加固后 `admin` 默认口令 `admin123` 已失效，新密码仅保存在服务器 `~/agent-platform/ADMIN_CREDENTIALS.txt`（`chmod 600`），**严禁写入仓库、日志或文档**。若 `prod` profile 下数据库尚无 `admin` 用户，需通过 `ADMIN_INITIAL_PASSWORD` 配置 ≥12 位且非常见弱口令的强密码，否则 `BootstrapDataInitializer` 拒绝播种并 fail-fast。
+
+**密钥轮换流程**（轮换前先按 §2.1 做一次全库备份并留 `.env` 副本）：
+
+1. **MySQL**（`root` / `agent` / `agent_readonly`）：在 `agent-mysql` 容器内执行 `ALTER USER '<user>'@'<host>' IDENTIFIED WITH mysql_native_password BY '<新密码>';`（务必保持 `mysql_native_password` 认证插件，与 compose 的 `--default-authentication-plugin=mysql_native_password` 及驱动兼容）；同步更新 `.env` 的 `MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD` / `SQL_READONLY_DB_PASSWORD`，再用 §1 的 4 文件 compose 重建 `mysql` / `redis` / `backend`（如 `docker compose ... up -d --no-build --force-recreate mysql redis backend`）。注意 `backup-mysql.sh` 与 `verify-readonly-user.sh` 从 `.env` 读密码，需一并保持一致。
+2. **Redis**：更新 `.env` 的 `REDIS_PASSWORD`（同时作用于 compose `command` 中的 `--requirepass` 与 backend 环境变量），重建 `redis` 与 `backend`。
+3. **`JWT_SECRET`**：更新 `.env` 并重建 `backend`；**此轮换会使既有登录态全部失效**，所有用户需重新登录。
+4. **`CRYPTO_SECRET`（高危，必须先重加密存量密文）**：`ai_model_provider.api_key_enc` 与 `ai_mcp_server.headers_json` 中以 `enc::` 开头的数据由 `CryptoUtil` 以 AES-256-GCM 加密，密钥 = `SHA-256(secret UTF-8)`，密文格式为 `enc::` + `Base64(12 字节 IV || ciphertext + 16 字节 tag)`。轮换顺序：
+   - 用**旧 secret** 解密存量 `enc::` 值，用**新 secret** 重新加密；
+   - 在事务内执行 `UPDATE`（带旧密文值 `WHERE` 守卫，防止并发写入被覆盖）；
+   - 回读验证新密文可用新 secret 解密且明文一致（例如 `POST /api/providers/<id>/test` 真实连通）；
+   - **确认无误后**才修改 `.env` 并重建 `backend`。
+   - 切勿直接改 `.env` 或跳过重加密：否则库内历史 `enc::` 密文无法解密（模型 API Key / MCP 请求头失效，更新接口会因解密失败而拒绝保存）。
+5. **轮换后验证**：后端日志出现 `Secret strength check passed` 且无启动 ERROR；旧 DB/Redis 口令与旧管理员口令均被拒绝；`/api/health` 各组件 UP；模型连通与 MCP `enc::` 写入/回显掩码链路正常。
+
+> 2026-12-31 加固前的全库与 `.env` 备份见 §2.3；加固实测记录见 [`研发路线规划.md` §4.2.1](../研发路线规划.md)。
+
+### 4.2 启动装配回归与生产镜像更新
+
+- **启动装配冒烟测试**：`backend/src/test/java/com/agent/platform/bootsmoke/StartupWiringSmokeTest.java` 使用真实 `@SpringBootTest` + 内嵌 H2（主库）、独立只读 H2 池、`@MockitoBean RedisMessageListenerContainer`，拦截 Bean 循环依赖、自定义 `sqlToolDataSource` 导致主 `DataSourceAutoConfiguration` 退让、`@Qualifier` 缺失等线上启动崩溃类缺陷（`backend/pom.xml` 新增 test scope `h2:2.2.224`）。更新后端装配相关代码后，发布 jar 前建议执行 `mvn -o -B test`（本地全量基线 804 tests）或 `mvn -o -B test -Dtest=StartupWiringSmokeTest`。
+- **前端静态资源更新**：预编译部署下前端 `dist` 由 `Dockerfile.prebuilt` 在构建时 `COPY dist` 进镜像（**不是挂载**），更新前端产物后必须按 §1 的 4 文件叠加执行 `docker compose ... up -d --build --no-deps frontend` 重建前端镜像；后端更新 jar 后同理执行 `... up -d --build --no-deps backend`（前端分包优化后 `npm run build` 已无 >500KB 告警）。
 
 ## 5. 一键开发脚本与国内镜像加速
 
