@@ -233,7 +233,7 @@ CREATE TABLE IF NOT EXISTS ai_checkpoint_event (
 
 ## 4. 分阶段落地计划
 
-- **P1 已落地（2026-12-31）**：V6 迁移（`ai_checkpoint_stream` / `ai_checkpoint_event`）、实体/Mapper、`CheckpointStreamService`（seq 分配 / 归属校验 / 上限降级 / 清扫）、`ChatService` setter 注入（断连宽限期 `app.checkpoint.stream-disconnect-grace-ms` 默认 5000ms、`stopStream`、`resumeStream` LIVE_RECONNECT 回放+尾随）、`ChatController` 新增 `GET /api/chat/stream` 与 `POST /api/chat/stop`、前端 `sseParser` 解析 `id:` 与 `ChatView` 自动续传/显式停止已实现；后端全量 820 tests 通过、前端 97 + 129 通过、`check-contracts` ERROR=0/WARN=0。P2（跨进程前缀续写 `PREFIX_CONTINUE` / 只读工具重放 `TOOL_REPLAY` / 事件查询端点 / 恢复中心片段展示）待做。
+- **P1 已落地（2026-12-31）**：V6 迁移（`ai_checkpoint_stream` / `ai_checkpoint_event`）、实体/Mapper、`CheckpointStreamService`（seq 分配 / 归属校验 / 上限降级 / 清扫）、`ChatService` setter 注入（断连宽限期 `app.checkpoint.stream-disconnect-grace-ms` 默认 5000ms、`stopStream`、`resumeStream` LIVE_RECONNECT 回放+尾随）、`ChatController` 新增 `GET /api/chat/stream` 与 `POST /api/chat/stop`、前端 `sseParser` 解析 `id:` 与 `ChatView` 自动续传/显式停止已实现；后端全量 820 tests 通过、前端 97 + 129 通过、`check-contracts` ERROR=0/WARN=0。**P2 第一片已落地（同日，子智能体实现）**：`GET /api/checkpoints/{checkpointKey}/events?afterSeq=&limit=` 事件分页查询（归属校验 404、limit 钳制 1..500、仅暴露 seq/event/data/createdAt 安全字段）；新增 `ChatStreamMvcContractTest`（11 用例）与 `AgentCheckpointEventsControllerTest`（7 用例），后端全量 838 tests 通过。P2 余项（跨进程前缀续写 `PREFIX_CONTINUE` / 只读工具重放 `TOOL_REPLAY` / 租约 CAS 跨实例认领 / 恢复中心片段展示）待做。
 
 ### P1：同进程断连重连 + 事件日志（推荐第一阶段，独立可交付）
 

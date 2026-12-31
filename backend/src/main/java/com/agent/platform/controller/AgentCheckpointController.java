@@ -82,7 +82,7 @@ public class AgentCheckpointController {
                                                     @RequestParam(required = false, defaultValue = "0") Integer afterSeq,
                                                     @RequestParam(required = false, defaultValue = "200") Integer limit) {
         Long userId = SecurityUtils.currentUserId();
-        if (streamService.findOwned(checkpointKey, userId) == null) {
+        if (streamService == null || streamService.findOwned(checkpointKey, userId) == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "事件流不存在或无权访问");
         }
         int safeAfterSeq = afterSeq == null ? 0 : Math.max(0, afterSeq);
@@ -110,7 +110,7 @@ public class AgentCheckpointController {
      * string when the payload is blank or not valid JSON (never throws to the caller).
      */
     private Object parseData(String payloadJson) {
-        if (payloadJson == null || payloadJson.isBlank()) {
+        if (payloadJson == null || payloadJson.isBlank() || objectMapper == null) {
             return payloadJson;
         }
         try {
