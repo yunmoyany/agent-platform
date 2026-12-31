@@ -251,6 +251,12 @@ let selfStreamSessionId = null
 let isUnmounted = false
 // 消息加载序号：防止快速切换会话时旧响应覆盖新数据
 let loadSeq = 0
+// ---- 断点续传（P1）：checkpointKey / 已收到最大 seq / 是否已收到终态 / 是否手动停止 ----
+let streamCheckpointKey = null
+let streamLastSeq = 0
+let streamTerminalReceived = false
+let manualStopRequested = false
+const MAX_RESUME_ATTEMPTS = 5
 
 const quickPrompts = [
   {
@@ -301,9 +307,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  // 组件卸载：标记卸载并中断在途 SSE 流，避免卸载后回写状态 / 泄漏 reader（B-01 / B-12）
+  // 组件卸载：标记卸载并中断在途 SSE 流，避免卸载后回写状态 / 泄漏 reader（B-01 / B-12）；
+  // 仅本地断开（不调 /chat/stop），后端保留宽限期内可续传状态
   isUnmounted = true
-  stopStream()
+  abortLocalStream()
 })
 
 watch(
@@ -312,7 +319,8 @@ watch(
     // 仅当用户切换到其它会话时才停止在途流；自己本次流通过 meta/done 回填
     // 同一个 sessionId 时不会触发（newId === selfStreamSessionId），切勿误 abort。
     if (newId !== oldId && newId !== selfStreamSessionId) {
-      stopStream()
+      // 仅本地断开旧流；不调用 /chat/stop，避免误杀仍可续传的后端生成
+      abortLocalStream()
     }
     if (!newId) {
       messages.value = []
@@ -429,7 +437,7 @@ function useQuickPrompt(q) {
   send()
 }
 
-function stopStream() {
+function abortLocalStream() {
   // 失效当前流代次，使旧流回调在写入前自检退出（B-01 / B-03）
   streamGeneration++
   const ctrl = abortController
@@ -439,6 +447,16 @@ function stopStream() {
   if (ctrl) ctrl.abort()
   // abort 后 reader 可能已进入错误态，cancel 拒绝需静默吞掉，避免未处理 rejection
   if (r) r.cancel().catch(() => {})
+}
+
+function stopStream() {
+  // 显式停止：通知后端立即 dispose 上游（区别于网络断连的宽限期），且不触发自动续传
+  manualStopRequested = true
+  const key = streamCheckpointKey
+  if (key) {
+    request.post('/chat/stop', { checkpointKey: key }).catch(() => {})
+  }
+  abortLocalStream()
 }
 
 async function handleStreamUnauthorized() {
@@ -451,6 +469,14 @@ function dispatchStreamEvent(eventName, data, reactiveAiMsg) {
   if (eventName === 'meta' && data?.sessionId) {
     selfStreamSessionId = data.sessionId
     chatStore.currentSessionId = data.sessionId
+    if (data.checkpointKey) {
+      streamCheckpointKey = data.checkpointKey
+    }
+  } else if (eventName === 'resume' && data) {
+    // 后端已接受断点续传：随后会按 seq > lastSeq 回放并在原流存活时实时尾随（P1）
+    if (data.checkpointKey) {
+      streamCheckpointKey = data.checkpointKey
+    }
   } else if (eventName === 'tool_start' && data) {
     reactiveAiMsg.toolCalls.push({
       callId: data.callId,
@@ -498,7 +524,7 @@ function dispatchStreamEvent(eventName, data, reactiveAiMsg) {
     reactiveAiMsg.totalTokens = data.totalTokens || 0
     reactiveAiMsg.latencyMs = data.latencyMs || 0
   } else if (eventName === 'error') {
-    // 后端 SSE error 事件载荷：{ code: 4090 | 403 | 5001 | 401, message }
+    // 后端 SSE error 事件载荷：{ code: 4090 | 4091 | 4092 | 4041 | 403 | 5001 | 401, message }
     const code = data?.code
     const msg = data?.message || '模型调用失败'
     if (code === 401) {
@@ -506,9 +532,62 @@ function dispatchStreamEvent(eventName, data, reactiveAiMsg) {
       handleStreamUnauthorized()
       return
     }
+    if (code === 4092) {
+      // 其他实例正在处理该流：可重试冲突，不污染回复内容（外层会自动退避续传）
+      return
+    }
     reactiveAiMsg.content += (reactiveAiMsg.content ? '\n\n' : '') + `> **错误**：${msg}`
   }
   scrollToBottom()
+}
+
+function handleStreamEvent(ev, gen, reactiveAiMsg) {
+  if (isUnmounted || gen !== streamGeneration || chatStore.currentSessionId !== selfStreamSessionId) return
+  const seq = ev.id != null ? Number(ev.id) : NaN
+  if (Number.isFinite(seq) && seq > 0) {
+    // 断点续传去重：重放 + 尾随交界处仅接受 seq > 已处理水位
+    if (seq <= streamLastSeq) return
+    streamLastSeq = seq
+  }
+  if (ev.event === 'done') {
+    streamTerminalReceived = true
+  } else if (ev.event === 'error') {
+    const code = ev.data?.code
+    // 4092（该流正由其他实例处理）可退避重试，不视为终态
+    streamTerminalReceived = code !== 4092
+  } else if (ev.event === 'meta' && ev.data?.replayOnly) {
+    // 仅回放已持久化事件（跨进程续写尚未启用）：回放结束即完成，不再重试
+    streamTerminalReceived = true
+  }
+  dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
+}
+
+async function streamOnce(url, init, gen, reactiveAiMsg) {
+  const resp = await fetch(url, { ...init, signal: abortController.signal })
+  if (!resp.ok || !resp.body) {
+    if (resp.status === 401) {
+      await handleStreamUnauthorized()
+      throw new Error('登录已过期，请重新登录')
+    }
+    let errText = `HTTP ${resp.status}`
+    try {
+      const errJson = await resp.json()
+      errText = errJson.message || errText
+    } catch {}
+    throw new Error(errText)
+  }
+
+  reader = resp.body.getReader()
+  const decoder = createStreamDecoder()
+  const parser = createSseParser()
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    for (const ev of parser.push(decoder.decode(value))) handleStreamEvent(ev, gen, reactiveAiMsg)
+  }
+  // EOF 兜底：解码器收尾残留字节，再派发解析器中最后一个未带尾部空行的完整事件（不产生半截垃圾行）
+  for (const ev of parser.push(decoder.flush())) handleStreamEvent(ev, gen, reactiveAiMsg)
+  for (const ev of parser.flush()) handleStreamEvent(ev, gen, reactiveAiMsg)
 }
 
 async function send() {
@@ -517,6 +596,10 @@ async function send() {
   // 同步置位，确保 await createSession() 间隙不会并发进入第二条流（B-03）
   loading.value = true
   let aiMsg = null
+  streamCheckpointKey = null
+  streamLastSeq = 0
+  streamTerminalReceived = false
+  manualStopRequested = false
   try {
     if (!chatStore.currentSessionId) {
       await chatStore.createSession()
@@ -547,63 +630,67 @@ async function send() {
     const gen = ++streamGeneration
 
     const overrideOpt = modelOptions.value.find((o) => o.key === overrideModelKey.value)
-    const resp = await fetch('/api/chat/stream', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${getToken()}`,
-      },
-      body: JSON.stringify({
-        message: text,
-        sessionId,
-        agentId: chatStore.selectedAgentId,
-        providerId: overrideOpt?.providerId,
-        modelName: overrideOpt?.modelName,
-      }),
-      signal: abortController.signal,
-    })
+    let streamError = null
+    try {
+      await streamOnce('/api/chat/stream', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${getToken()}`,
+        },
+        body: JSON.stringify({
+          message: text,
+          sessionId,
+          agentId: chatStore.selectedAgentId,
+          providerId: overrideOpt?.providerId,
+          modelName: overrideOpt?.modelName,
+        }),
+      }, gen, reactiveAiMsg)
+    } catch (e) {
+      if (e.name === 'AbortError') throw e
+      streamError = e
+    }
 
-    if (!resp.ok || !resp.body) {
-      if (resp.status === 401) {
-        await handleStreamUnauthorized()
-        throw new Error('登录已过期，请重新登录')
+    // 自动续传：网络异常 / 流意外 EOF / 4092 冲突时，以 lastSeq 为水位调用 GET 续流端点回放 + 尾随
+    const canResume = () =>
+      !isUnmounted && !manualStopRequested && !streamTerminalReceived
+      && !!streamCheckpointKey && gen === streamGeneration
+    let attempt = 0
+    while (!streamTerminalReceived && canResume() && attempt < MAX_RESUME_ATTEMPTS) {
+      if (streamError && streamError.message === '登录已过期，请重新登录') break
+      const delayMs = streamError ? Math.min(3000, 250 * 2 ** attempt) : 0
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
       }
-      let errText = `HTTP ${resp.status}`
+      if (!canResume()) break
+      attempt++
+      streamError = null
+      abortController = new AbortController()
       try {
-        const errJson = await resp.json()
-        errText = errJson.message || errText
-      } catch {}
-      throw new Error(errText)
-    }
-
-    reader = resp.body.getReader()
-    const decoder = createStreamDecoder()
-    const parser = createSseParser()
-    const stale = () =>
-      isUnmounted || gen !== streamGeneration || chatStore.currentSessionId !== selfStreamSessionId
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const events = parser.push(decoder.decode(value))
-      for (const ev of events) {
-        if (stale()) continue
-        dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
+        await streamOnce(
+          `/api/chat/stream?resumeCheckpointKey=${encodeURIComponent(streamCheckpointKey)}&lastSeq=${streamLastSeq}`,
+          { method: 'GET', headers: { Authorization: `Bearer ${getToken()}` } },
+          gen,
+          reactiveAiMsg,
+        )
+      } catch (e) {
+        if (e.name === 'AbortError') throw e
+        streamError = e
       }
     }
-    // EOF 兜底：解码器收尾残留字节，再派发解析器中最后一个未带尾部空行的完整事件（不产生半截垃圾行）
-    for (const ev of parser.push(decoder.flush())) {
-      if (stale()) continue
-      dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
-    }
-    for (const ev of parser.flush()) {
-      if (stale()) continue
-      dispatchStreamEvent(ev.event, ev.data, reactiveAiMsg)
+
+    if (streamError && !manualStopRequested && !isUnmounted) {
+      if (streamCheckpointKey && streamError.message !== '登录已过期，请重新登录') {
+        aiMsg.content += (aiMsg.content ? '\n\n' : '') + `> **连接中断**：续传失败（${streamError.message}）`
+        ElMessage.error('连接中断，续传失败')
+      } else {
+        throw streamError
+      }
     }
   } catch (e) {
     if (isUnmounted) return
     if (e.name === 'AbortError') {
-      if (aiMsg) aiMsg.content += (aiMsg.content ? '\n\n' : '') + '*（已手动停止生成）*'
+      if (aiMsg && manualStopRequested) aiMsg.content += (aiMsg.content ? '\n\n' : '') + '*（已手动停止生成）*'
     } else if (e.message !== '登录已过期，请重新登录') {
       if (aiMsg) aiMsg.content = aiMsg.content || `> **请求失败**：${e.message}`
       ElMessage.error(e.message)

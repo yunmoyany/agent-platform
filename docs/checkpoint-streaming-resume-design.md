@@ -233,6 +233,8 @@ CREATE TABLE IF NOT EXISTS ai_checkpoint_event (
 
 ## 4. 分阶段落地计划
 
+- **P1 已落地（2026-12-31）**：V6 迁移（`ai_checkpoint_stream` / `ai_checkpoint_event`）、实体/Mapper、`CheckpointStreamService`（seq 分配 / 归属校验 / 上限降级 / 清扫）、`ChatService` setter 注入（断连宽限期 `app.checkpoint.stream-disconnect-grace-ms` 默认 5000ms、`stopStream`、`resumeStream` LIVE_RECONNECT 回放+尾随）、`ChatController` 新增 `GET /api/chat/stream` 与 `POST /api/chat/stop`、前端 `sseParser` 解析 `id:` 与 `ChatView` 自动续传/显式停止已实现；后端全量 820 tests 通过、前端 97 + 129 通过、`check-contracts` ERROR=0/WARN=0。P2（跨进程前缀续写 `PREFIX_CONTINUE` / 只读工具重放 `TOOL_REPLAY` / 事件查询端点 / 恢复中心片段展示）待做。
+
 ### P1：同进程断连重连 + 事件日志（推荐第一阶段，独立可交付）
 
 - **范围**：V6 两表；`AiCheckpointStream` / `AiCheckpointEvent` 实体与 Mapper；`CheckpointStreamService`（open/append/load/lease CAS/心跳）；`ChatService` 注入（沿用 `setSandboxAgentTools` 的 setter 注入模式，避免破坏 `SseFixture` 的 11 参构造器）；`ChatController` 新增 `GET /api/chat/stream?resumeCheckpointKey=&lastSeq=`；断连宽限期与显式 `/api/chat/stop`；`sseParser.js` 的 `id` 解析与 `ChatView.vue` 自动重连。

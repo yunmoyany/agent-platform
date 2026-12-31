@@ -41,23 +41,36 @@ final class SseFixture {
     final ControllableChatModel model;
     final HistoryService historyService;
     final SessionTurnLockRegistry lockRegistry;
+    final FakeCheckpointStreamService fakeStream;
 
     private SseFixture(ChatService chatService,
                         ControllableChatModel model,
                         HistoryService historyService,
-                        SessionTurnLockRegistry lockRegistry) {
+                        SessionTurnLockRegistry lockRegistry,
+                        FakeCheckpointStreamService fakeStream) {
         this.chatService = chatService;
         this.model = model;
         this.historyService = historyService;
         this.lockRegistry = lockRegistry;
+        this.fakeStream = fakeStream;
     }
 
     static SseFixture create(int chunks) {
-        return create(chunks, null);
+        return create(chunks, null, false, null, 0);
     }
 
     static SseFixture create(int chunks, Throwable failure) {
-        ControllableChatModel model = new ControllableChatModel(chunks, failure);
+        return create(chunks, failure, false, null, 0);
+    }
+
+    /** Fixture with the resumable-stream control plane wired to an in-memory fake. */
+    static SseFixture createResumable(int chunks, long graceMs, boolean pauseAfterFirst) {
+        return create(chunks, null, pauseAfterFirst, new FakeCheckpointStreamService(), graceMs);
+    }
+
+    private static SseFixture create(int chunks, Throwable failure, boolean pauseAfterFirst,
+                                     FakeCheckpointStreamService fakeStream, long graceMs) {
+        ControllableChatModel model = new ControllableChatModel(chunks, failure, pauseAfterFirst);
 
         AgentService agentService = mock(AgentService.class);
         ModelProviderService providerService = mock(ModelProviderService.class);
@@ -127,8 +140,12 @@ final class SseFixture {
         ChatService chatService = new ChatService(agentService, providerService, chatModelFactory,
                 historyService, kbService, mcpClientService, toolLogService, hitlApprovalService,
                 agentTools, new ObjectMapper(), lockRegistry);
+        if (fakeStream != null) {
+            chatService.setCheckpointStreamService(fakeStream);
+            chatService.setDisconnectGraceMs(graceMs);
+        }
 
-        return new SseFixture(chatService, model, historyService, lockRegistry);
+        return new SseFixture(chatService, model, historyService, lockRegistry, fakeStream);
     }
 
     ChatRequest request(Long sessionId, String message) {

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiFunction;
 
 /**
  * Per-turn thread-safe observability context shared between the SSE stream and any tool callbacks
@@ -26,6 +27,12 @@ public class ToolExecutionContext {
     private final List<HybridSearchFusion.FusedHit> citations = new CopyOnWriteArrayList<>();
     /** Approval ids currently suspended in this turn (removed as soon as the decision resolves). */
     private final Set<String> pendingApprovalIds = ConcurrentHashMap.newKeySet();
+    /**
+     * Optional SSE event persistence hook: receives {@code (eventName, payload)} and returns the
+     * assigned stream sequence number (or null/-1 when persistence is disabled/unavailable). When
+     * present the resulting {@link ServerSentEvent} carries a standard SSE {@code id: <seq>}.
+     */
+    private volatile BiFunction<String, Object, Integer> eventPublisher;
 
     public ToolExecutionContext(Long userId, Long sessionId, String traceId,
                                 Sinks.Many<ServerSentEvent<Object>> sink) {
@@ -54,11 +61,39 @@ public class ToolExecutionContext {
         }
     }
 
-    public void emit(String eventName, Object data) {
-        sink.tryEmitNext(ServerSentEvent.builder()
+    public void setEventPublisher(BiFunction<String, Object, Integer> eventPublisher) {
+        this.eventPublisher = eventPublisher;
+    }
+
+    /**
+     * Completes the live SSE sink so subscribed clients see a clean EOF. Safe to call multiple
+     * times and from any thread (used by explicit stream stop).
+     */
+    public void complete() {
+        sink.tryEmitComplete();
+    }
+
+    /**
+     * Synchronized so the persist-then-push order (and therefore the assigned {@code seq} order)
+     * is preserved even when a tool callback thread and the model stream thread emit concurrently.
+     */
+    public synchronized void emit(String eventName, Object data) {
+        Integer seq = null;
+        BiFunction<String, Object, Integer> publisher = this.eventPublisher;
+        if (publisher != null) {
+            try {
+                seq = publisher.apply(eventName, data);
+            } catch (Exception ignored) {
+                // Event persistence is best-effort: never break live SSE delivery because the log failed.
+            }
+        }
+        ServerSentEvent.Builder<Object> builder = ServerSentEvent.builder()
                 .event(eventName)
-                .data(data)
-                .build());
+                .data(data);
+        if (seq != null && seq > 0) {
+            builder.id(String.valueOf(seq));
+        }
+        sink.tryEmitNext(builder.build());
     }
 
     public void recordCitations(List<HybridSearchFusion.FusedHit> hits) {

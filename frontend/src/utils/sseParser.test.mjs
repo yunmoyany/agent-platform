@@ -163,3 +163,21 @@ test('随机切点碎包：100 次随机切分后事件序列与完整 JSON 完�
     }
   }
 })
+
+test('提取 SSE id 字段：跨 chunk 的 id 行与无 id 事件均正确解析', () => {
+  const parser = createSseParser()
+  assert.deepEqual(parser.push('id: 41\nevent: token\ndata: {"content":"A"}\n'), [])
+  const first = parser.push('\n')
+  assert.equal(first.length, 1)
+  assert.equal(first[0].id, '41')
+  assert.equal(first[0].event, 'token')
+  assert.deepEqual(first[0].data, { content: 'A' })
+
+  const second = parser.push('id:42\nevent:token\ndata:{"content":"B"}\n\n')
+  assert.equal(second[0].id, '42')
+
+  // 无 id 字段（例如旧版后端或合成事件）保持 null，不污染去重逻辑
+  const third = parser.push('event: meta\ndata: {"resumed": true}\n\n')
+  assert.equal(third[0].id, null)
+  assert.equal(third[0].event, 'meta')
+})

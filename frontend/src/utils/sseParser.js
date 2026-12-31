@@ -19,10 +19,11 @@ const LINE_BREAK = /\r\n?|\n/
 /**
  * 解析单个 SSE 事件块（不含结尾空行）。
  * @param {string} block
- * @returns {{event: string, data: any, raw: string} | null}
+ * @returns {{event: string, data: any, raw: string, id: string | null} | null}
  */
 function parseBlock(block) {
   let eventName = 'message'
+  let eventId = null
   const dataLines = []
 
   for (const rawLine of block.split(LINE_BREAK)) {
@@ -42,6 +43,9 @@ function parseBlock(block) {
     }
     if (field === 'event') {
       eventName = value
+    } else if (field === 'id') {
+      // 断点续传事件序号（服务端写入的 seq），供前端 lastSeq 去重与续传定位
+      eventId = value
     } else if (field === 'data') {
       dataLines.push(value)
     }
@@ -55,7 +59,7 @@ function parseBlock(block) {
   } catch {
     // 保留原始字符串
   }
-  return { event: eventName, data, raw: payloadStr }
+  return { event: eventName, data, raw: payloadStr, id: eventId }
 }
 
 /**
