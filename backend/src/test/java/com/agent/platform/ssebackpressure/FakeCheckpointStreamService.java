@@ -125,6 +125,68 @@ class FakeCheckpointStreamService extends CheckpointStreamService {
         return 1;
     }
 
+    @Override
+    public synchronized int claimResume(String checkpointKey, Long userId, String claimerNode, long leaseSeconds) {
+        AiCheckpointStream row = checkpointKey == null ? null : streams.get(checkpointKey);
+        if (row == null || !userId.equals(row.getUserId())) {
+            return 0;
+        }
+        String state = row.getState();
+        boolean claimableState = STATE_STREAMING.equals(state) || STATE_SUSPENDED.equals(state)
+                || STATE_RESUMING.equals(state);
+        if (!claimableState) {
+            return 0;
+        }
+        if (row.getLeaseOwner() != null && row.getLeaseUntil() != null
+                && row.getLeaseUntil().isAfter(LocalDateTime.now())) {
+            return 0;
+        }
+        row.setState(STATE_RESUMING);
+        row.setLeaseOwner(claimerNode);
+        row.setLeaseUntil(LocalDateTime.now().plusSeconds(Math.max(5, leaseSeconds)));
+        row.setResumeMode("PREFIX_CONTINUE");
+        return 1;
+    }
+
+    @Override
+    public synchronized int renewLease(String checkpointKey, String ownerNode, long leaseSeconds) {
+        AiCheckpointStream row = checkpointKey == null ? null : streams.get(checkpointKey);
+        if (row == null || !STATE_RESUMING.equals(row.getState())
+                || !getNodeId().equals(ownerNode) || !ownerNode.equals(row.getLeaseOwner())) {
+            return 0;
+        }
+        row.setLeaseUntil(LocalDateTime.now().plusSeconds(Math.max(5, leaseSeconds)));
+        return 1;
+    }
+
+    @Override
+    public synchronized int releaseClaim(String checkpointKey, String ownerNode, String backState) {
+        AiCheckpointStream row = checkpointKey == null ? null : streams.get(checkpointKey);
+        if (row == null || !STATE_RESUMING.equals(row.getState()) || !ownerNode.equals(row.getLeaseOwner())) {
+            return 0;
+        }
+        row.setState(backState == null ? STATE_SUSPENDED : backState);
+        row.setLeaseOwner(null);
+        row.setLeaseUntil(null);
+        return 1;
+    }
+
+    @Override
+    public synchronized List<AiCheckpointStream> listOwned(Long userId, int limit) {
+        if (userId == null) {
+            return List.of();
+        }
+        int safeLimit = Math.min(200, Math.max(1, limit));
+        List<AiCheckpointStream> out = new ArrayList<>();
+        for (AiCheckpointStream row : streams.values()) {
+            if (userId.equals(row.getUserId())) {
+                out.add(row);
+                if (out.size() >= safeLimit) break;
+            }
+        }
+        return out;
+    }
+
     synchronized String stateOf(String checkpointKey) {
         AiCheckpointStream row = streams.get(checkpointKey);
         return row == null ? null : row.getState();

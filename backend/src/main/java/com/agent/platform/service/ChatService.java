@@ -21,6 +21,7 @@ import org.slf4j.MDC;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -80,6 +81,10 @@ public class ChatService {
      */
     @Value("${app.checkpoint.stream-disconnect-grace-ms:5000}")
     private long disconnectGraceMs = 5000L;
+
+    /** Lease TTL (seconds) used when this node claims a suspended stream for PREFIX_CONTINUE. */
+    @Value("${app.checkpoint.stream-lease-ttl-seconds:60}")
+    private long streamLeaseTtlSeconds = 60L;
 
     /** SSE error codes for the resume endpoint. */
     public static final int RESUME_UNAVAILABLE_CODE = 4091;
@@ -572,11 +577,17 @@ public class ChatService {
                 if (isLive) {
                     return buildLiveResume(live, row, userId, safeLast);
                 }
-                if (CheckpointStreamService.ACTIVE_STATES.contains(row.getState())) {
-                    // Live upstream belongs to another instance (or its lease has not been swept yet).
+                if (CheckpointStreamService.TERMINAL_STATES.contains(row.getState())) {
+                    return buildReplayOnlyResume(row, userId, safeLast);
+                }
+                // Active on another (or a crashed) node, or suspended: try to claim the stream and
+                // continue from the persisted prefix. 0 affected rows = lease still held elsewhere.
+                int claimed = checkpointStreamService.claimResume(checkpointKey, userId,
+                        checkpointStreamService.getNodeId(), streamLeaseTtlSeconds);
+                if (claimed == 0) {
                     return Flux.just(buildErrorEvent(RESUME_CONFLICT_CODE, "该流正在其他实例处理中，请稍后重试"));
                 }
-                return buildReplayOnlyResume(row, userId, safeLast);
+                return buildPrefixContinueResume(row, userId, safeLast);
             } catch (Exception e) {
                 log.error("Resume stream failed [key={}]: {}", checkpointKey, e.getMessage(), e);
                 return Flux.just(buildErrorEvent(5001, "续流恢复失败，请稍后重试"));
@@ -671,6 +682,303 @@ public class ChatService {
             log.error("Replay resume failed [key={}]: {}", row.getCheckpointKey(), e.getMessage(), e);
             return Flux.just(buildErrorEvent(5001, "续流恢复失败，请稍后重试"));
         }
+    }
+
+    /** Prefix continuation is capped to keep the rebuilt prompt (and token cost) bounded. */
+    private static final int PREFIX_CONTINUE_MAX_CHARS = 12000;
+
+    private static final String CONTINUE_INSTRUCTION =
+            "（系统提示：上一条助手回复因连接中断未输出完整。请从该回复中断处继续输出剩余内容，"
+                    + "保持语气与格式连贯，不要重复已输出的内容，不要另起新话题。）";
+
+    /**
+     * P2 PREFIX_CONTINUE: replays persisted events with {@code seq > lastSeq}, then rebuilds the
+     * original prompt (system + prior history + the already-generated assistant prefix) and streams
+     * a semantic continuation to the single terminal {@code done}. The claim must already be held
+     * ({@code RESUMING} leased by this node). Unrecoverable interruption points degrade to
+     * {@code RESUME_FAILED} + SSE {@code error 4091} per design §3.5.
+     */
+    private Flux<ServerSentEvent<Object>> buildPrefixContinueResume(AiCheckpointStream row, Long userId, int lastSeq) {
+        return Flux.defer(() -> {
+            String key = row.getCheckpointKey();
+            Long sessionId = row.getSessionId();
+            boolean lockHeld = false;
+            try {
+                List<AiCheckpointEvent> all = loadAllEvents(key, userId);
+                if (all.isEmpty()) {
+                    return degradePrefixContinue(key, "无可回放的已持久化事件", false, null, null);
+                }
+                String lastEventName = all.get(all.size() - 1).getEvent();
+                if ("done".equals(lastEventName)) {
+                    // Terminal already persisted before the crash: replay only and mark complete.
+                    finishActiveRow(key, CheckpointStreamService.STATE_RESUMED, null);
+                    return buildReplayOnlyResume(row, userId, lastSeq);
+                }
+                long toolStarts = all.stream().filter(e -> "tool_start".equals(e.getEvent())).count();
+                long toolEnds = all.stream().filter(e -> "tool_end".equals(e.getEvent())).count();
+                long openApprovals = all.stream().filter(e -> "approval_required".equals(e.getEvent())).count()
+                        - all.stream().filter(e -> "approval_resolved".equals(e.getEvent())).count();
+                if (toolStarts > toolEnds) {
+                    return degradePrefixContinue(key, "工具调用中断，暂不支持自动重放", false, null, null);
+                }
+                if (openApprovals > 0) {
+                    return degradePrefixContinue(key, "存在未完成的人工审批，请通过恢复中心处理", false, null, null);
+                }
+                StringBuilder prefix = new StringBuilder();
+                for (AiCheckpointEvent ev : all) {
+                    if (!"token".equals(ev.getEvent())) {
+                        continue;
+                    }
+                    prefix.append(extractTokenContent(ev.getPayloadJson()));
+                }
+                if (prefix.length() == 0) {
+                    return degradePrefixContinue(key, "无已生成的文本前缀", false, null, null);
+                }
+                if (prefix.length() > PREFIX_CONTINUE_MAX_CHARS) {
+                    return degradePrefixContinue(key, "已生成前缀过长，超出自动续写上限", false, null, null);
+                }
+
+                // Session turn lock: a brand-new chat turn on the same session wins; resume backs off
+                // (4090) and gives the claim back so a later resume can retry.
+                if (!turnLockRegistry.tryAcquire(userId, sessionId)) {
+                    checkpointStreamService.releaseClaim(key, checkpointStreamService.getNodeId(),
+                            CheckpointStreamService.STATE_SUSPENDED);
+                    return Flux.just(buildErrorEvent(SessionTurnLockRegistry.TURN_IN_PROGRESS_CODE,
+                            "当前会话正在生成回复，请稍后再试"));
+                }
+                lockHeld = true;
+
+                AiAgent agent = agentService.resolveForChat(userId, row.getAgentId());
+                AiModelProvider provider = providerService.resolveProvider(userId, agent.getProviderId());
+                String model = (agent.getModelName() != null && !agent.getModelName().isBlank())
+                        ? agent.getModelName() : provider.getDefaultModel();
+                AiSession session = historyService.getOwnedSession(userId, sessionId);
+                if (session == null) {
+                    return degradePrefixContinue(key, "会话不存在或无权访问", true, userId, sessionId);
+                }
+                AiMessage userMsg = historyService.findOwnedMessage(userId, row.getUserMessageId());
+                if (userMsg == null || userMsg.getContent() == null || userMsg.getContent().isBlank()) {
+                    return degradePrefixContinue(key, "原始用户消息缺失，无法续写", true, userId, sessionId);
+                }
+                int maxHistory = agent.getMaxHistory() == null ? 20 : agent.getMaxHistory();
+                List<Message> history = historyService.buildHistory(sessionId, maxHistory, userMsg.getId());
+                ChatClient chatClient = chatModelFactory.createChatClient(provider, model, agent.getTemperature());
+
+                ChatClient.ChatClientRequestSpec spec = chatClient.prompt();
+                if (agent.getSystemPrompt() != null && !agent.getSystemPrompt().isBlank()) {
+                    spec.system(agent.getSystemPrompt());
+                }
+                if (!history.isEmpty()) {
+                    spec.messages(history);
+                }
+                spec.messages(List.of(new AssistantMessage(prefix.toString())));
+                spec.user(CONTINUE_INSTRUCTION);
+
+                Sinks.Many<ServerSentEvent<Object>> liveSink = Sinks.many().unicast()
+                        .onBackpressureBuffer(Queues.<ServerSentEvent<Object>>unbounded().get());
+                StringBuilder continuation = new StringBuilder();
+                AtomicInteger pTok = new AtomicInteger(0);
+                AtomicInteger cTok = new AtomicInteger(0);
+                AtomicBoolean finalized = new AtomicBoolean(false);
+                long startMs = System.currentTimeMillis();
+                java.util.function.BiFunction<String, Object, Integer> publisher = (name, data) -> {
+                    int seq = checkpointStreamService.appendEvent(key, name, data);
+                    if (seq > 0) {
+                        liveSink.tryEmitNext(ServerSentEvent.builder()
+                                .id(String.valueOf(seq)).event(name).data(data).build());
+                    }
+                    return seq;
+                };
+
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("sessionId", sessionId);
+                meta.put("agentId", row.getAgentId());
+                meta.put("traceId", row.getTraceId());
+                meta.put("checkpointKey", key);
+                meta.put("resumed", true);
+                meta.put("replayFromSeq", lastSeq);
+                ServerSentEvent<Object> metaEvent = ServerSentEvent.builder().event("meta").data(meta).build();
+                ServerSentEvent<Object> resumeEvent = ServerSentEvent.builder().event("resume")
+                        .data(Map.of("checkpointKey", key, "mode", "PREFIX_CONTINUE", "lastSeq", lastSeq))
+                        .build();
+                // Replay persisted events with seq > lastSeq before the continuation tokens flow.
+                AtomicInteger cursor = new AtomicInteger(lastSeq);
+                List<ServerSentEvent<Object>> replay = loadReplayEvents(key, userId, lastSeq, cursor);
+
+                long heartbeatEvery = Math.max(5, streamLeaseTtlSeconds / 3);
+                Disposable heartbeat = Flux.interval(Duration.ofSeconds(heartbeatEvery))
+                        .publishOn(Schedulers.boundedElastic())
+                        .subscribe(tick -> {
+                            try {
+                                checkpointStreamService.renewLease(key, checkpointStreamService.getNodeId(),
+                                        streamLeaseTtlSeconds);
+                            } catch (Exception ignored) {
+                                // best-effort heartbeat; the sweeper will suspend on expiry
+                            }
+                        }, err -> { });
+
+                Flux<ChatResponse> modelFlux = spec.stream().chatResponse()
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .timeout(MODEL_RESPONSE_TIMEOUT);
+
+                modelFlux.subscribe(
+                        chatResp -> {
+                            if (chatResp.getMetadata() != null && chatResp.getMetadata().getUsage() != null) {
+                                Usage usage = chatResp.getMetadata().getUsage();
+                                if (usage.getPromptTokens() != null && usage.getPromptTokens() > 0) {
+                                    pTok.set(usage.getPromptTokens());
+                                }
+                                if (usage.getCompletionTokens() != null && usage.getCompletionTokens() > 0) {
+                                    cTok.set(usage.getCompletionTokens());
+                                }
+                            }
+                            if (chatResp.getResult() != null && chatResp.getResult().getOutput() != null) {
+                                String delta = chatResp.getResult().getOutput().getText();
+                                if (delta != null && !delta.isEmpty()) {
+                                    continuation.append(delta);
+                                    publisher.apply("token", Map.of("content", delta));
+                                }
+                            }
+                        },
+                        err -> {
+                            if (!finalized.compareAndSet(false, true)) return;
+                            String msg = friendlyErrorMessage(err);
+                            log.error("Prefix continuation failed [key={}]: {}", key, msg);
+                            publisher.apply("error", Map.of("code", 5001, "message", msg));
+                            persistPrefixCompletion(row, userId, prefix.toString(), continuation.toString(),
+                                    pTok.get(), cTok.get(), System.currentTimeMillis() - startMs);
+                            finishActiveRow(key, CheckpointStreamService.STATE_RESUME_FAILED, msg);
+                            heartbeat.dispose();
+                            liveSink.tryEmitComplete();
+                            turnLockRegistry.release(userId, sessionId);
+                        },
+                        () -> {
+                            if (!finalized.compareAndSet(false, true)) return;
+                            long latency = System.currentTimeMillis() - startMs;
+                            int pt = pTok.get();
+                            int ct = cTok.get();
+                            if (pt == 0 && ct == 0) {
+                                pt = Math.max(1, prefix.length() / 2);
+                                ct = Math.max(1, continuation.length() / 2);
+                            }
+                            AiMessage saved = persistPrefixCompletion(row, userId, prefix.toString(),
+                                    continuation.toString(), pt, ct, latency);
+                            Map<String, Object> donePayload = new LinkedHashMap<>();
+                            donePayload.put("sessionId", sessionId);
+                            donePayload.put("messageId", saved == null ? null : saved.getId());
+                            donePayload.put("promptTokens", pt);
+                            donePayload.put("completionTokens", ct);
+                            donePayload.put("totalTokens", pt + ct);
+                            donePayload.put("latencyMs", latency);
+                            donePayload.put("checkpointKey", key);
+                            donePayload.put("resumed", true);
+                            publisher.apply("done", donePayload);
+                            finishActiveRow(key, CheckpointStreamService.STATE_RESUMED, null);
+                            heartbeat.dispose();
+                            liveSink.tryEmitComplete();
+                            turnLockRegistry.release(userId, sessionId);
+                        });
+
+                return Flux.concat(Flux.just(metaEvent, resumeEvent), Flux.fromIterable(replay), liveSink.asFlux())
+                        .takeUntil(ChatService::isTerminalEvent)
+                        .doFinally(sig -> {
+                            // A client disconnect must NOT kill the continuation: it keeps generating
+                            // and persisting so a later reconnect can replay the finished result.
+                            heartbeat.dispose();
+                        });
+            } catch (BusinessException be) {
+                if (lockHeld && sessionId != null) {
+                    turnLockRegistry.release(userId, sessionId);
+                }
+                finishActiveRow(key, CheckpointStreamService.STATE_RESUME_FAILED, be.getMessage());
+                log.warn("Prefix continuation degraded [key={}]: {}", key, be.getMessage());
+                return Flux.just(buildErrorEvent(RESUME_UNAVAILABLE_CODE, "该中断点暂不支持自动续写（已保留已生成内容）"));
+            } catch (Exception e) {
+                if (lockHeld && sessionId != null) {
+                    turnLockRegistry.release(userId, sessionId);
+                }
+                finishActiveRow(key, CheckpointStreamService.STATE_RESUME_FAILED, e.getMessage());
+                log.error("Prefix continuation setup failed [key={}]: {}", key, e.getMessage(), e);
+                return Flux.just(buildErrorEvent(5001, "续流恢复失败，请稍后重试"));
+            }
+        });
+    }
+
+    /** Terminal degrade for PREFIX_CONTINUE: marks the stream RESUME_FAILED and emits error 4091. */
+    private Flux<ServerSentEvent<Object>> degradePrefixContinue(String key, String reason,
+                                                                boolean releaseLock, Long userId, Long sessionId) {
+        if (releaseLock && userId != null && sessionId != null) {
+            turnLockRegistry.release(userId, sessionId);
+        }
+        finishActiveRow(key, CheckpointStreamService.STATE_RESUME_FAILED, reason);
+        log.warn("Prefix continuation degraded [key={}]: {}", key, reason);
+        return Flux.just(buildErrorEvent(RESUME_UNAVAILABLE_CODE, "该中断点暂不支持自动续写（已保留已生成内容）"));
+    }
+
+    private void finishActiveRow(String checkpointKey, String state, String error) {
+        if (checkpointStreamService == null || checkpointKey == null) {
+            return;
+        }
+        try {
+            checkpointStreamService.finishStream(checkpointKey, state, error);
+        } catch (Exception e) {
+            log.warn("Failed to finish stream checkpoint [key={}, state={}]: {}", checkpointKey, state, e.getMessage());
+        }
+    }
+
+    private AiMessage persistPrefixCompletion(AiCheckpointStream row, Long userId, String prefix,
+                                              String continuation, int pTok, int cTok, long latency) {
+        String full = prefix + continuation;
+        try {
+            if (row.getAssistantMessageId() != null) {
+                // The grace-expiry path already persisted the partial answer: complete it in place
+                // instead of appending a duplicate assistant message.
+                return historyService.replaceAssistantMessage(userId, row.getAssistantMessageId(),
+                        full, null, null, pTok, cTok, latency);
+            }
+            AiMessage saved = historyService.appendAssistantMessage(userId, row.getSessionId(), full,
+                    "[]", "[]", pTok, cTok, latency);
+            if (saved != null && saved.getId() != null) {
+                safeUpdateAssistantMessageId(row.getCheckpointKey(), saved.getId());
+            }
+            return saved;
+        } catch (Exception e) {
+            log.warn("Failed to persist completed prefix continuation [key={}]: {}",
+                    row.getCheckpointKey(), e.getMessage());
+            return null;
+        }
+    }
+
+    private String extractTokenContent(String payloadJson) {
+        if (payloadJson == null || payloadJson.isBlank()) {
+            return "";
+        }
+        try {
+            JsonNode node = objectMapper.readTree(payloadJson);
+            if (node.has("content") && node.get("content").isTextual()) {
+                return node.get("content").asText();
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private List<AiCheckpointEvent> loadAllEvents(String checkpointKey, Long userId) {
+        List<AiCheckpointEvent> out = new ArrayList<>();
+        int after = 0;
+        for (int guard = 0; guard < 40; guard++) {
+            List<AiCheckpointEvent> page = checkpointStreamService.listEvents(checkpointKey, userId, after, 500);
+            if (page == null || page.isEmpty()) {
+                break;
+            }
+            out.addAll(page);
+            Integer lastSeq = page.get(page.size() - 1).getSeq();
+            if (lastSeq == null || page.size() < 500) {
+                break;
+            }
+            after = lastSeq;
+        }
+        return out;
     }
 
     private List<ServerSentEvent<Object>> loadReplayEvents(String checkpointKey, Long userId,

@@ -220,6 +220,86 @@ public class CheckpointStreamService {
     }
 
     /**
+     * P2 cross-instance resume claim (CAS): moves a claimable stream row ({@code STREAMING}/
+     * {@code SUSPENDED}/{@code RESUMING} whose lease is absent or expired) into {@code RESUMING}
+     * owned by {@code claimerNode}. Returns 1 on success, 0 when the row is missing, foreign, in a
+     * terminal state, or its lease is still held by another (possibly live) node.
+     */
+    public int claimResume(String checkpointKey, Long userId, String claimerNode, long leaseSeconds) {
+        if (checkpointKey == null || checkpointKey.isBlank() || userId == null || claimerNode == null) {
+            return 0;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        return streamMapper.update(null, Wrappers.<AiCheckpointStream>lambdaUpdate()
+                .eq(AiCheckpointStream::getCheckpointKey, checkpointKey)
+                .eq(AiCheckpointStream::getUserId, userId)
+                .in(AiCheckpointStream::getState, STATE_STREAMING, STATE_SUSPENDED, STATE_RESUMING)
+                .and(w -> w.isNull(AiCheckpointStream::getLeaseOwner)
+                        .or().lt(AiCheckpointStream::getLeaseUntil, now))
+                .set(AiCheckpointStream::getState, STATE_RESUMING)
+                .set(AiCheckpointStream::getLeaseOwner, claimerNode)
+                .set(AiCheckpointStream::getLeaseUntil, now.plusSeconds(Math.max(5, leaseSeconds)))
+                .set(AiCheckpointStream::getResumeMode, "PREFIX_CONTINUE")
+                .set(AiCheckpointStream::getUpdatedAt, now));
+    }
+
+    /** Extends the lease of a {@code RESUMING} row owned by {@code ownerNode} (heartbeat). */
+    public int renewLease(String checkpointKey, String ownerNode, long leaseSeconds) {
+        if (checkpointKey == null || checkpointKey.isBlank() || ownerNode == null) {
+            return 0;
+        }
+        return streamMapper.update(null, Wrappers.<AiCheckpointStream>lambdaUpdate()
+                .eq(AiCheckpointStream::getCheckpointKey, checkpointKey)
+                .eq(AiCheckpointStream::getLeaseOwner, ownerNode)
+                .eq(AiCheckpointStream::getState, STATE_RESUMING)
+                .set(AiCheckpointStream::getLeaseUntil, LocalDateTime.now().plusSeconds(Math.max(5, leaseSeconds)))
+                .set(AiCheckpointStream::getUpdatedAt, LocalDateTime.now()));
+    }
+
+    /**
+     * Gives a {@code RESUMING} claim back ({@code backState}, typically {@code SUSPENDED}) when the
+     * resuming node could not start the continuation (e.g. session turn lock contention). Only the
+     * current claim owner can release; terminal rows are never touched.
+     */
+    public int releaseClaim(String checkpointKey, String ownerNode, String backState) {
+        if (checkpointKey == null || checkpointKey.isBlank() || ownerNode == null) {
+            return 0;
+        }
+        return streamMapper.update(null, Wrappers.<AiCheckpointStream>lambdaUpdate()
+                .eq(AiCheckpointStream::getCheckpointKey, checkpointKey)
+                .eq(AiCheckpointStream::getLeaseOwner, ownerNode)
+                .eq(AiCheckpointStream::getState, STATE_RESUMING)
+                .set(AiCheckpointStream::getState, backState == null ? STATE_SUSPENDED : backState)
+                .set(AiCheckpointStream::getLeaseOwner, null)
+                .set(AiCheckpointStream::getLeaseUntil, null)
+                .set(AiCheckpointStream::getUpdatedAt, LocalDateTime.now()));
+    }
+
+    /**
+     * Lists the caller's stream checkpoint rows, newest first, bounded by {@code limit}
+     * (clamped to 1..200). Used by the recovery center listing endpoint.
+     */
+    public List<AiCheckpointStream> listOwned(Long userId, int limit) {
+        if (userId == null) {
+            return List.of();
+        }
+        int safeLimit = Math.min(200, Math.max(1, limit));
+        List<AiCheckpointStream> rows = streamMapper.selectList(Wrappers.<AiCheckpointStream>lambdaQuery()
+                .eq(AiCheckpointStream::getUserId, userId)
+                .orderByDesc(AiCheckpointStream::getId)
+                .last("LIMIT " + safeLimit));
+        if (rows == null) {
+            return List.of();
+        }
+        for (AiCheckpointStream row : rows) {
+            if (row != null && !userId.equals(row.getUserId())) {
+                return List.of();
+            }
+        }
+        return rows;
+    }
+
+    /**
      * Marks stale leased streams ({@code STREAMING}/{@code RESUMING} whose lease expired) as
      * {@code SUSPENDED} and deletes expired stream rows together with their event logs.
      */

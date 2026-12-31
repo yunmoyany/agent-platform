@@ -5,6 +5,7 @@ import com.agent.platform.common.ErrorCode;
 import com.agent.platform.common.Result;
 import com.agent.platform.entity.AiAgentCheckpoint;
 import com.agent.platform.entity.AiCheckpointEvent;
+import com.agent.platform.entity.AiCheckpointStream;
 import com.agent.platform.security.SecurityUtils;
 import com.agent.platform.service.AgentCheckpointService;
 import com.agent.platform.service.CheckpointStreamService;
@@ -57,6 +58,38 @@ public class AgentCheckpointController {
     public Result<List<AiAgentCheckpoint>> list(@RequestParam(required = false) String state,
                                                 @RequestParam(required = false) Integer limit) {
         return Result.ok(checkpointService.listMine(SecurityUtils.currentUserId(), state, limit));
+    }
+
+    /**
+     * Lists the current user's stream checkpoints (long-running SSE resume control rows), newest
+     * first, for the recovery center view. Only safe display fields are exposed.
+     */
+    @GetMapping("/streams")
+    public Result<List<Map<String, Object>>> streams(@RequestParam(required = false, defaultValue = "50") Integer limit) {
+        int safeLimit = limit == null ? 50 : Math.min(200, Math.max(1, limit));
+        List<AiCheckpointStream> rows = streamService == null
+                ? List.of()
+                : streamService.listOwned(SecurityUtils.currentUserId(), safeLimit);
+        List<Map<String, Object>> views = new ArrayList<>();
+        if (rows != null) {
+            for (AiCheckpointStream r : rows) {
+                if (r == null) continue;
+                Map<String, Object> view = new LinkedHashMap<>();
+                view.put("checkpointKey", r.getCheckpointKey());
+                view.put("sessionId", r.getSessionId());
+                view.put("agentId", r.getAgentId());
+                view.put("state", r.getState());
+                view.put("lastSeq", r.getLastSeq());
+                view.put("assistantMessageId", r.getAssistantMessageId());
+                view.put("resumeMode", r.getResumeMode());
+                view.put("lastError", r.getLastError());
+                view.put("createdAt", r.getCreatedAt() == null ? null : r.getCreatedAt().format(EVENT_TIME_FORMAT));
+                view.put("updatedAt", r.getUpdatedAt() == null ? null : r.getUpdatedAt().format(EVENT_TIME_FORMAT));
+                view.put("expireAt", r.getExpireAt() == null ? null : r.getExpireAt().format(EVENT_TIME_FORMAT));
+                views.add(view);
+            }
+        }
+        return Result.ok(views);
     }
 
     /** Get a single owned checkpoint. */

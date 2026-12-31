@@ -159,6 +159,48 @@ public class HistoryService {
         return msg;
     }
 
+    /**
+     * Returns the caller's own message row (userId matches) or null. Used by PREFIX_CONTINUE to
+     * reconstruct the interrupted user turn without trusting a raw messageId from the client.
+     */
+    public AiMessage findOwnedMessage(Long userId, Long messageId) {
+        if (userId == null || messageId == null) {
+            return null;
+        }
+        AiMessage m = messageMapper.selectById(messageId);
+        if (m == null || !userId.equals(m.getUserId())) {
+            return null;
+        }
+        return m;
+    }
+
+    /**
+     * Completes an already-persisted partial assistant message in place (PREFIX_CONTINUE): the
+     * disconnected turn was persisted by the grace expiry path, so the continuation must replace
+     * that row's content instead of appending a duplicate assistant message. Cache/epoch bookkeeping
+     * mirrors {@link #appendAssistantMessage} (minus the message-count increment, which already
+     * happened when the partial row was written).
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public AiMessage replaceAssistantMessage(Long userId, Long messageId, String content,
+                                             String toolCallsJson, String citationsJson,
+                                             Integer promptTokens, Integer completionTokens, Long latencyMs) {
+        AiMessage m = messageMapper.selectById(messageId);
+        if (m == null || !userId.equals(m.getUserId()) || !"assistant".equals(m.getRole())) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "消息不存在或无权访问");
+        }
+        if (content != null) m.setContent(content);
+        if (toolCallsJson != null) m.setToolCallsJson(toolCallsJson);
+        if (citationsJson != null) m.setCitationsJson(citationsJson);
+        if (promptTokens != null) m.setPromptTokens(promptTokens);
+        if (completionTokens != null) m.setCompletionTokens(completionTokens);
+        if (latencyMs != null) m.setLatencyMs(latencyMs);
+        messageMapper.updateById(m);
+        bumpEpoch(m.getSessionId());
+        evictCache(m.getSessionId());
+        return m;
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public AiMessage appendAssistantMessage(Long userId, Long sessionId, String content,
                                             String toolCallsJson, String citationsJson,

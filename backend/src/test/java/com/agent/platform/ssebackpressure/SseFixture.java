@@ -127,12 +127,16 @@ final class SseFixture {
         });
         AiMessage userMsg = new AiMessage();
         userMsg.setId(1L);
+        userMsg.setContent("fixture question");
         when(historyService.appendUserMessage(any(), any(), any(), any(), any())).thenReturn(userMsg);
         when(historyService.buildHistory(any(), anyInt(), any())).thenReturn(List.of());
         AiMessage assistantMsg = new AiMessage();
         assistantMsg.setId(2L);
         when(historyService.appendAssistantMessage(any(), any(), any(), any(), any(),
                 anyInt(), anyInt(), anyLong())).thenReturn(assistantMsg);
+        when(historyService.findOwnedMessage(any(), any())).thenReturn(userMsg);
+        when(historyService.replaceAssistantMessage(any(), any(), any(), any(), any(),
+                any(), any(), any())).thenReturn(assistantMsg);
 
         when(chatModelFactory.createChatClient(any(), any(), any()))
                 .thenReturn(ChatClient.builder(model).build());
