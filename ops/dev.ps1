@@ -1,4 +1,4 @@
-# =====================================================================
+﻿# =====================================================================
 # 一键开发 / 运维入口脚本（PowerShell 5.1 / 7 兼容，纯本地编排，不读取或打印 .env 密钥）
 #
 # 用法:
@@ -9,10 +9,12 @@
 #
 # 参数:
 #   -Action    check | test | up | down | restart | logs | ps | config（默认 check）
-#   -Prod      叠加 docker-compose.prod.yml（生产强密钥校验）
+#   -Prod      生产组合：自动叠加 docker-compose.prebuilt.yml + docker-compose.sandbox.yml（存在时）
+#              + docker-compose.prod.yml（生产强密钥校验），即 4 文件叠加
+#   -Prebuilt  单独叠加 docker-compose.prebuilt.yml（预编译镜像构建；-Prod 时自动包含）
 #   -Tracing   叠加 docker-compose.tracing.yml（OTel Collector + Jaeger）
 #   -Mirrors   叠加 docker-compose.mirrors.yml（仅当该文件存在时；国内镜像加速可选覆盖）
-#   -Sandbox   叠加 docker-compose.sandbox.yml（Docker 代码沙箱可选覆盖，默认关闭）
+#   -Sandbox   叠加 docker-compose.sandbox.yml（Docker 代码沙箱可选覆盖；-Prod 时自动包含）
 #   -EnvFile   显式指定 env 文件；缺省时优先 .env，其次 .env.example（绝不读取/打印其内容）
 #   -Backend   test 动作：执行后端 Maven 测试（需本机 JDK/Maven）
 #   -Frontend  test 动作：执行前端 npm 测试
@@ -27,6 +29,7 @@ param(
     [ValidateSet('check', 'test', 'up', 'down', 'restart', 'logs', 'ps', 'config')]
     [string]$Action = 'check',
     [switch]$Prod,
+    [switch]$Prebuilt,
     [switch]$Tracing,
     [switch]$Mirrors,
     [switch]$Sandbox,
@@ -65,7 +68,12 @@ $composeFiles.Add('docker-compose.yml')
 if ($Mirrors -and (Test-Path (Join-Path $Root 'docker-compose.mirrors.yml'))) {
     $composeFiles.Add('docker-compose.mirrors.yml')
 }
-if ($Sandbox -and (Test-Path (Join-Path $Root 'docker-compose.sandbox.yml'))) {
+# 生产组合（-Prod）与 tx2c4g 实际部署保持一致：base + prebuilt + sandbox + prod 四文件叠加；
+# 显式 -Prebuilt / -Sandbox 也可独立使用（向后兼容）。
+if (($Prebuilt -or $Prod) -and (Test-Path (Join-Path $Root 'docker-compose.prebuilt.yml'))) {
+    $composeFiles.Add('docker-compose.prebuilt.yml')
+}
+if (($Sandbox -or $Prod) -and (Test-Path (Join-Path $Root 'docker-compose.sandbox.yml'))) {
     $composeFiles.Add('docker-compose.sandbox.yml')
 }
 if ($Prod)    { $composeFiles.Add('docker-compose.prod.yml') }
