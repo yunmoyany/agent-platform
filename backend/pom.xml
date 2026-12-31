@@ -179,6 +179,15 @@
             <artifactId>micrometer-tracing-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- In-memory H2 (MySQL compatibility mode) for the full-context startup wiring smoke test.
+             Version pinned to the artifact already present in the offline build cache (Boot BOM manages
+             2.3.232 which is not available offline); test scope only, never packaged. -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <version>2.2.224</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <dependencyManagement>
